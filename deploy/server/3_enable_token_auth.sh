@@ -2,7 +2,7 @@
 # Switch from nginx Basic Auth to app-level admin token (public reads, locked writes).
 # Safe to re-run: keeps an existing token, rewrites nginx + systemd config.
 set -euo pipefail
-H="13-237-16-113.sslip.io"
+H="${1:-15-206-50-15.sslip.io}"
 APP_DIR="/home/ubuntu/app"
 ENV_FILE=/etc/trading-api.env
 ORIGINS="${CORS_ORIGINS:-https://d2p625685hr7ab.cloudfront.net,http://localhost:5173,http://127.0.0.1:5173}"

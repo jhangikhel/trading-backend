@@ -1,7 +1,7 @@
 #!/bin/bash
 # Issue a Let's Encrypt cert for the API host and force HTTPS. Safe to re-run.
 set -euo pipefail
-H="${1:-13-237-16-113.sslip.io}"
+H="${1:-15-206-50-15.sslip.io}"
 CONF=/etc/nginx/sites-available/trading-api
 
 sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -q certbot python3-certbot-nginx >/dev/null
