@@ -15,6 +15,7 @@ SAFETY NOTES:
   every open position (paper: closed locally at last known price; live:
   cancels all open orders and market-closes any open exchange position).
 """
+import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request
@@ -277,3 +278,54 @@ def cancel_trigger(trigger_id: int):
     if t is None:
         raise HTTPException(404, f"Trigger #{trigger_id} not found")
     return t
+
+
+# ---------------- Account balance ----------------
+_BALANCE_CACHE_SECONDS = 15
+_balance_cache = {"at": 0.0, "key": None, "data": None}
+
+
+def _num(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+@router.get("/balance", summary="Delta Exchange wallet balances for the saved credentials (read-only)")
+def balance():
+    """Read-only wallet snapshot from Delta Exchange (GET /v2/wallet/balances).
+    Cached for a few seconds so dashboard polling can't hammer the exchange.
+    Never returns credentials; returns configured=False if none are saved."""
+    now = datetime.now(timezone.utc)
+    creds = cs.load_credentials()
+    if not creds:
+        return {"configured": False, "environment": None, "assets": [], "fetched_at": now.isoformat()}
+
+    key = (creds["api_key"], creds["environment"])
+    if _balance_cache["key"] == key and time.monotonic() - _balance_cache["at"] < _BALANCE_CACHE_SECONDS:
+        return _balance_cache["data"]
+
+    try:
+        broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+        raw = broker.get_balances() or []
+    except DeltaBrokerError as e:
+        raise HTTPException(502, f"Could not read the Delta Exchange balance: {e}") from e
+
+    assets = []
+    for b in raw:
+        row = {
+            "asset": b.get("asset_symbol"),
+            "balance": _num(b.get("balance")),
+            "available": _num(b.get("available_balance")),
+            "order_margin": _num(b.get("order_margin")),
+            "position_margin": _num(b.get("position_margin")),
+            "commission": _num(b.get("commission")),
+        }
+        if any(row[k] for k in ("balance", "available", "order_margin", "position_margin")):
+            assets.append(row)
+    assets.sort(key=lambda a: (a["asset"] not in ("USD", "USDT"), -a["balance"]))
+
+    data = {"configured": True, "environment": creds["environment"], "assets": assets, "fetched_at": now.isoformat()}
+    _balance_cache.update(at=time.monotonic(), key=key, data=data)
+    return data
