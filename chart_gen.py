@@ -23,6 +23,9 @@ ASSET_NAMES = {
 def load_ohlc(symbol, res):
     df = pd.read_csv(os.path.join(DATA_DIR, f"{symbol}_{res}.csv"), parse_dates=["datetime"])
     df = df.set_index("datetime")
+    # Candle times are stored in UTC; plot them in India time (IST).
+    idx = pd.to_datetime(df.index, utc=True)
+    df.index = idx.tz_convert("Asia/Kolkata").tz_localize(None)
     df = df.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"})
     return df
 
@@ -62,7 +65,7 @@ def plot_chart(symbol, res, plan, info, n_bars):
     mc = mpf.make_marketcolors(up="#26a69a", down="#ef5350", inherit=True)
     style = mpf.make_mpf_style(base_mpf_style="charles", marketcolors=mc, gridstyle=":", gridcolor="#dddddd")
 
-    title = f"{ASSET_NAMES.get(symbol, symbol)} - {res.upper()} Chart"
+    title = f"{ASSET_NAMES.get(symbol, symbol)} - {res.upper()} Chart (IST)"
     fname = os.path.join(CHART_DIR, f"{symbol}_{res}.png")
 
     fig, axlist = mpf.plot(

@@ -37,6 +37,8 @@ import backtest
 import build_backtest_pdf
 import news
 import trading_scheduler
+import listing
+import tables_api
 import price_triggers
 from trading_api import router as trading_router
 
@@ -48,7 +50,8 @@ def _validate_backtest_dates(from_date, to_date):
     backtest endpoints, so the two can never silently drift apart."""
     if to_date <= from_date:
         raise HTTPException(status_code=400, detail="to_date must be after from_date.")
-    if to_date > datetime.now(timezone.utc).date():
+    # Dates are India days (IST); "today" is today in India.
+    if to_date > datetime.now(listing.IST).date():
         raise HTTPException(status_code=400, detail="to_date cannot be in the future.")
     if (to_date - from_date).days > MAX_BACKTEST_DAYS:
         raise HTTPException(status_code=400, detail=f"Date range too large - max {MAX_BACKTEST_DAYS} days per request.")
@@ -163,6 +166,7 @@ async def _log_failed_requests(request: Request, call_next):
 app.include_router(auth.router)
 app.include_router(users_api.router)
 app.include_router(options_api.router)
+app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trading_router)
 
 

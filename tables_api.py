@@ -1,0 +1,391 @@
+"""
+Paged / sorted / filtered table endpoints for the dashboard's data grids,
+plus the Dashboard's P&L summaries.
+==========================================================================
+Every list endpoint here takes the shared grid parameters (see listing.py)
+and returns {"items", "total", "page", "page_size"}. Sorting, filtering and
+paging all happen on the server; the field names in each `columns` map are
+the only ones accepted.
+
+    GET /trading/trades/page               closed trades
+    GET /trading/decisions/page            decision log
+    GET /trading/positions/page            open positions + live P&L, SL/TP amounts
+    GET /trading/triggers/page             price triggers
+    GET /trading/scheduler/symbols/page    scheduler per-symbol status
+    GET /logs/page                         application log (admin only)
+    GET /backtest/runs/{run_id}/trades     one backtest's trade log
+    GET /backtest/runs/{run_id}/by-symbol  per-symbol stats of one backtest
+    GET /backtest/runs/{run_id}/by-tier    per-confluence-tier stats
+    GET /trading/pnl/today                 today's realized + unrealized P&L (IST day)
+    GET /trading/pnl/periods               realized P&L per IST week or month
+
+All times are stored in UTC and returned as ISO-8601 with an offset; the
+frontend shows them in IST. Date filters without an offset are read as IST.
+"""
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import Text, cast, func, or_, select
+
+import contracts
+import db
+import listing
+import price_triggers as pt
+import risk_manager as rm
+import trading_scheduler as ts
+from db import app_logs, backtest_runs, backtest_trades, decisions, price_triggers, trades
+from listing import IST, Col, GridParams, grid_params, query_list, query_table, time_range_bar
+
+router = APIRouter(tags=["tables"])
+
+
+def _eq(expr):
+    return lambda v: expr == v
+
+
+def _iso_row(*time_fields):
+    def convert(r):
+        d = dict(r._mapping)
+        for f in time_fields:
+            d[f] = db.iso(d.get(f))
+        return d
+    return convert
+
+
+# ---------------------------------------------------------------- trades
+TRADE_COLUMNS = {
+    "id": Col(trades.c.id, "number"),
+    "symbol": Col(trades.c.symbol),
+    "side": Col(trades.c.side),
+    "entry_price": Col(trades.c.entry_price, "number"),
+    "exit_price": Col(trades.c.exit_price, "number"),
+    "stop_loss": Col(trades.c.stop_loss, "number"),
+    "take_profit": Col(trades.c.take_profit, "number"),
+    "size": Col(trades.c.size, "number"),
+    "exit_reason": Col(trades.c.exit_reason),
+    "pnl": Col(trades.c.pnl, "number"),
+    "opened_at": Col(trades.c.opened_at, "time"),
+    "closed_at": Col(trades.c.closed_at, "time"),
+    "is_paper": Col(trades.c.is_paper, "bool"),
+}
+
+
+def _trade_row(r):
+    d = dict(r._mapping)
+    d["opened_at"], d["closed_at"] = db.iso(d["opened_at"]), db.iso(d["closed_at"])
+    d["is_paper"] = bool(d["is_paper"])
+    d["mode"] = "paper" if d["is_paper"] else "live"
+    return d
+
+
+@router.get("/trading/trades/page", summary="Closed trades (paged, sorted, filtered on the server)")
+def trades_page(p: GridParams = Depends(grid_params)):
+    bar = {
+        "symbol": _eq(trades.c.symbol),
+        "side": _eq(trades.c.side),
+        "exit_reason": _eq(trades.c.exit_reason),
+        "mode": lambda v: trades.c.is_paper.is_(v == "paper"),
+        "result": lambda v: trades.c.pnl > 0 if v == "win" else trades.c.pnl <= 0,
+        **time_range_bar(trades.c.closed_at),
+    }
+    from sqlalchemy import case
+    aggregates = {
+        "total_pnl": func.coalesce(func.sum(trades.c.pnl), 0.0),
+        "wins": func.coalesce(func.sum(case((trades.c.pnl > 0, 1), else_=0)), 0),
+        "losses": func.coalesce(func.sum(case((trades.c.pnl <= 0, 1), else_=0)), 0),
+    }
+    return query_table(trades, p, TRADE_COLUMNS, search=("symbol", "exit_reason"), bar=bar,
+                       default_sort="id", row=_trade_row, aggregates=aggregates)
+
+
+# ---------------------------------------------------------------- decisions
+DECISION_COLUMNS = {
+    "id": Col(decisions.c.id, "number"),
+    "ts": Col(decisions.c.ts, "time"),
+    "symbol": Col(decisions.c.symbol),
+    "action": Col(decisions.c.action),
+    "reason": Col(decisions.c.reason),
+}
+
+
+@router.get("/trading/decisions/page", summary="Decision log (paged, sorted, filtered on the server)")
+def decisions_page(p: GridParams = Depends(grid_params)):
+    bar = {"symbol": _eq(decisions.c.symbol), "action": _eq(decisions.c.action), **time_range_bar(decisions.c.ts)}
+    return query_table(decisions, p, DECISION_COLUMNS, search=("reason", "symbol", "action"), bar=bar,
+                       default_sort="id", row=_iso_row("ts"))
+
+
+@router.get("/trading/decisions/facets", summary="Distinct symbols and actions in the decision log (for filters)")
+def decisions_facets():
+    with db.begin() as conn:
+        symbols = conn.execute(select(decisions.c.symbol).distinct().order_by(decisions.c.symbol)).scalars().all()
+        actions = conn.execute(select(decisions.c.action).distinct().order_by(decisions.c.action)).scalars().all()
+    return {"symbol": symbols, "action": actions}
+
+
+# ---------------------------------------------------------------- open positions
+def open_positions_with_pnl():
+    """Open positions priced at the current mark: P&L, P&L %, and the money
+    at stake if the stop-loss / take-profit is hit (live sizes converted
+    from contracts to coin units)."""
+    positions = rm.get_all_open_positions()
+    prices = pt.cached_mark_prices() if positions else {}
+    out = []
+    for p in positions:
+        symbol, entry = p["symbol"], p["entry_price"]
+        paper = bool(contracts.is_paper_position(p.get("order_ids"), default=False))
+        try:
+            units = contracts.units(symbol, p["size"], paper)
+        except Exception:
+            units = None
+        direction = 1 if p["side"] == "buy" else -1
+        mark = prices.get(symbol)
+        pnl = units * (mark - entry) * direction if units is not None and mark is not None else None
+        out.append({
+            "symbol": symbol, "side": p["side"], "mode": "paper" if paper else "live", "is_paper": paper,
+            "entry_price": entry, "mark_price": mark, "stop_loss": p["stop_loss"], "take_profit": p["take_profit"],
+            "size": p["size"], "units": units,
+            "notional": units * mark if units is not None and mark is not None else None,
+            "pnl": pnl,
+            "pnl_pct": (mark - entry) / entry * 100 * direction if mark is not None and entry else None,
+            # Money lost if the stop-loss is hit (negative) / gained at take-profit.
+            "sl_amount": units * (p["stop_loss"] - entry) * direction if units is not None else None,
+            "tp_amount": units * (p["take_profit"] - entry) * direction if units is not None else None,
+            "opened_at": p["opened_at"],
+        })
+    return out
+
+
+POSITION_KINDS = {k: "number" for k in ("entry_price", "mark_price", "stop_loss", "take_profit", "size", "units",
+                                          "notional", "pnl", "pnl_pct", "sl_amount", "tp_amount")}
+POSITION_KINDS.update(symbol="text", side="text", mode="text", opened_at="time")
+
+
+@router.get("/trading/positions/page", summary="Open positions with live P&L and SL/TP amounts (paged)")
+def positions_page(p: GridParams = Depends(grid_params)):
+    items = open_positions_with_pnl()
+    bar = {"symbol": lambda i, v: i["symbol"] == v, "side": lambda i, v: i["side"] == v,
+           "mode": lambda i, v: i["mode"] == v}
+    page = query_list(items, p, POSITION_KINDS, search=("symbol",), bar=bar, default_sort="opened_at")
+    page["total_pnl"] = sum(i["pnl"] for i in items if i["pnl"] is not None)
+    page["total_sl_amount"] = sum(i["sl_amount"] for i in items if i["sl_amount"] is not None)
+    return page
+
+
+# ---------------------------------------------------------------- price triggers
+TRIGGER_COLUMNS = {
+    "id": Col(price_triggers.c.id, "number"),
+    "status": Col(price_triggers.c.status),
+    "symbol": Col(price_triggers.c.symbol),
+    "condition": Col(price_triggers.c.direction),
+    "trigger_price": Col(price_triggers.c.trigger_price, "number"),
+    "side": Col(price_triggers.c.side),
+    "stop_loss": Col(price_triggers.c.stop_loss, "number"),
+    "take_profit": Col(price_triggers.c.take_profit, "number"),
+    "mode": Col(price_triggers.c.mode),
+    "note": Col(price_triggers.c.note),
+    "created_at": Col(price_triggers.c.created_at, "time"),
+    "created_by": Col(price_triggers.c.created_by),
+    "triggered_at": Col(price_triggers.c.triggered_at, "time"),
+    "fired_price": Col(price_triggers.c.fired_price, "number"),
+    "result": Col(price_triggers.c.result),
+}
+
+
+@router.get("/trading/triggers/page", summary="Price triggers (paged, sorted, filtered on the server)")
+def triggers_page(p: GridParams = Depends(grid_params)):
+    st = price_triggers.c.status
+    bar = {
+        "symbol": _eq(price_triggers.c.symbol),
+        "side": _eq(price_triggers.c.side),
+        "status": lambda v: st.in_(("active", "executing")) if v == "open" else (
+            st.notin_(("active", "executing")) if v == "done" else st == v),
+        "mode": _eq(price_triggers.c.mode),
+        **time_range_bar(price_triggers.c.created_at),
+    }
+    return query_table(price_triggers, p, TRIGGER_COLUMNS, search=("symbol", "note", "result"), bar=bar,
+                       default_sort="id", row=pt._row)
+
+
+# ---------------------------------------------------------------- scheduler symbols
+@router.get("/trading/scheduler/symbols/page", summary="Scheduler per-symbol status (paged)")
+def scheduler_symbols_page(p: GridParams = Depends(grid_params)):
+    symbols = ts.get_schedule_status().get("symbols") or {}
+    items = [{"symbol": s, **(v or {})} for s, v in symbols.items()]
+    kinds = {"symbol": "text", "bias": "text", "current_price": "number", "last_action": "text",
+             "last_reason": "text", "updated_at": "time"}
+    bar = {"symbol": lambda i, v: i["symbol"] == v, "last_action": lambda i, v: i.get("last_action") == v}
+    return query_list(items, p, kinds, search=("symbol", "bias", "last_reason"), bar=bar, default_sort="symbol")
+
+
+# ---------------------------------------------------------------- logs (admin: /logs prefix)
+LOG_COLUMNS = {
+    "id": Col(app_logs.c.id, "number"),
+    "ts": Col(app_logs.c.ts, "time"),
+    "level": Col(app_logs.c.level),
+    "source": Col(app_logs.c.source),
+    "message": Col(app_logs.c.message),
+}
+
+
+# Sources whose entries are failed API calls (they carry details.status_code).
+API_SOURCES = ("http", "delta_api", "unhandled_exception")
+
+
+def _log_row(r):
+    d = dict(r._mapping)
+    d["ts"] = db.iso(d["ts"])
+    details = d.get("details") if isinstance(d.get("details"), dict) else {}
+    d["status_code"] = details.get("status_code")
+    return d
+
+
+@router.get("/logs/page", summary="Application log (paged, sorted, filtered on the server; admin only)")
+def logs_page(p: GridParams = Depends(grid_params)):
+    bar = {
+        "level": lambda v: app_logs.c.level == str(v).upper(),
+        "source": _eq(app_logs.c.source),
+        "api_only": lambda v: app_logs.c.source.in_(API_SOURCES) if str(v).lower() in ("1", "true", "yes") else None,
+        "text": lambda v: or_(func.lower(app_logs.c.message).like(f"%{str(v).lower()}%"),
+                              func.lower(cast(app_logs.c.details, Text)).like(f"%{str(v).lower()}%")),
+        **time_range_bar(app_logs.c.ts),
+    }
+    return query_table(app_logs, p, LOG_COLUMNS, search=("message", "source"), bar=bar, default_sort="id",
+                       row=_log_row)
+
+
+@router.get("/logs/stats", summary="Log totals: errors, warnings, failed API calls (admin only)")
+def logs_stats():
+    with db.begin() as conn:
+        by_level = dict(conn.execute(select(app_logs.c.level, func.count()).group_by(app_logs.c.level)).all())
+        api_rows = conn.execute(select(app_logs.c.details).where(app_logs.c.source.in_(API_SOURCES))).scalars().all()
+    codes = [(d or {}).get("status_code") if isinstance(d, dict) else None for d in api_rows]
+    return {
+        "total": sum(by_level.values()),
+        "errors": by_level.get("ERROR", 0), "warnings": by_level.get("WARNING", 0), "info": by_level.get("INFO", 0),
+        "api_4xx": sum(1 for c in codes if isinstance(c, int) and 400 <= c < 500),
+        "api_5xx": sum(1 for c in codes if isinstance(c, int) and c >= 500),
+        "api_no_response": sum(1 for c in codes if c is None),
+    }
+
+
+@router.get("/logs/facets", summary="Distinct log sources (for filters; admin only)")
+def logs_facets():
+    with db.begin() as conn:
+        sources = conn.execute(select(app_logs.c.source).distinct().order_by(app_logs.c.source)).scalars().all()
+    return {"source": sources, "level": ["INFO", "WARNING", "ERROR"]}
+
+
+# ---------------------------------------------------------------- backtest results
+BT_COLUMNS = {
+    "seq": Col(backtest_trades.c.seq, "number"),
+    "symbol": Col(backtest_trades.c.symbol),
+    "side": Col(backtest_trades.c.side),
+    "entry_time": Col(backtest_trades.c.entry_time, "text"),
+    "exit_time": Col(backtest_trades.c.exit_time, "text"),
+    "exit_reason": Col(backtest_trades.c.exit_reason),
+    "pnl": Col(backtest_trades.c.pnl, "number"),
+}
+
+
+def _bt_row(r):
+    d = dict(r.trade_json or {})
+    d["seq"] = r.seq
+    return d
+
+
+def _run_summary(run_id):
+    with db.begin() as conn:
+        s = conn.execute(select(backtest_runs.c.summary_json).where(backtest_runs.c.run_id == run_id)).scalar()
+    if s is None:
+        raise HTTPException(404, f"Backtest run {run_id} not found - run the backtest again.")
+    return s
+
+
+@router.get("/backtest/runs/{run_id}/trades", summary="Trade log of one backtest run (paged)")
+def backtest_trades_page(run_id: str, p: GridParams = Depends(grid_params)):
+    _run_summary(run_id)  # 404 for unknown runs
+    bar = {"symbol": _eq(backtest_trades.c.symbol), "side": _eq(backtest_trades.c.side),
+           "exit_reason": _eq(backtest_trades.c.exit_reason)}
+    if not p.sort:
+        p.sort, p.order = "seq", "asc"
+    return query_table(backtest_trades, p, BT_COLUMNS, search=("symbol", "exit_reason"), bar=bar,
+                       default_sort="seq", base_where=backtest_trades.c.run_id == run_id, row=_bt_row)
+
+
+@router.get("/backtest/runs/{run_id}/by-symbol", summary="Per-symbol stats of one backtest run (paged)")
+def backtest_by_symbol(run_id: str, p: GridParams = Depends(grid_params)):
+    s = _run_summary(run_id)
+    items = [{"symbol": k, **v} for k, v in (s.get("by_symbol") or {}).items()]
+    kinds = {"symbol": "text", "trades": "number", "wins": "number", "losses": "number", "time_exits": "number",
+             "win_rate": "number", "total_pnl": "number", "avg_bars_to_win": "number"}
+    return query_list(items, p, kinds, search=("symbol",), default_sort="symbol")
+
+
+@router.get("/backtest/runs/{run_id}/by-tier", summary="Per-confluence-tier stats of one backtest run (paged)")
+def backtest_by_tier(run_id: str, p: GridParams = Depends(grid_params)):
+    s = _run_summary(run_id)
+    items = [{"tier": k, **v} for k, v in (s.get("by_confluence_tier") or s.get("by_tier") or {}).items()]
+    kinds = {"tier": "text", "trades": "number", "wins": "number", "losses": "number", "win_rate": "number",
+             "total_pnl": "number"}
+    return query_list(items, p, kinds, search=("tier",), default_sort="tier")
+
+
+# ---------------------------------------------------------------- P&L summaries
+@router.get("/trading/pnl/today", summary="Today's P&L (IST day): realized from closed trades + unrealized")
+def pnl_today():
+    start = listing.ist_day_start()
+    with db.begin() as conn:
+        rows = conn.execute(select(trades.c.pnl, trades.c.is_paper).where(trades.c.closed_at >= start)).all()
+    realized = sum(r.pnl or 0 for r in rows)
+    wins = sum(1 for r in rows if (r.pnl or 0) > 0)
+    unrealized = sum(i["pnl"] for i in open_positions_with_pnl() if i["pnl"] is not None)
+    return {
+        "date": start.date().isoformat(), "since": start.isoformat(),
+        "realized": realized, "unrealized": unrealized, "total": realized + unrealized,
+        "closed_trades": len(rows), "wins": wins, "losses": len(rows) - wins,
+    }
+
+
+def _period_start(dt, period):
+    d = dt.astimezone(IST)
+    if period == "month":
+        return d.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    d = d.replace(hour=0, minute=0, second=0, microsecond=0)
+    return d - timedelta(days=d.weekday())  # Monday
+
+
+def _shift(start, period, n):
+    if period == "week":
+        return start + timedelta(weeks=n)
+    m = start.month - 1 + n
+    return start.replace(year=start.year + m // 12, month=m % 12 + 1)
+
+
+@router.get("/trading/pnl/periods", summary="Realized P&L per IST week or month (for the Dashboard chart)")
+def pnl_periods(period: str = Query("week", pattern="^(week|month)$"),
+                mode: str = Query("all", pattern="^(all|paper|live)$"),
+                count: int = Query(12, ge=1, le=60)):
+    current = _period_start(datetime.now(timezone.utc), period)
+    first = _shift(current, period, -(count - 1))
+    q = select(trades.c.closed_at, trades.c.pnl).where(trades.c.closed_at >= first)
+    if mode != "all":
+        q = q.where(trades.c.is_paper.is_(mode == "paper"))
+    with db.begin() as conn:
+        rows = conn.execute(q).all()
+    buckets = []
+    for n in range(count):
+        start = _shift(first, period, n)
+        buckets.append({"start": start.date().isoformat(), "end": (_shift(start, period, 1) - timedelta(days=1)).date().isoformat(),
+                        "pnl": 0.0, "trades": 0, "wins": 0})
+    index = {b["start"]: b for b in buckets}
+    for r in rows:
+        if r.closed_at is None:
+            continue
+        b = index.get(_period_start(r.closed_at, period).date().isoformat())
+        if b:
+            b["pnl"] += r.pnl or 0
+            b["trades"] += 1
+            b["wins"] += 1 if (r.pnl or 0) > 0 else 0
+    return {"period": period, "mode": mode, "buckets": buckets,
+            "total": sum(b["pnl"] for b in buckets), "trades": sum(b["trades"] for b in buckets)}

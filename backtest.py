@@ -214,6 +214,19 @@ def simulate_symbol(symbol, df_1h, df_4h, use_filters=USE_PRICE_ACTION_FILTERS,
         except Exception:
             current_plan = None
 
+    # A trade still running when the data ends (typically one entered today)
+    # used to be dropped, so the most recent day never appeared in reports.
+    # Report it as OPEN, marked to the last completed bar's close.
+    if open_trade is not None and len(df_1h):
+        last_i = len(df_1h) - 1
+        open_trade.update({
+            "exit_time": str(df_1h.iloc[last_i]["datetime"]),
+            "exit_price": float(df_1h.iloc[last_i]["close"]),
+            "exit_reason": "OPEN",
+            "bars_held": last_i - open_trade["entry_bar"],
+        })
+        trades.append(open_trade)
+
     return trades, filtered_out
 
 
@@ -324,7 +337,7 @@ def run_backtest(from_date, to_date, run_id=None, use_filters=USE_PRICE_ACTION_F
         "final_equity": round(equity, 2),
         "total_return_pct": round((equity - START_CAPITAL) / START_CAPITAL * 100, 2),
         "total_trades": len(all_trades),
-        "wins": len(wins), "losses": len(losses), "time_exits": len(time_exits),
+        "wins": len(wins), "losses": len(losses), "time_exits": len(time_exits), "open_trades": len([t for t in all_trades if t["exit_reason"] == "OPEN"]),
         "win_rate_pct": round(win_rate, 1),
         "max_drawdown_pct": round(max_dd_pct, 2),
         "avg_bars_to_win_1h": avg_bars_to_win_overall,

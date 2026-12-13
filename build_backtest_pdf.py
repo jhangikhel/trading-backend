@@ -3,7 +3,7 @@ by-confluence-tier breakdowns, equity curve chart, and a full trade log
 table - all in a uniquely-named file under reports/backtest/."""
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import matplotlib
@@ -35,6 +35,21 @@ ASSET_NAMES = {
 }
 DECIMALS = {"BTCUSD": 2, "ETHUSD": 2, "SOLUSD": 3, "XAUTUSD": 2, "SLVONUSD": 3}
 
+
+
+# All report times are shown in India time.
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist(value):
+    """Backtest bar time (UTC string) -> 'YYYY-MM-DD HH:MM' in IST."""
+    try:
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert("Asia/Kolkata").strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(value)[:16].replace("T", " ")
 
 def fmt(v, symbol=None):
     if v is None:
@@ -150,14 +165,14 @@ def build_by_tier_table(by_tier):
 def build_trade_log_table(trades):
     """Full trade log - ReportLab's Table automatically splits across pages
     when it doesn't fit on one."""
-    header = ["#", "Symbol", "Side", "Entry Time (UTC)", "Entry", "SL", "T1",
+    header = ["#", "Symbol", "Side", "Entry Time (IST)", "Entry", "SL", "T1",
               "Exit", "Reason", "R-Mult.", "P&L ($)", "Equity After"]
     data = [header]
     for idx, t in enumerate(trades, 1):
         sym = t["symbol"]
         data.append([
             str(idx), sym.replace("USD", ""), t["side"],
-            str(t["entry_time"])[:16].replace("T", " "),
+            _ist(t["entry_time"]),
             fmt(t["entry_price"], sym), fmt(t["sl"], sym), fmt(t["t1"], sym),
             fmt(t["exit_price"], sym), t["exit_reason"],
             f"{t.get('r_multiple', 0):+.2f}", f"{t.get('pnl', 0):+,.2f}",
@@ -204,7 +219,7 @@ def main(run_id):
     styles.add(ParagraphStyle(name="Body", fontSize=9.6, leading=14, alignment=TA_JUSTIFY, spaceAfter=8))
     styles.add(ParagraphStyle(name="Small", fontSize=8, leading=11, textColor=colors.HexColor("#777777")))
 
-    gen_dt = datetime.now(timezone.utc)
+    gen_dt = datetime.now(IST)
     timestamp_tag = gen_dt.strftime("%d%m%Y%H%M")
     out_pdf = os.path.join(
         REPORTS_BACKTEST_DIR,
@@ -220,7 +235,7 @@ def main(run_id):
     story.append(Paragraph("Strategy Backtest Report", styles["TitleBig"]))
     story.append(Paragraph("MTF-TASR Price-Action Strategy &middot; BTC, ETH, Gold, Silver, SOL", styles["SubTitle"]))
     story.append(Paragraph(f"Period Tested: {summary['from_date']} to {summary['to_date']}", styles["SubTitle"]))
-    story.append(Paragraph(f"Generated: {gen_dt.strftime('%d %b %Y, %H:%M UTC')}", styles["SubTitle"]))
+    story.append(Paragraph(f"Generated: {gen_dt.strftime('%d %b %Y, %H:%M IST')}", styles["SubTitle"]))
     story.append(Spacer(1, 20 * mm))
     story.append(HRFlowable(width="80%", thickness=1, color=colors.HexColor("#cccccc"), hAlign="CENTER"))
     story.append(Spacer(1, 6 * mm))

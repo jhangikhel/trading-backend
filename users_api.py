@@ -24,6 +24,7 @@ from sqlalchemy import func, select
 
 import app_logger
 import auth
+import listing
 import db
 from db import users
 
@@ -76,6 +77,24 @@ def list_users():
     with db.begin() as conn:
         rows = conn.execute(select(users).order_by(users.c.id)).all()
     return {"items": [_out(r) for r in rows]}
+
+
+@router.get("/page", summary="List users (paged, sorted, filtered on the server)")
+def users_page(p: listing.GridParams = Depends(listing.grid_params)):
+    columns = {
+        "id": listing.Col(users.c.id, "number"),
+        "username": listing.Col(users.c.username),
+        "role": listing.Col(users.c.role),
+        "is_active": listing.Col(users.c.is_active, "bool"),
+        "failed_login_count": listing.Col(users.c.failed_login_count, "number"),
+        "last_login_at": listing.Col(users.c.last_login_at, "time"),
+        "created_at": listing.Col(users.c.created_at, "time"),
+    }
+    bar = {"role": lambda v: users.c.role == v,
+           "status": lambda v: users.c.is_active.is_(v == "active")}
+    if not p.sort:
+        p.sort, p.order = "id", "asc"
+    return listing.query_table(users, p, columns, search=("username",), bar=bar, default_sort="id", row=_out)
 
 
 @router.post("", status_code=201, summary="Create a user")

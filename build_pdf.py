@@ -1,7 +1,7 @@
 """Build the final Price Action Analysis PDF report."""
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import analysis_store
 from reportlab.lib.pagesizes import A4
@@ -30,6 +30,10 @@ ASSET_NAMES = {
 
 ASSET_ORDER = ["BTCUSD", "ETHUSD", "XAUTUSD", "SLVONUSD", "SOLUSD"]
 
+
+
+# All report times are shown in India time.
+IST = timezone(timedelta(hours=5, minutes=30))
 
 def fmt(v, symbol):
     decimals = 2
@@ -180,7 +184,9 @@ def fmt_premium(v):
 
 def option_expiry_label(iso):
     dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-    return dt.strftime("%d %b %Y, %H:%M UTC")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(IST).strftime("%d %b %Y, %H:%M IST")
 
 
 def build_options_table(row, symbol):
@@ -299,7 +305,7 @@ def main():
                                textColor=colors.HexColor("#666666"), spaceAfter=10))
     styles.add(ParagraphStyle(name="Small", fontSize=8, leading=11, textColor=colors.HexColor("#777777")))
 
-    gen_dt = datetime.now(timezone.utc)
+    gen_dt = datetime.now(IST)
     timestamp_tag = gen_dt.strftime("%d%m%Y%H%M")
     out_pdf = os.path.join(REPORTS_LIVE_DIR, f"Price_Action_Report_{timestamp_tag}.pdf")
 
@@ -314,7 +320,7 @@ def main():
     story.append(Paragraph("BTC &middot; ETH &middot; Gold &middot; Silver &middot; SOL", styles["SubTitle"]))
     story.append(Paragraph("4-Hour, 1-Hour &amp; 15-Minute Multi-Timeframe Read + Iron Condor Strategy", styles["SubTitle"]))
     story.append(Paragraph("Delta Exchange Live Market Data", styles["SubTitle"]))
-    gen_time = gen_dt.strftime("%d %b %Y, %H:%M UTC")
+    gen_time = gen_dt.strftime("%d %b %Y, %H:%M IST")
     story.append(Spacer(1, 6 * mm))
     story.append(Paragraph(f"Generated: {gen_time}", styles["SubTitle"]))
     story.append(Spacer(1, 30 * mm))
@@ -679,7 +685,7 @@ def main():
         "price-action engine; long strikes are the next listed strike further out-of-the-money for protection.",
         styles["Body"]))
 
-    today_date = datetime.now(timezone.utc).date()
+    today_date = datetime.now(IST).date()
     for symbol in ["BTCUSD", "ETHUSD", "XAUTUSD"]:
         condor = condors.get(symbol)
         if not condor:

@@ -13,7 +13,7 @@ import requests
 import pandas as pd
 import time
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 BASE = "https://api.india.delta.exchange/v2"
 DATA_BACKTEST_ROOT = os.path.join(os.path.dirname(__file__), "data_backtest")
@@ -22,8 +22,13 @@ SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD"]
 WARMUP_DAYS = 20  # extra history before from_date so indicators/swings have context
 
 
+# Report dates are India days (IST, UTC+05:30): "2026-12-13" means
+# 00:00-23:59:59 IST, so today's trades fall inside "today".
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
 def to_unix(date_str, end_of_day=False):
-    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=IST)
     if end_of_day:
         dt = dt.replace(hour=23, minute=59, second=59)
     return int(dt.timestamp())
