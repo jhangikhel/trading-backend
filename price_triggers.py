@@ -56,6 +56,7 @@ import fetch_data
 import risk_manager as rm
 import trading_scheduler as ts
 from delta_broker import DeltaBroker, DeltaBrokerError
+from trade_rules import MAX_SL_TO_TARGET, cap_stop_loss
 
 CHECK_SECONDS = 15
 SYMBOLS = list(fetch_data.ASSETS.keys())
@@ -179,6 +180,9 @@ def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profi
     err = validate_levels(side, trigger_price, stop_loss, take_profit)
     if err:
         raise TriggerError(err)
+    # Stop-loss cap (trade_rules.py): at most 2x the target distance.
+    requested_sl = stop_loss
+    stop_loss, sl_adjusted = cap_stop_loss(side, trigger_price, stop_loss, take_profit)
 
     try:
         current = mark_price(symbol)
@@ -199,10 +203,17 @@ def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profi
         )).inserted_primary_key[0]
 
     desc = _describe(get_trigger(trigger_id))
+    if sl_adjusted:
+        desc += f" - stop-loss moved from {requested_sl:g} to {stop_loss:g} (max {MAX_SL_TO_TARGET:g}x target distance)"
     rm.log_decision(symbol, "TRIGGER_CREATED", desc, {"trigger_id": trigger_id, "mode": mode})
     app_logger.log_info("price_triggers", f"Trigger #{trigger_id} created: {desc}")
     ensure_monitor_running()
-    return get_trigger(trigger_id)
+    out = get_trigger(trigger_id)
+    if sl_adjusted:
+        out["sl_adjusted_from"] = requested_sl
+        out["sl_adjustment_note"] = (f"Stop-loss moved from {requested_sl:g} to {stop_loss:g}: it may be at most "
+                                     f"{MAX_SL_TO_TARGET:g}x as far from the entry as the target.")
+    return out
 
 
 def cancel_trigger(trigger_id):
@@ -267,6 +278,11 @@ def _execute(t, price):
     level_err = validate_levels(side, price, sl, tp)
     if level_err:
         return "failed", f"Not executed: price {price:g} is already past the stop-loss/take-profit. {level_err}"
+    # Re-apply the stop-loss cap at the real fill price: if the market ran
+    # past the trigger, the target got closer and the stop must follow.
+    sl_before = sl
+    sl, sl_adjusted = cap_stop_loss(side, price, sl, tp)
+    sl_note = f" (SL capped from {sl_before:g}, max {MAX_SL_TO_TARGET:g}x target distance)" if sl_adjusted else ""
 
     cfg = rm.get_config()
     rm.ensure_today_row(cfg["paper_starting_equity"])
@@ -277,7 +293,7 @@ def _execute(t, price):
     if mode == "paper":
         rm.open_position(symbol, side, price, sl, tp, size, order_ids={"paper": True, **tags})
         text = (f"PAPER {side.upper()} {symbol} @ {price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
-                f"SL={sl:g} TP={tp:g} size={size:.6f} risk=${risk_amount:.2f}")
+                f"SL={sl:g}{sl_note} TP={tp:g} size={size:.6f} risk=${risk_amount:.2f}")
         rm.log_decision(symbol, "TRIGGER_ENTRY", text,
                         {"trigger_id": t["id"], "equity": equity, "equity_source": equity_source,
                          "risk_amount": risk_amount, "mode": mode})
@@ -300,7 +316,7 @@ def _execute(t, price):
         return "failed", f"Live order failed: {e}"
     rm.open_position(symbol, side, price, sl, tp, lots, order_ids={**order_resp, **tags})
     text = (f"LIVE {side.upper()} {symbol} @ ~{price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
-            f"SL={sl:g} TP={tp:g} lots={lots} risk=${risk_amount:.2f}")
+            f"SL={sl:g}{sl_note} TP={tp:g} lots={lots} risk=${risk_amount:.2f}")
     rm.log_decision(symbol, "TRIGGER_ENTRY", text,
                     {"trigger_id": t["id"], "equity": equity, "equity_source": equity_source,
                      "risk_amount": risk_amount, "order_ids": order_resp, "mode": mode})

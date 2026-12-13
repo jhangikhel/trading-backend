@@ -20,6 +20,7 @@ import numpy as np
 import os
 import json
 import analysis_store
+from trade_rules import MAX_SL_TO_TARGET, cap_stop_loss
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 
@@ -558,7 +559,25 @@ def build_trade_plan(h4, h1, m15):
     structural_breakdown = max(lower_4h_sup) if lower_4h_sup else breakdown_entry - breakdown_risk * 2.5
     breakdown_t1, breakdown_t2 = order_targets(breakdown_entry, breakdown_risk, measured_breakdown, structural_breakdown, "down")
 
+    # Stop-loss cap (trade_rules.py): the stop may be at most 2x as far from
+    # the entry as the first target (T1, the exit every trade uses); wider
+    # stops are moved in. Targets stay as computed.
+    sl_adjustments = {}
+    for setup, side, entry_, sl_, t1_ in (("buy", "buy", buy_entry, buy_sl, buy_t1),
+                                          ("sell", "sell", sell_entry, sell_sl, sell_t1),
+                                          ("breakout", "buy", breakout_entry, breakout_sl, breakout_t1),
+                                          ("breakdown", "sell", breakdown_entry, breakdown_sl, breakdown_t1)):
+        capped, adjusted = cap_stop_loss(side, entry_, sl_, t1_)
+        if adjusted:
+            sl_adjustments[setup] = {"original": sl_, "capped": capped}
+    buy_sl = sl_adjustments.get("buy", {}).get("capped", buy_sl)
+    sell_sl = sl_adjustments.get("sell", {}).get("capped", sell_sl)
+    breakout_sl = sl_adjustments.get("breakout", {}).get("capped", breakout_sl)
+    breakdown_sl = sl_adjustments.get("breakdown", {}).get("capped", breakdown_sl)
+
     plan.update({
+        "sl_adjustments": sl_adjustments,
+        "max_sl_to_target": MAX_SL_TO_TARGET,
         "strategy": "Multi-Timeframe Trend-Aligned Support/Resistance Pullback (MTF-TASR)",
         "bias": bias,
         "confluence": confluence,

@@ -384,6 +384,16 @@ while the scheduler was running, the next start reads `scheduler_state` and
 resumes it. The dashboard's "Tracked Symbols" table reads the same row's
 per-symbol snapshot.
 
+### 6.4b Stop-loss cap (max 2x the target distance)
+
+A stop-loss may be at most 2x as far from the entry as the target
+(`trade_rules.py`, `MAX_SL_TO_TARGET = 2.0`); a wider stop is moved in
+automatically. Example: BUY @100, target 110 -> SL no lower than 80 (SL 70
+becomes 80). It applies to the strategy's levels (`analyze.build_trade_plan`,
+against T1 - so the scheduler, backtests, Charts levels and the PDF report),
+and to Price Trigger rules: when created, and again at the real fill price
+when they fire. Plans list what was moved in `plan["sl_adjustments"]`.
+
 ### 6.5a Options (Price Triggers -> Options tab)
 
 `options_market.py` (public Delta data: chain, quotes, IV/greeks, candles),
