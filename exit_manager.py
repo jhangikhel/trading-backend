@@ -24,6 +24,7 @@ old behaviour: one exit at T1 or the stop.
 import json
 import threading
 import traceback
+from datetime import datetime, timedelta, timezone
 
 import app_logger
 import contracts
@@ -31,6 +32,23 @@ import credential_store as cs
 import risk_manager as rm
 from delta_broker import DeltaBroker, DeltaBrokerError
 from trade_rules import EXIT_REASONS, split_contracts, split_units, stop_reason, trailing_stop
+
+# Same as the backtest (strategy_core.MAX_HOLD_BARS x 1H): whatever is still
+# open after this long is closed at the current price ("TIME").
+MAX_HOLD = timedelta(hours=72)
+
+
+def _expired(pos):
+    opened = pos.get("opened_at")
+    if not opened:
+        return False
+    try:
+        t = datetime.fromisoformat(str(opened).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - t >= MAX_HOLD
 
 _lock = threading.Lock()
 
@@ -229,10 +247,39 @@ def manage_position(pos, price, broker=None):
                 if not creds:
                     return []
                 broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
-            return _manage_live(pos, broker)
-        if price is None:
+            events = _manage_live(pos, broker)
+        elif price is None:
             return []
-        return _manage_by_price(pos, price, paper)
+        else:
+            events = _manage_by_price(pos, price, paper)
+        pos = rm.get_open_position(pos["symbol"])
+        if pos is not None and price is not None and _expired(pos):
+            events += _time_exit(pos, price, paper, ids, broker)
+        return events
+
+
+def _time_exit(pos, price, paper, ids, broker):
+    """Max holding time reached: close what's left at the current price."""
+    symbol = pos["symbol"]
+    if not paper and ids.get("multi_target") and broker is not None:
+        product_id = ids.get("product_id")
+        try:
+            broker.cancel_order(product_id, (ids.get("stop_loss") or {}).get("id"))
+        except (DeltaBrokerError, TypeError):
+            pass
+        _cancel_targets(broker, product_id, ids, 0)
+        try:
+            broker.place_order(product_id=product_id, size=int(pos["size"]),
+                               side="sell" if pos["side"] == "buy" else "buy",
+                               order_type="market_order", reduce_only=True)
+        except DeltaBrokerError as e:
+            app_logger.log_error("exits", f"{symbol}: time-exit market order failed: {e}")
+            return []
+    pnl = rm.close_position(symbol, price, "TIME", is_paper=paper)
+    if pnl is None:
+        return []
+    return [_event(symbol, "CLOSE", "TIME", f"Held {MAX_HOLD.total_seconds() / 3600:.0f}h - closed the rest at "
+                   f"{price:g}, P&L {pnl:.2f}", pnl)]
 
 
 def manage_all(prices, broker=None):

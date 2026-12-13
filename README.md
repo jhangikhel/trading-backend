@@ -394,6 +394,28 @@ against T1 - so the scheduler, backtests, Charts levels and the PDF report),
 and to Price Trigger rules: when created, and again at the real fill price
 when they fire. Plans list what was moved in `plan["sl_adjustments"]`.
 
+### 6.4d Strategies: one engine for backtests and live trading
+
+`strategy_core.py` runs every strategy the same way in the backtest and in
+the live/paper scheduler (verified bar-by-bar: identical entries, stops and
+targets):
+
+- A 1H bar is tested against the plan built from the 300 CLOSED 1H bars
+  before it and the 4H bars closed by then; swings/EMAs/RSI are computed on
+  that window only (no look-ahead). Live, each strategy is evaluated once per
+  newly closed 1H bar and fills at market; the backtest fills at the level.
+- Exits: three targets + trailing stop (6.4c) and a 72-hour time exit.
+- Strategies: `strategy_pa.py` (price action, MTF-TASR) and `smc.py`
+  (Smart Money Concepts: first retest of a fresh 1H order block or fair
+  value gap in the 4H trend direction; targets at swing liquidity / 4H
+  levels). The scheduler trades both (price action first; one position per
+  symbol, tagged with its `strategy`).
+- Charts levels, the Price Triggers prefill and the PDF report use the
+  price-action plan for the next 1H bar from the same engine.
+- Backtests: `backtest.py` (price action, `/backtest`, `/backtest/data`) and
+  `smc_backtest.py` (`/smc/backtest/data`, run ids prefixed `smc_`); symbols
+  run in parallel processes. `/smc/setups` shows the live SMC plan per symbol.
+
 ### 6.4c Three targets and trailing stop
 
 Every futures position (strategy and Price Trigger rules, paper and live)

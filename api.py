@@ -23,6 +23,7 @@ import app_logger
 import auth
 import db
 import users_api
+import smc_api
 import options_api
 import options_tables_api
 import options_trading
@@ -168,6 +169,7 @@ app.include_router(auth.router)
 app.include_router(users_api.router)
 app.include_router(options_tables_api.router)  # paged option grids, before /options/{...} routes
 app.include_router(options_api.router)
+app.include_router(smc_api.router)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trading_router)
 

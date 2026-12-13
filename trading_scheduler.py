@@ -1,27 +1,17 @@
 """
 Live Trading Scheduler (runs every 10 minutes)
 =================================================
-On each tick, for every symbol (BTCUSD, ETHUSD, SOLUSD, XAUTUSD, SLVONUSD):
-  1. Pull fresh 4H/1H/15M candles (reuses fetch_data.py).
-  2. Build the current MTF-TASR trade plan (reuses analyze.py - the EXACT
-     same engine behind the live PDF report and the backtester).
-  3. If a position is already open on this symbol: check whether the most
-     recent completed candle breached its Stop-Loss or Take-Profit and,
-     if so, close it out (paper mode: simulated locally; live mode: the
-     bracket orders already placed on Delta Exchange handle the actual
-     exit - this step reconciles our local records against the exchange).
-  4. If flat: check whether the latest completed 15M candle qualifies as a
-     CONFIRMED entry signal, using the identical three-part confirmation
-     rule validated in backtest.py (candle-close confirmation + RSI on the
-     correct side of 50 + volume >= its own 20-bar average) - this is the
-     filter combination that backtesting showed raises win rate from ~55%
-     to ~75-90% versus taking every raw level touch.
-  5. If confirmed AND risk_manager.can_open_new_position() allows it:
-     size the position via fixed-fractional risk management and either
-     log a PAPER_ENTRY (simulated) or execute a LIVE_ENTRY (real bracket
-     order with mandatory stop-loss) depending on the current mode.
-  6. Every decision - trade or skip, and why - is written to the decision
-     log so the full reasoning trail is auditable from the UI.
+Runs the SAME strategies, with the SAME code, as the backtests
+(strategy_core.py): the price-action strategy (strategy_pa.py) and the SMC
+order-block/FVG strategy (smc.py). On each tick, for every symbol:
+  1. Pull fresh 4H/1H candles (fetch_data.py).
+  2. Open position: targets / trailing stop / 72h time exit (exit_manager.py).
+  3. Flat: for each strategy, evaluate the newest CLOSED 1H bar exactly like
+     the backtest evaluates bar i (plan from the 300 closed bars before it,
+     signal on the bar itself) - once per bar. The first strategy with a
+     signal opens the position at market (one position per symbol), sized
+     by the Risk Management risk % with the stop capped at 2x the T1 distance.
+  4. Every decision - trade or skip, and why - goes to the decision log.
 
 SAFETY: this module NEVER places a live order unless risk_manager.get_mode()
 == "live" AND valid credentials are configured AND the position passes
@@ -40,7 +30,10 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 import app_logger
 import exit_manager
-from trade_rules import split_contracts
+import strategy_core
+from smc import SMC
+from strategy_pa import PriceAction
+from trade_rules import cap_stop_loss, split_contracts
 import db
 from db import scheduler_state
 import fetch_data
@@ -114,16 +107,6 @@ def _persist_status():
     })
 
 
-def _prepare(df):
-    df = df.copy()
-    df = find_swings(df)
-    df["ema20"] = ema(df["close"], 20)
-    df["ema50"] = ema(df["close"], 50)
-    df["rsi14"] = compute_rsi(df["close"], 14)
-    df["vol_ma"] = compute_volume_ma(df["volume"], period=20)
-    return df
-
-
 def _current_equity():
     """Paper mode: starting paper equity + all-time realized paper P&L.
     Live mode: queries the real account balance from Delta Exchange. Falls
@@ -150,86 +133,69 @@ def _current_equity():
         return cfg["paper_starting_equity"], "paper_fallback_broker_error"
 
 
-def _check_signal(symbol):
-    """Builds the current trade plan and checks the latest COMPLETED 15M
-    candle for a confirmed entry signal. Returns a dict describing the
-    outcome either way (signal found + details, or no-signal + why)."""
-    from analyze import analyze as analyze_tf  # local import avoids any import-order surprises
-
-    h4, df_h4 = analyze_tf(symbol, "4h")
-    h1, df_h1 = analyze_tf(symbol, "1h")
-    m15, df_m15 = analyze_tf(symbol, "15m")
-    plan = build_trade_plan(h4, h1, m15)
-
-    df_m15 = _prepare(df_m15)
-    last = df_m15.iloc[-1]
-    bar_open, bar_high, bar_low, bar_close = float(last["open"]), float(last["high"]), float(last["low"]), float(last["close"])
-    bar_rsi = float(last["rsi14"])
-    bar_volume = float(last["volume"])
-    bar_vol_ma = last["vol_ma"]
-
-    bias = plan["bias"]
-    take_buy = "BUY-ON-DIPS" in bias or "RANGE" in bias
-    take_sell = "SELL-ON-RISE" in bias or "RANGE" in bias
-
-    triggered = None
-    if take_buy and bar_low <= plan["buy_entry"] <= bar_high:
-        triggered = ("buy", plan["buy_entry"], plan["buy_sl"], plan["buy_t1"])
-    elif take_sell and bar_low <= plan["sell_entry"] <= bar_high:
-        triggered = ("sell", plan["sell_entry"], plan["sell_sl"], plan["sell_t1"])
-    t2 = plan.get(f"{triggered[0]}_t2") if triggered else None
-    t3 = plan.get(f"{triggered[0]}_t3") if triggered else None
-
-    if not triggered:
-        return {"signal": False, "reason": f"No level touch this bar (bias={bias}).", "plan": plan,
-                "current_price": plan["current_price"], "bias": bias}
-
-    side, entry, sl, t1 = triggered
-    if side == "buy":
-        passes = is_bullish_confirmation(bar_open, bar_high, bar_low, bar_close) and bar_rsi <= RSI_NEUTRAL
-    else:
-        passes = is_bearish_confirmation(bar_open, bar_high, bar_low, bar_close) and bar_rsi >= RSI_NEUTRAL
-    if passes:
-        passes = is_volume_confirmed(bar_volume, bar_vol_ma, VOLUME_MULT)
-
-    if not passes:
-        return {
-            "signal": False,
-            "reason": f"Level touched ({side} @ {entry:.4f}) but failed candle/RSI/volume confirmation.",
-            "plan": plan, "current_price": plan["current_price"], "bias": bias,
-        }
-
-    return {
-        "signal": True, "side": side, "entry": entry, "stop_loss": sl, "take_profit": t1,
-        "take_profit_2": t2, "take_profit_3": t3,
-        "confluence": plan["confluence"], "bias": bias, "current_price": plan["current_price"],
-    }
+STRATEGIES = [PriceAction(), SMC()]   # checked in this order; the first signal on a symbol trades
 
 
-def _check_exit(symbol, position, current_price):
-    """Paper-mode exit check: did the latest price breach SL or TP? (Live
-    mode positions are protected by their own bracket orders already
-    resting on the exchange, so this is purely a local bookkeeping check,
-    not a safety mechanism, for live positions)."""
-    side = position["side"]
-    sl, tp = position["stop_loss"], position["take_profit"]
-    if side == "buy":
-        if current_price <= sl:
-            return "SL", sl
-        if current_price >= tp:
-            return "T1", tp
-    else:
-        if current_price >= sl:
-            return "SL", sl
-        if current_price <= tp:
-            return "T1", tp
-    return None, None
+def _load_candles(symbol):
+    """The candles fetch_data.main() just saved (1H + 4H, UTC)."""
+    df_1h = pd.read_csv(os.path.join(DATA_DIR, f"{symbol}_1h.csv"), parse_dates=["datetime"])
+    df_4h = pd.read_csv(os.path.join(DATA_DIR, f"{symbol}_4h.csv"), parse_dates=["datetime"])
+    return df_1h, df_4h
+
+
+def _mark_price(symbol):
+    return float(fetch_data.fetch_ticker(symbol)["mark_price"])
+
+
+def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg):
+    """Opens a position for a backtest-identical signal at the CURRENT price
+    (the signal is confirmed on the closed 1H bar, so live/paper fills at
+    market). Returns (action, text) or raises to be logged by the caller."""
+    side = "buy" if setup["side"] == "BUY" else "sell"
+    t1, t2, t3 = setup["t1"], setup["t2"], setup["t3"]
+    price = _mark_price(symbol)
+    sl = setup["sl"]
+    if not ((sl < price < t1) if side == "buy" else (t1 < price < sl)):
+        return "skip", (f"{strategy.label}: signal on the closed bar, but price {price:g} is already past the "
+                        f"stop {sl:g} / T1 {t1:g} - no entry.")
+    sl, capped = cap_stop_loss(side, price, sl, t1)
+    size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], price, sl)
+    levels = f"SL={sl:.4f}{' (capped)' if capped else ''} T1={t1:.4f} T2={t2:.4f} T3={t3:.4f}"
+    tags = {"strategy": strategy.name, "setup": setup.get("setup"), "confluence": setup.get("confluence")}
+    if mode == "paper":
+        rm.open_position(symbol, side, price, sl, t1, size, order_ids={"paper": True, **tags},
+                         take_profit_2=t2, take_profit_3=t3, strategy=strategy.name)
+        text = (f"[{strategy.label}] PAPER {side.upper()} {symbol} @ {price:.4f} {levels} size={size:.6f} "
+                f"(signal level {setup['entry_price']:.4f}; {setup.get('confluence')})")
+        rm.log_decision(symbol, "PAPER_ENTRY", text, {"equity": equity, "equity_source": equity_source,
+                                                      "risk_amount": risk_amount, "strategy": strategy.name})
+        return "paper_entry", text
+    creds = cs.load_credentials()
+    if not creds:
+        return "error", "Mode is 'live' but no credentials are configured - entry skipped."
+    broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+    product = broker.get_product(symbol)
+    lots = max(1, round(size / float(product.get("contract_value", 1) or 1)))
+    order_resp = broker.place_multi_target_entry(
+        product_id=product["id"], size=lots, side=side, entry_type="market_order", stop_loss_price=sl,
+        targets=list(zip((t1, t2, t3), split_contracts(lots))))
+    order_resp.update(product_id=product["id"], **tags)
+    rm.open_position(symbol, side, price, sl, t1, lots, order_ids=order_resp, take_profit_2=t2, take_profit_3=t3,
+                     strategy=strategy.name)
+    text = f"[{strategy.label}] LIVE {side.upper()} {symbol} @ ~{price:.4f} {levels} lots={lots} split={split_contracts(lots)}"
+    rm.log_decision(symbol, "LIVE_ENTRY", text, {"equity": equity, "equity_source": equity_source,
+                                                 "risk_amount": risk_amount, "order_ids": order_resp,
+                                                 "strategy": strategy.name})
+    return "live_entry", text
 
 
 def run_cycle():
-    """Executes exactly one full scan across all 5 symbols. This is the
-    function the scheduler calls every 10 minutes - also callable directly
-    for manual/testing invocation via the API."""
+    """One scan of all symbols (every 10 minutes, or via run-once).
+
+    Exits: every open position goes through exit_manager (targets, trailing
+    stop, 72h time exit) - the price monitor also does this every 15 s.
+    Entries: each strategy is evaluated ONCE per newly closed 1H bar, with
+    exactly the backtest's rules (strategy_core.live_signal)."""
     global _last_run
     results = []
     rm.ensure_today_row(rm.get_config()["paper_starting_equity"])
@@ -247,111 +213,84 @@ def run_cycle():
     cfg = rm.get_config()
 
     def _snapshot(symbol, action, reason, current_price=None, bias=None):
+        prev = _symbol_snapshots.get(symbol) or {}
         _symbol_snapshots[symbol] = {
-            "bias": bias, "current_price": current_price,
+            "bias": bias if bias is not None else prev.get("bias"),
+            "current_price": current_price if current_price is not None else prev.get("current_price"),
             "last_action": action, "last_reason": reason,
             "updated_at": datetime.now(timezone.utc).isoformat(),
+            "last_bars": prev.get("last_bars", {}),
         }
 
     for symbol in SYMBOLS:
         try:
             position = rm.get_open_position(symbol)
-
             if position:
-                info = _check_signal(symbol)  # also gives us current_price cheaply
-                current_price = info["current_price"]
-                # Three targets + trailing stop (exit_manager.py); the price
-                # monitor also runs this every 15 s.
-                events = exit_manager.manage_position(position, current_price)
+                price = _mark_price(symbol)
+                events = exit_manager.manage_position(position, price)
                 for ev in events:
                     results.append({"symbol": symbol, "action": ev["action"], "pnl": ev["pnl"]})
                 if events:
-                    _snapshot(symbol, events[-1]["action"].upper(), events[-1]["text"], current_price, info.get("bias"))
+                    _snapshot(symbol, events[-1]["action"].upper(), events[-1]["text"], price)
                 still = rm.get_open_position(symbol)
                 if still and not events:
                     nxt = still.get("next_target")
-                    text = (f"Position open: stop {still['stop_loss']:g}"
-                            f"{' (trailing)' if still.get('trailing_active') else ''}, "
-                            f"next target {nxt:g}" if nxt is not None else f"Position open: stop {still['stop_loss']:g}")
-                    rm.log_decision(symbol, "HOLD", text, {"current_price": current_price, "targets_hit": still.get("targets_hit")})
+                    text = (f"Position open ({still.get('strategy') or 'manual'}): stop {still['stop_loss']:g}"
+                            f"{' (trailing)' if still.get('trailing_active') else ''}"
+                            + (f", next target {nxt:g}" if nxt is not None else ""))
+                    rm.log_decision(symbol, "HOLD", text, {"current_price": price, "targets_hit": still.get("targets_hit")})
                     results.append({"symbol": symbol, "action": "hold"})
-                    _snapshot(symbol, "HOLD", text, current_price, info.get("bias"))
+                    _snapshot(symbol, "HOLD", text, price)
                 continue
 
-            allowed, deny_reason = rm.can_open_new_position(symbol)
-            if not allowed:
-                rm.log_decision(symbol, "SKIP", deny_reason)
-                results.append({"symbol": symbol, "action": "skip", "reason": deny_reason})
-                _snapshot(symbol, "SKIP", deny_reason)
-                continue
-
-            info = _check_signal(symbol)
-            if not info["signal"]:
-                rm.log_decision(symbol, "NO_SIGNAL", info["reason"])
-                results.append({"symbol": symbol, "action": "no_signal", "reason": info["reason"]})
-                _snapshot(symbol, "NO_SIGNAL", info["reason"], info["current_price"], info.get("bias"))
-                continue
-
-            side, entry, sl, tp = info["side"], info["entry"], info["stop_loss"], info["take_profit"]
-            tp2, tp3 = info.get("take_profit_2"), info.get("take_profit_3")
-            size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], entry, sl)
-            targets_text = f"T1={tp:.4f} T2={tp2:.4f} T3={tp3:.4f}" if tp2 and tp3 else f"TP={tp:.4f}"
-
-            if mode == "paper":
-                rm.open_position(symbol, side, entry, sl, tp, size, order_ids={"paper": True},
-                                 take_profit_2=tp2, take_profit_3=tp3)
-                reason_text = (f"{side.upper()} {symbol} @ {entry:.4f} SL={sl:.4f} {targets_text} "
-                                f"size={size:.6f} (confluence={info['confluence']})")
-                rm.log_decision(symbol, "PAPER_ENTRY", reason_text,
-                                 {"equity": equity, "equity_source": equity_source, "risk_amount": risk_amount})
-                results.append({"symbol": symbol, "action": "paper_entry", "side": side, "entry": entry})
-                _snapshot(symbol, "PAPER_ENTRY", reason_text, info["current_price"], info.get("bias"))
-            else:
-                creds = cs.load_credentials()
-                if not creds:
-                    rm.log_decision(symbol, "ERROR", "Mode is 'live' but no credentials are configured - entry skipped.")
-                    results.append({"symbol": symbol, "action": "error", "reason": "no_credentials"})
-                    _snapshot(symbol, "ERROR", "Mode is 'live' but no credentials are configured.",
-                              info["current_price"], info.get("bias"))
+            df_1h, df_4h = _load_candles(symbol)
+            snap = _symbol_snapshots.get(symbol) or {}
+            last_bars = dict(snap.get("last_bars") or {})
+            decided = False
+            for strategy in STRATEGIES:
+                sig = strategy_core.live_signal(strategy, symbol, df_1h, df_4h)
+                bar_time = sig["bar_time"]
+                plan = sig["plan"] or {}
+                bias = plan.get("bias")
+                if bar_time is None or last_bars.get(strategy.name) == bar_time:
+                    continue  # this closed bar was already evaluated for this strategy
+                last_bars[strategy.name] = bar_time
+                _symbol_snapshots[symbol] = {**(_symbol_snapshots.get(symbol) or {}), "last_bars": last_bars}
+                if not sig["setup"]:
+                    why = ("touched the level but failed the confirmation filters" if sig["rejected"]
+                           else "no level touch on the closed bar")
+                    rm.log_decision(symbol, "NO_SIGNAL", f"[{strategy.label}] {bar_time}: {why} ({bias}).",
+                                    {"strategy": strategy.name})
+                    results.append({"symbol": symbol, "action": "no_signal", "strategy": strategy.name})
+                    _snapshot(symbol, "NO_SIGNAL", f"[{strategy.label}] {why}", float(sig["bar"]["close"]), bias)
                     continue
+                allowed, deny_reason = rm.can_open_new_position(symbol)
+                if not allowed:
+                    rm.log_decision(symbol, "SKIP", f"[{strategy.label}] signal, but {deny_reason}")
+                    results.append({"symbol": symbol, "action": "skip", "reason": deny_reason})
+                    _snapshot(symbol, "SKIP", deny_reason, None, bias)
+                    decided = True
+                    break
                 try:
-                    broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
-                    product = broker.get_product(symbol)
-                    product_id = product["id"]
-                    contract_value = float(product.get("contract_value", 1) or 1)
-                    lots = max(1, round(size / contract_value))
-                    order_side = "buy" if side == "buy" else "sell"
-                    if tp2 and tp3:
-                        parts = split_contracts(lots)
-                        order_resp = broker.place_multi_target_entry(
-                            product_id=product_id, size=lots, side=order_side, entry_type="market_order",
-                            stop_loss_price=sl, targets=list(zip((tp, tp2, tp3), parts)),
-                        )
-                        order_resp["product_id"] = product_id
-                    else:
-                        order_resp = broker.place_bracket_entry(
-                            product_id=product_id, size=lots, side=order_side,
-                            entry_type="market_order", stop_loss_price=sl, take_profit_price=tp,
-                        )
-                    rm.open_position(symbol, side, entry, sl, tp, lots, order_ids=order_resp,
-                                     take_profit_2=tp2, take_profit_3=tp3)
-                    reason_text = f"{side.upper()} {symbol} @ {entry:.4f} SL={sl:.4f} {targets_text} lots={lots}"
-                    rm.log_decision(symbol, "LIVE_ENTRY", reason_text,
-                                     {"equity": equity, "equity_source": equity_source,
-                                      "risk_amount": risk_amount, "order_ids": order_resp})
-                    results.append({"symbol": symbol, "action": "live_entry", "side": side, "entry": entry})
-                    _snapshot(symbol, "LIVE_ENTRY", reason_text, info["current_price"], info.get("bias"))
+                    action, text = _open_from_setup(symbol, strategy, sig["setup"], mode, equity, equity_source, cfg)
                 except DeltaBrokerError as e:
-                    rm.log_decision(symbol, "ERROR", f"Live order failed: {e}")
+                    action, text = "error", f"Live order failed: {e}"
                     app_logger.log_error("scheduler", f"Live order failed for {symbol}: {e}", {"symbol": symbol})
-                    results.append({"symbol": symbol, "action": "error", "reason": str(e)})
-                    _snapshot(symbol, "ERROR", f"Live order failed: {e}", info["current_price"], info.get("bias"))
+                if action in ("skip", "error"):
+                    rm.log_decision(symbol, action.upper(), text, {"strategy": strategy.name})
+                results.append({"symbol": symbol, "action": action, "strategy": strategy.name})
+                _snapshot(symbol, action.upper(), text, None, bias)
+                if action in ("paper_entry", "live_entry"):
+                    decided = True
+                    break
+            if not decided and symbol not in _symbol_snapshots:
+                _snapshot(symbol, "WAIT", "Waiting for the next closed 1H bar.")
 
         except Exception as e:
             traceback.print_exc()
             rm.log_decision(symbol, "ERROR", f"Unhandled exception during cycle: {e}")
             app_logger.log_error("scheduler", f"Unhandled exception during cycle for {symbol}: {e}",
-                                  {"symbol": symbol, "traceback": traceback.format_exc()})
+                                 {"symbol": symbol, "traceback": traceback.format_exc()})
             results.append({"symbol": symbol, "action": "error", "reason": str(e)})
             _snapshot(symbol, "ERROR", f"Unhandled exception during cycle: {e}")
 
@@ -417,5 +356,10 @@ def restore_scheduler_if_needed():
     automatically so an unattended backend restart doesn't silently stop
     trading. No-op if the status file doesn't exist or says not-running."""
     persisted = _load_status_file()
+    # Remember which closed bars were already evaluated, so a restart can't
+    # act twice on the same signal.
+    for symbol, snap in (persisted.get("symbols") or {}).items():
+        if isinstance(snap, dict):
+            _symbol_snapshots.setdefault(symbol, snap)
     if persisted.get("running"):
         start_scheduler()

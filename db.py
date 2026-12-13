@@ -186,6 +186,7 @@ positions = Table(
     Column("initial_size", Money, nullable=True),
     Column("initial_stop_loss", Money, nullable=True),
     Column("targets_hit", Integer, nullable=True),
+    Column("strategy", String(20), nullable=True),   # price_action / smc / price_trigger
 )
 
 trades = Table(
@@ -203,6 +204,7 @@ trades = Table(
     Column("opened_at", UtcDateTime, nullable=False),
     Column("closed_at", UtcDateTime, nullable=True, index=True),
     Column("is_paper", Boolean, nullable=False),
+    Column("strategy", String(20), nullable=True),
     # paper equity = start + SUM(pnl) WHERE is_paper (index-only scan)
     Index("ix_trades_paper_pnl", "is_paper", "pnl"),
 )

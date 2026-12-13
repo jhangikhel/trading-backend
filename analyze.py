@@ -31,19 +31,20 @@ def load(symbol, res):
 
 
 def find_swings(df, left=2, right=2):
-    """Fractal swing high/low detection."""
+    """Fractal swing high/low detection: bar i is a swing high if it holds the
+    FIRST maximum of bars [i-left, i+right] (ties go to the earlier bar), and
+    likewise for lows. Needs `right` bars after i, so the last `right` bars of
+    any series are never swings. Vectorized (same result as the loop)."""
     highs = df["high"].values
     lows = df["low"].values
     n = len(df)
     swing_high = np.zeros(n, dtype=bool)
     swing_low = np.zeros(n, dtype=bool)
-    for i in range(left, n - right):
-        window_h = highs[i - left:i + right + 1]
-        window_l = lows[i - left:i + right + 1]
-        if highs[i] == window_h.max() and np.argmax(window_h) == left:
-            swing_high[i] = True
-        if lows[i] == window_l.min() and np.argmin(window_l) == left:
-            swing_low[i] = True
+    width = left + right + 1
+    if n >= width:
+        from numpy.lib.stride_tricks import sliding_window_view
+        swing_high[left:n - right] = np.argmax(sliding_window_view(highs, width), axis=1) == left
+        swing_low[left:n - right] = np.argmin(sliding_window_view(lows, width), axis=1) == left
     df = df.copy()
     df["swing_high"] = swing_high
     df["swing_low"] = swing_low
@@ -630,11 +631,27 @@ def run_live_analysis():
     Callable entry point (used by both the CLI and the FastAPI service)."""
     ASSETS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD"]
     all_plans = {}
+    # The trade plan comes from the SAME strategy code the backtest and the
+    # live scheduler run (strategy_core / strategy_pa): the plan that applies
+    # to the next 1H bar, built from the closed bars only. The per-timeframe
+    # analyses below are kept for the chart drawings and context notes.
+    import pandas as pd
+    import strategy_core
+    from strategy_pa import PriceAction
+    strategy = PriceAction()
     for symbol in ASSETS:
         h4, df_h4 = analyze(symbol, "4h")
         h1, df_h1 = analyze(symbol, "1h")
         m15, df_m15 = analyze(symbol, "15m")
-        plan = build_trade_plan(h4, h1, m15)
+        raw_1h = pd.read_csv(os.path.join(DATA_DIR, f"{symbol}_1h.csv"), parse_dates=["datetime"])
+        raw_4h = pd.read_csv(os.path.join(DATA_DIR, f"{symbol}_4h.csv"), parse_dates=["datetime"])
+        plan = strategy_core.live_signal(strategy, symbol, raw_1h, raw_4h)["next_plan"]
+        if plan is None:  # not enough closed history yet - fall back to the full-series view
+            plan = build_trade_plan(h4, h1, h1)
+        plan["current_price"] = m15["last_close"]
+        plan["trendline_note_4h"] = h4["trendline_note"]
+        plan["trendline_note_1h"] = h1["trendline_note"]
+        plan["plan_basis"] = "strategy_core: closed 1H bars (same as backtest and live trading)"
         plan["targets_by_timeframe"] = targets_by_timeframe(h4, df_h4, h1, df_h1, m15, df_m15)
         all_plans[symbol] = {"h4": h4, "h1": h1, "m15": m15, "plan": plan}
         print(f"\n=== {symbol} ===")

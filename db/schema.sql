@@ -207,6 +207,7 @@ CREATE TABLE IF NOT EXISTS positions (
 	initial_size FLOAT(53), 
 	initial_stop_loss FLOAT(53), 
 	targets_hit INTEGER, 
+	strategy VARCHAR(20), 
 	PRIMARY KEY (symbol)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -296,6 +297,7 @@ CREATE TABLE IF NOT EXISTS trades (
 	opened_at DATETIME(6) NOT NULL, 
 	closed_at DATETIME(6), 
 	is_paper BOOL NOT NULL, 
+	strategy VARCHAR(20), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

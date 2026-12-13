@@ -19,7 +19,8 @@ BASE = "https://api.india.delta.exchange/v2"
 DATA_BACKTEST_ROOT = os.path.join(os.path.dirname(__file__), "data_backtest")
 
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD"]
-WARMUP_DAYS = 20  # extra history before from_date so indicators/swings have context
+WARMUP_DAYS = 20  # extra 1H history before from_date (>= 300 bars: strategy_core.TRAIL_WINDOW_1H)
+WARMUP_DAYS_4H = 52  # extra 4H history (>= 300 bars: strategy_core.TRAIL_WINDOW_4H), same window live trading sees
 
 
 # Report dates are India days (IST, UTC+05:30): "2026-12-13" means
@@ -79,10 +80,11 @@ def fetch_range_for_backtest(from_date, to_date, run_id):
 
     end_unix = to_unix(to_date, end_of_day=True)
     warm_start_unix = to_unix(from_date) - WARMUP_DAYS * 86400
+    warm_start_4h = to_unix(from_date) - WARMUP_DAYS_4H * 86400
 
     for symbol in SYMBOLS:
         for res in ["4h", "1h"]:
-            df = fetch_candles_range(symbol, res, warm_start_unix, end_unix)
+            df = fetch_candles_range(symbol, res, warm_start_4h if res == "4h" else warm_start_unix, end_unix)
             fname = os.path.join(out_dir, f"{symbol}_{res}.csv")
             df.to_csv(fname, index=False)
             print(f"{symbol} {res}: {len(df)} candles -> {fname}")

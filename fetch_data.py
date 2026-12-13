@@ -17,8 +17,10 @@ ASSETS = {
 }
 
 RESOLUTIONS = {
-    "4h": 3600 * 24 * 48,   # ~48 days of 4h candles (~288 bars) - higher-timeframe trend filter
-    "1h": 3600 * 24 * 12,   # ~12 days of 1h candles (~288 bars) - structure / S-R
+    # >= 300 closed bars each: the strategy window (strategy_core.TRAIL_WINDOW_*),
+    # identical to what the backtest analyzes at every bar.
+    "4h": 3600 * 24 * 56,   # ~56 days of 4h candles (~336 bars) - higher-timeframe trend
+    "1h": 3600 * 24 * 15,   # ~15 days of 1h candles (~360 bars) - structure, levels and entries
     "15m": 3600 * 24 * 3,   # ~3 days of 15m candles (~288 bars) - entry trigger
 }
 

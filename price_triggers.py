@@ -311,7 +311,7 @@ def _execute(t, price):
 
     if mode == "paper":
         rm.open_position(symbol, side, price, sl, tp, size, order_ids={"paper": True, **tags},
-                         take_profit_2=tp2, take_profit_3=tp3)
+                         take_profit_2=tp2, take_profit_3=tp3, strategy=SOURCE_TAG)
         text = (f"PAPER {side.upper()} {symbol} @ {price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
                 f"SL={sl:g}{sl_note} {targets_text} size={size:.6f} risk=${risk_amount:.2f}")
         rm.log_decision(symbol, "TRIGGER_ENTRY", text,
@@ -336,7 +336,7 @@ def _execute(t, price):
         app_logger.log_error("price_triggers", f"Live order failed for trigger #{t['id']}: {e}", {"symbol": symbol})
         return "failed", f"Live order failed: {e}"
     rm.open_position(symbol, side, price, sl, tp, lots, order_ids={**order_resp, **tags},
-                     take_profit_2=tp2, take_profit_3=tp3)
+                     take_profit_2=tp2, take_profit_3=tp3, strategy=SOURCE_TAG)
     text = (f"LIVE {side.upper()} {symbol} @ ~{price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
             f"SL={sl:g}{sl_note} {targets_text} lots={lots} split={split_contracts(lots)} risk=${risk_amount:.2f}")
     rm.log_decision(symbol, "TRIGGER_ENTRY", text,

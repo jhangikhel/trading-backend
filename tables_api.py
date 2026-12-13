@@ -67,6 +67,7 @@ TRADE_COLUMNS = {
     "opened_at": Col(trades.c.opened_at, "time"),
     "closed_at": Col(trades.c.closed_at, "time"),
     "is_paper": Col(trades.c.is_paper, "bool"),
+    "strategy": Col(trades.c.strategy),
 }
 
 
@@ -84,6 +85,7 @@ def trades_page(p: GridParams = Depends(grid_params)):
         "symbol": _eq(trades.c.symbol),
         "side": _eq(trades.c.side),
         "exit_reason": _eq(trades.c.exit_reason),
+        "strategy": _eq(trades.c.strategy),
         "mode": lambda v: trades.c.is_paper.is_(v == "paper"),
         "result": lambda v: trades.c.pnl > 0 if v == "win" else trades.c.pnl <= 0,
         **time_range_bar(trades.c.closed_at),
@@ -148,7 +150,7 @@ def open_positions_with_pnl():
             "take_profit_2": p.get("take_profit_2"), "take_profit_3": p.get("take_profit_3"),
             "targets": p.get("targets"), "targets_hit": p.get("targets_hit"), "next_target": p.get("next_target"),
             "initial_stop_loss": p.get("initial_stop_loss"), "trailing_active": p.get("trailing_active"),
-            "initial_size": p.get("initial_size"),
+            "initial_size": p.get("initial_size"), "strategy": p.get("strategy"),
             "size": p["size"], "units": units,
             "notional": units * mark if units is not None and mark is not None else None,
             "pnl": pnl,

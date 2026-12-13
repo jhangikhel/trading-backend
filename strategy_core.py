@@ -1,0 +1,332 @@
+"""
+Shared strategy engine - ONE code path for backtests and live trading
+=====================================================================
+A strategy (strategy_pa.PriceAction, smc.SMC) only defines two things:
+
+    plan(symbol, w1h, w4h)   -> trade plan as of the last bar of w1h (or None)
+    signal(plan, bar)        -> (setup dict | None, rejected_by_filter: bool)
+
+Everything else lives here and is used identically by the backtest and by
+the live/paper scheduler, so the two can't drift apart:
+
+  - Windows: the plan used to test 1H bar i is built from the 300 CLOSED 1H
+    bars ending at bar i-1 and the 4H bars that had closed by then
+    (prepare_window computes swings/EMAs/RSI/volume MA on that window only,
+    so nothing from later bars can leak in - the fractal swing detector
+    needs 2 bars after a swing, and those simply aren't there yet).
+  - Entry: bar i touches the plan's entry level and passes the strategy's
+    confirmation (backtest: fills at the level; live: checked once per
+    newly closed 1H bar, filled at market - see live_signal).
+  - Exits (trade_rules.py): 65% at T1 (stop -> entry), 25% at T2 (stop ->
+    T1), rest at T3; the current stop is checked first within a bar; after
+    MAX_HOLD_BARS (72 x 1H) the rest closes at the bar's close (TIME).
+  - Accounting: one chronological equity curve across symbols, each trade
+    risking RISK_PER_TRADE of current equity, sized by the stop distance.
+"""
+import os
+from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+
+import analysis_store
+from analyze import compute_rsi, compute_volume_ma, ema, find_swings
+from fetch_data_range import DATA_BACKTEST_ROOT, fetch_range_for_backtest, to_unix
+from trade_rules import EXIT_REASONS, TARGET_SPLITS, stop_reason, trailing_stop
+
+SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD"]
+TRAIL_WINDOW_1H = 300     # closed 1H bars in every analysis window
+TRAIL_WINDOW_4H = 300     # closed 4H bars in every analysis window
+MAX_HOLD_BARS = 72        # 1H bars (~3 days) before the rest of a trade closes (TIME)
+START_CAPITAL = 1000.0
+RISK_PER_TRADE = 0.05     # backtest: 5% of current equity per trade (live uses the Risk config)
+VOLUME_MA_PERIOD = 20
+H1 = pd.Timedelta(hours=1)
+H4 = pd.Timedelta(hours=4)
+
+
+# ---------------------------------------------------------------- windows
+def _rsi(close, period=14):
+    """NumPy twin of analyze.compute_rsi (Wilder EWM, adjust=False,
+    min_periods=period, NaN -> 50) - same numbers, much less overhead."""
+    n = len(close)
+    out = np.full(n, 50.0)
+    if n < 2:
+        return out
+    delta = np.diff(close)
+    gain, loss = np.clip(delta, 0, None), np.clip(-delta, 0, None)
+    a = 1.0 / period
+    ag, al = gain[0], loss[0]
+    for k in range(len(delta)):
+        if k:
+            ag = (1 - a) * ag + a * gain[k]
+            al = (1 - a) * al + a * loss[k]
+        if k + 1 >= period and al != 0:
+            out[k + 1] = 100 - 100 / (1 + ag / al)
+    return out
+
+
+def prepare_window(df):
+    """Swing points, EMA20/50, RSI14 and the volume MA computed on THIS window
+    only (so a window ending at bar i knows nothing about bar i+1)."""
+    df = find_swings(df.reset_index(drop=True))
+    close = df["close"]
+    df["ema20"] = ema(close, 20)
+    df["ema50"] = ema(close, 50)
+    df["rsi14"] = _rsi(close.to_numpy(dtype=float), 14)
+    df["vol_ma"] = compute_volume_ma(df["volume"], period=VOLUME_MA_PERIOD)
+    return df
+
+
+def confirmed_4h(df_4h, as_of):
+    """4H bars that had fully closed by `as_of` (a 1H bar's open time - the
+    same convention the backtest has always used)."""
+    return df_4h[df_4h["datetime"] + H4 <= as_of]
+
+
+def closed_only(df, bar, now=None):
+    """Drops the still-forming last candle (exchange history includes it)."""
+    now = pd.Timestamp(now or datetime.now(timezone.utc))
+    if now.tzinfo is None:
+        now = now.tz_localize("UTC")
+    dt = df["datetime"]
+    if dt.dt.tz is None:
+        dt = dt.dt.tz_localize("UTC")
+    return df[(dt + bar) <= now].reset_index(drop=True)
+
+
+class _Windows:
+    """Prepared windows ending at each 1H bar, with the 4H window cached."""
+
+    def __init__(self, df_1h, df_4h):
+        self.df_1h = df_1h.reset_index(drop=True)
+        self.df_4h = df_4h.reset_index(drop=True)
+        self._k4, self._w4 = None, None
+
+    def h1(self, i):
+        return prepare_window(self.df_1h.iloc[max(0, i - TRAIL_WINDOW_1H + 1):i + 1])
+
+    def h4(self, as_of):
+        conf = confirmed_4h(self.df_4h, as_of)
+        key = len(conf)
+        if key != self._k4:
+            self._k4 = key
+            self._w4 = prepare_window(conf.tail(TRAIL_WINDOW_4H)) if key else None
+        return self._w4
+
+
+def plan_at(strategy, symbol, windows, i, prepared_h1=None):
+    """Plan for testing bar i+1: built from the window ending at bar i."""
+    w1 = prepared_h1 if prepared_h1 is not None else windows.h1(i)
+    w4 = windows.h4(windows.df_1h.iloc[i]["datetime"])
+    if w4 is None or len(w1) < 10 or len(w4) < 10:
+        return None
+    try:
+        return strategy.plan(symbol, w1, w4)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- exits
+def _exit_part(trade, reason, price, fraction, when):
+    if fraction <= 1e-12:
+        return
+    trade["exits"].append({"reason": reason, "price": price, "fraction": round(fraction, 6), "time": str(when)})
+    trade["remaining"] = max(0.0, trade["remaining"] - fraction)
+
+
+def _finish(trade, when, bars_held, still_open=False):
+    """exit_price = size-weighted average of the parts; exit_reason = furthest
+    target reached (T1/T2/T3), else how it ended (SL / TIME / OPEN)."""
+    total = sum(e["fraction"] for e in trade["exits"]) or 1.0
+    trade["exit_price"] = sum(e["price"] * e["fraction"] for e in trade["exits"]) / total
+    trade["exit_time"] = str(when)
+    trade["bars_held"] = bars_held
+    hit = trade["targets_hit"]
+    trade["exit_reason"] = "OPEN" if still_open else (EXIT_REASONS[hit - 1] if hit else trade["exits"][-1]["reason"])
+    trade["final_exit"] = trade["exits"][-1]["reason"]
+    trade["final_sl"] = trade.pop("current_sl")
+    trade.pop("remaining", None)
+
+
+def step_exits(trade, bar, i, now):
+    """Applies one 1H bar to an open backtest trade. True when it's done."""
+    up = trade["side"] == "BUY"
+    bars_held = i - trade["entry_bar"]
+    stop = trade["current_sl"]
+    if (bar["low"] <= stop) if up else (bar["high"] >= stop):
+        _exit_part(trade, stop_reason(trade["targets_hit"]), stop, trade["remaining"], now)
+    else:
+        levels = (trade["t1"], trade["t2"], trade["t3"])
+        while trade["remaining"] > 1e-12 and trade["targets_hit"] < 3:
+            k = trade["targets_hit"]
+            if not ((bar["high"] >= levels[k]) if up else (bar["low"] <= levels[k])):
+                break
+            part = TARGET_SPLITS[k] if k < 2 else trade["remaining"]
+            _exit_part(trade, EXIT_REASONS[k], levels[k], min(part, trade["remaining"]), now)
+            trade["targets_hit"] = k + 1
+            trade["current_sl"] = trailing_stop("buy" if up else "sell", k + 1, trade["entry_price"], levels[0],
+                                                trade["current_sl"])
+    if trade["remaining"] > 1e-12 and bars_held >= MAX_HOLD_BARS:
+        _exit_part(trade, "TIME", bar["close"], trade["remaining"], now)
+    if trade["remaining"] <= 1e-12:
+        _finish(trade, now, bars_held)
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- simulation
+def simulate_symbol(strategy, symbol, df_1h, df_4h):
+    """Walk-forward replay of one symbol. Returns (trades, rejected_by_filters)."""
+    win = _Windows(df_1h, df_4h)
+    n = len(win.df_1h)
+    trades, rejected = [], 0
+    open_trade, plan = None, None
+    for i in range(min(TRAIL_WINDOW_1H, n - 1), n):
+        prepared = win.h1(i)
+        bar = prepared.iloc[-1]
+        now = bar["datetime"]
+        if open_trade is not None:
+            if step_exits(open_trade, bar, i, now):
+                trades.append(open_trade)
+                open_trade = None
+        elif plan is not None:
+            setup, was_rejected = strategy.signal(plan, bar)
+            rejected += int(was_rejected)
+            if setup:
+                open_trade = {
+                    "symbol": symbol, "strategy": strategy.name, "entry_time": str(now), "entry_bar": i,
+                    **setup, "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0, "exits": [],
+                }
+        plan = plan_at(strategy, symbol, win, i, prepared_h1=prepared)
+    if open_trade is not None and n:
+        last = win.df_1h.iloc[n - 1]
+        _exit_part(open_trade, "OPEN", float(last["close"]), open_trade["remaining"], last["datetime"])
+        _finish(open_trade, last["datetime"], n - 1 - open_trade["entry_bar"], still_open=True)
+        trades.append(open_trade)
+    return trades, rejected
+
+
+def _simulate_job(job):
+    strategy, symbol, data_dir = job
+    df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
+    df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
+    if len(df_1h) < 50 or len(df_4h) < 20:
+        return [], 0
+    return simulate_symbol(strategy, symbol, df_1h, df_4h)
+
+
+def run_backtest(strategy, from_date, to_date, run_id=None):
+    """Fetches history, simulates every symbol, applies compounding sizing and
+    stores the run (analysis_store). Returns (summary, trades, equity_curve, dir)."""
+    if run_id is None:
+        run_id = f"{strategy.run_prefix}{from_date}_{to_date}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+    data_dir = fetch_range_for_backtest(from_date, to_date, run_id)
+    from_unix = to_unix(from_date)
+
+    all_trades, rejected = [], 0
+    jobs = [(strategy, symbol, data_dir) for symbol in SYMBOLS]
+    workers = max(1, min(len(jobs), os.cpu_count() or 1))
+    results = None
+    if workers > 1:
+        try:  # symbols are independent -> one process each (CPU-bound pandas work)
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_simulate_job, jobs))
+        except Exception:
+            results = None  # e.g. no process support in this environment -> run serially
+    if results is None:
+        results = [_simulate_job(j) for j in jobs]
+    for trades, r in results:
+        rejected += r
+        # Only trades that ENTERED inside [from_date, to_date] (the rest is warm-up).
+        all_trades += [t for t in trades if pd.Timestamp(t["entry_time"]).timestamp() >= from_unix]
+    all_trades.sort(key=lambda t: t["entry_time"])
+
+    equity, peak, max_dd = START_CAPITAL, START_CAPITAL, 0.0
+    curve = [{"time": from_date, "equity": equity}]
+    for t in all_trades:
+        risk_amount = equity * RISK_PER_TRADE
+        stop_distance = abs(t["entry_price"] - t["sl"])
+        if stop_distance <= 0:
+            continue
+        size = risk_amount / stop_distance
+        direction = 1 if t["side"] == "BUY" else -1
+        pnl = size * (t["exit_price"] - t["entry_price"]) * direction
+        before = equity
+        equity += pnl
+        peak = max(peak, equity)
+        max_dd = max(max_dd, (peak - equity) / peak * 100 if peak > 0 else 0)
+        t.update({"risk_amount": round(risk_amount, 2), "position_size": size, "pnl": round(pnl, 2),
+                  "equity_before": round(before, 2), "equity_after": round(equity, 2),
+                  "r_multiple": round(pnl / risk_amount, 2) if risk_amount else 0})
+        curve.append({"time": t["exit_time"], "equity": round(equity, 2)})
+
+    summary = summarize(strategy, all_trades, equity, max_dd)
+    summary.update({"run_id": run_id, "from_date": from_date, "to_date": to_date,
+                    "signals_rejected_by_filters": rejected})
+    analysis_store.save_backtest(summary, all_trades, curve)
+    return summary, all_trades, curve, os.path.join(DATA_BACKTEST_ROOT, run_id)
+
+
+def _stats(trades):
+    wins = [t for t in trades if t["exit_reason"] in EXIT_REASONS]   # reached at least T1
+    losses = [t for t in trades if t["exit_reason"] == "SL"]
+    decisive = len(wins) + len(losses)
+    return wins, losses, (len(wins) / decisive * 100) if decisive else 0.0
+
+
+def summarize(strategy, trades, equity, max_dd):
+    wins, losses, win_rate = _stats(trades)
+    by_symbol = {}
+    for symbol in SYMBOLS:
+        st = [t for t in trades if t["symbol"] == symbol]
+        sw, sl, swr = _stats(st)
+        by_symbol[symbol] = {
+            "trades": len(st), "wins": len(sw), "losses": len(sl), "time_exits": len(st) - len(sw) - len(sl),
+            "win_rate": round(swr, 1), "total_pnl": round(sum(t.get("pnl", 0) for t in st), 2),
+            "avg_bars_to_win": round(float(np.mean([t["bars_held"] for t in sw])), 1) if sw else None,
+        }
+    by_tier = {}
+    for tier in strategy.tiers:
+        tt = [t for t in trades if t.get("confluence_tier") == tier]
+        tw, tl, twr = _stats(tt)
+        by_tier[tier] = {"trades": len(tt), "wins": len(tw), "losses": len(tl), "win_rate": round(twr, 1)}
+    avg_win_bars = round(float(np.mean([t["bars_held"] for t in wins])), 1) if wins else None
+    gross_win = sum(t["pnl"] for t in trades if t.get("pnl", 0) > 0)
+    gross_loss = sum(-t["pnl"] for t in trades if t.get("pnl", 0) < 0)
+    return {
+        "strategy": strategy.name, "strategy_label": strategy.label,
+        "start_capital": START_CAPITAL, "risk_per_trade_pct": RISK_PER_TRADE * 100,
+        "final_equity": round(equity, 2),
+        "total_return_pct": round((equity - START_CAPITAL) / START_CAPITAL * 100, 2),
+        "total_trades": len(trades), "wins": len(wins), "losses": len(losses),
+        "time_exits": len([t for t in trades if t["exit_reason"] == "TIME"]),
+        "open_trades": len([t for t in trades if t["exit_reason"] == "OPEN"]),
+        "win_rate_pct": round(win_rate, 1), "max_drawdown_pct": round(max_dd, 2),
+        "avg_bars_to_win_1h": avg_win_bars, "avg_hours_to_win": avg_win_bars,
+        "profit_factor": round(gross_win / gross_loss, 2) if gross_loss else None,
+        "expectancy_r_per_trade": round(sum(t.get("r_multiple", 0) for t in trades) / len(trades), 3) if trades else 0.0,
+        "by_symbol": by_symbol, "by_confluence_tier": by_tier, "max_hold_bars": MAX_HOLD_BARS,
+        **strategy.summary_flags(),
+    }
+
+
+# ---------------------------------------------------------------- live
+def live_signal(strategy, symbol, df_1h, df_4h, now=None):
+    """The backtest's decision for the newest CLOSED 1H bar: plan from the
+    window ending at the bar before it, signal tested on it. Returns
+    {"bar_time", "plan", "setup", "rejected", "next_plan"}; next_plan is the
+    plan that will apply to the next bar (shown on the Charts / report)."""
+    df_1h = closed_only(df_1h, H1, now)
+    df_4h = closed_only(df_4h, H4, now)
+    win = _Windows(df_1h, df_4h)
+    i = len(win.df_1h) - 1
+    if i < 1:
+        return {"bar_time": None, "plan": None, "setup": None, "rejected": False, "next_plan": None}
+    plan = plan_at(strategy, symbol, win, i - 1)
+    prepared = win.h1(i)
+    bar = prepared.iloc[-1]
+    setup, rejected = (strategy.signal(plan, bar) if plan is not None else (None, False))
+    return {"bar_time": str(bar["datetime"]), "bar": bar, "plan": plan, "setup": setup, "rejected": rejected,
+            "next_plan": plan_at(strategy, symbol, win, i, prepared_h1=prepared)}

@@ -174,7 +174,7 @@ def get_all_open_positions():
 
 
 def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order_ids=None,
-                  take_profit_2=None, take_profit_3=None):
+                  take_profit_2=None, take_profit_3=None, strategy=None):
     """take_profit is T1; with T2/T3 the position exits in three parts
     (exit_manager.py / trade_rules.py). Without them it's a single target."""
     with _begin() as conn:
@@ -182,7 +182,7 @@ def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order
             symbol=symbol, side=side, entry_price=entry_price, stop_loss=stop_loss,
             take_profit=take_profit, size=size, opened_at=db.now_utc(), order_ids=order_ids or {},
             take_profit_2=take_profit_2, take_profit_3=take_profit_3, initial_size=size,
-            initial_stop_loss=stop_loss, targets_hit=0))
+            initial_stop_loss=stop_loss, targets_hit=0, strategy=strategy))
 
 
 def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expected_targets_hit,
@@ -210,7 +210,7 @@ def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expecte
         conn.execute(trades.insert().values(
             symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
             take_profit=exit_price, size=close_size, exit_price=exit_price, exit_reason=exit_reason,
-            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper))
+            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper, strategy=pos.strategy))
         remaining = pos.size - close_size
         if remaining <= max(1e-12, abs(pos.size) * 1e-9):
             conn.execute(positions.delete().where(positions.c.symbol == symbol))
@@ -257,7 +257,7 @@ def close_position(symbol, exit_price, exit_reason, is_paper):
         conn.execute(trades.insert().values(
             symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
             take_profit=pos.take_profit, size=pos.size, exit_price=exit_price, exit_reason=exit_reason,
-            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper))
+            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper, strategy=pos.strategy))
         conn.execute(positions.delete().where(positions.c.symbol == symbol))
         conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
                      .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))
