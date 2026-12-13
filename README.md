@@ -394,6 +394,33 @@ against T1 - so the scheduler, backtests, Charts levels and the PDF report),
 and to Price Trigger rules: when created, and again at the real fill price
 when they fire. Plans list what was moved in `plan["sl_adjustments"]`.
 
+### 6.4c Three targets and trailing stop
+
+Every futures position (strategy and Price Trigger rules, paper and live)
+exits in three parts (`trade_rules.py`, `exit_manager.py`):
+
+| Event | Exit | Stop moves to |
+|---|---|---|
+| T1 reached | 65% of the original size | entry (breakeven) |
+| T2 reached | 25% | T1 |
+| T3 reached | the rest (10%) | - |
+
+- Levels: T1/T2 from the strategy (or the rule), T3 = the next 4H level
+  beyond T2, else T2 + (T2 - T1). Rules default T2 = T1 + (T1 - entry).
+- Positions keep `take_profit` (T1), `take_profit_2/3`, `initial_size`,
+  `initial_stop_loss`, `targets_hit`; `stop_loss` is the current (trailing)
+  stop. Each partial exit is its own trade row (T1, T2, T3, SL, BE_STOP,
+  T1_STOP).
+- Paper: checked every 15 s by the price monitor and on every strategy
+  cycle (compare-and-set on `targets_hit`, so never double-booked).
+- Live: entry + reduce-only stop + three reduce-only limit take-profits
+  (contracts split 65/25/10, rounded, earlier targets first: 1 -> 1/0/0,
+  2 -> 1/1/0, 10 -> 7/2/1). When a target fills the stop order is replaced
+  at the new level; if that fails the rest is closed at market.
+- Backtests simulate the same exits (stop checked first within a bar); a
+  trade's `exit_price` is the size-weighted average, `exit_reason` the
+  furthest target reached, `exits` lists each part.
+
 ### 6.5a Options (Price Triggers -> Options tab)
 
 `options_market.py` (public Delta data: chain, quotes, IV/greeks, candles),

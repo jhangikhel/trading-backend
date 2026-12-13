@@ -202,6 +202,11 @@ CREATE TABLE IF NOT EXISTS positions (
 	size FLOAT(53) NOT NULL, 
 	opened_at DATETIME(6) NOT NULL, 
 	order_ids LONGTEXT, 
+	take_profit_2 FLOAT(53), 
+	take_profit_3 FLOAT(53), 
+	initial_size FLOAT(53), 
+	initial_stop_loss FLOAT(53), 
+	targets_hit INTEGER, 
 	PRIMARY KEY (symbol)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -213,6 +218,8 @@ CREATE TABLE IF NOT EXISTS price_triggers (
 	side VARCHAR(4) NOT NULL, 
 	stop_loss FLOAT(53) NOT NULL, 
 	take_profit FLOAT(53) NOT NULL, 
+	take_profit_2 FLOAT(53), 
+	take_profit_3 FLOAT(53), 
 	mode VARCHAR(10) NOT NULL, 
 	note VARCHAR(200), 
 	status VARCHAR(12) NOT NULL DEFAULT 'active', 

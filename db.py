@@ -41,7 +41,7 @@ from sqlalchemy import (
     LargeBinary, MetaData, SmallInteger, String, Table, Text, create_engine, event, inspect,
 )
 from sqlalchemy.dialects import mysql
-from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.schema import CreateColumn, CreateIndex, CreateTable
 from sqlalchemy.types import TypeDecorator
 from dotenv import load_dotenv
 
@@ -179,6 +179,13 @@ positions = Table(
     Column("size", Money, nullable=False),
     Column("opened_at", UtcDateTime, nullable=False),
     Column("order_ids", JSONText, nullable=True),
+    # Three-target exits (trade_rules.py): take_profit is T1. size is what is
+    # still open; stop_loss is the CURRENT (trailing) stop.
+    Column("take_profit_2", Money, nullable=True),
+    Column("take_profit_3", Money, nullable=True),
+    Column("initial_size", Money, nullable=True),
+    Column("initial_stop_loss", Money, nullable=True),
+    Column("targets_hit", Integer, nullable=True),
 )
 
 trades = Table(
@@ -252,6 +259,8 @@ price_triggers = Table(
     Column("side", String(4), nullable=False),
     Column("stop_loss", Money, nullable=False),
     Column("take_profit", Money, nullable=False),
+    Column("take_profit_2", Money, nullable=True),
+    Column("take_profit_3", Money, nullable=True),
     Column("mode", String(10), nullable=False),  # paper/live at creation; only fires in that mode
     Column("note", String(200), nullable=True),
     Column("status", String(12), nullable=False, server_default="active", index=True),
@@ -520,6 +529,25 @@ OBSOLETE_INDEXES = {
 }
 
 
+def _migrate_columns(eng):
+    """Adds columns defined after a table was created (nullable ones only -
+    create_all() never alters existing tables)."""
+    insp = inspect(eng)
+    existing_tables = set(insp.get_table_names())
+    for table in metadata.sorted_tables:
+        if table.name not in existing_tables:
+            continue
+        have = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in have:
+                continue
+            if not col.nullable:
+                raise RuntimeError(f"Can't auto-add NOT NULL column {table.name}.{col.name}")
+            ddl = str(CreateColumn(col).compile(dialect=eng.dialect))
+            with eng.begin() as conn:
+                conn.exec_driver_sql(f"ALTER TABLE {table.name} ADD COLUMN {ddl}")
+
+
 def _migrate_indexes(eng):
     """create_all() only creates missing TABLES - add indexes defined later to
     tables that already exist, and drop the ones they replace."""
@@ -544,6 +572,7 @@ def get_engine():
             if _engine is None:
                 eng = _make_engine()
                 metadata.create_all(eng)
+                _migrate_columns(eng)
                 _migrate_indexes(eng)
                 with eng.begin() as conn:
                     _seed(conn)

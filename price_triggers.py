@@ -17,7 +17,8 @@ SAFETY - a trigger goes through the SAME gates as the automated strategy:
     concurrent positions cap, and the daily loss circuit breaker.
   - Position size is risk-based (risk_per_trade_pct of current equity over
     the stop distance), exactly like the strategy - never an arbitrary size.
-  - Live entries use DeltaBroker.place_bracket_entry(), so the stop-loss is
+  - Live entries use DeltaBroker.place_multi_target_entry() (stop + three
+    take-profit orders, 65/25/10 %, trailing stop - exit_manager.py), so the stop-loss is
     placed on the exchange immediately (and the entry is unwound if that
     fails).
   - Each trigger remembers the mode (paper/live) it was created in. If the
@@ -56,7 +57,8 @@ import fetch_data
 import risk_manager as rm
 import trading_scheduler as ts
 from delta_broker import DeltaBroker, DeltaBrokerError
-from trade_rules import MAX_SL_TO_TARGET, cap_stop_loss
+from trade_rules import MAX_SL_TO_TARGET, cap_stop_loss, default_targets, split_contracts, validate_targets
+import exit_manager
 
 CHECK_SECONDS = 15
 SYMBOLS = list(fetch_data.ASSETS.keys())
@@ -166,7 +168,10 @@ def validate_levels(side, entry, stop_loss, take_profit):
     return None
 
 
-def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profit, note=None, created_by=None):
+def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profit, note=None, created_by=None,
+                   take_profit_2=None, take_profit_3=None):
+    """take_profit is T1. T2/T3 default to T1 + (T1 - entry) and T2 + (T2 - T1);
+    the position exits 65% / 25% / 10% at T1 / T2 / T3 with a trailing stop."""
     symbol = (symbol or "").upper()
     if symbol not in SYMBOLS:
         raise TriggerError(f"symbol must be one of {SYMBOLS}")
@@ -178,6 +183,12 @@ def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profi
         if v is None or v <= 0:
             raise TriggerError(f"{name} must be a positive number")
     err = validate_levels(side, trigger_price, stop_loss, take_profit)
+    if err:
+        raise TriggerError(err)
+    d2, d3 = default_targets(side, trigger_price, take_profit)
+    take_profit_2 = take_profit_2 if take_profit_2 else d2
+    take_profit_3 = take_profit_3 if take_profit_3 else (d3 if take_profit_2 == d2 else take_profit_2 + (take_profit_2 - take_profit))
+    err = validate_targets(side, trigger_price, take_profit, take_profit_2, take_profit_3)
     if err:
         raise TriggerError(err)
     # Stop-loss cap (trade_rules.py): at most 2x the target distance.
@@ -197,7 +208,8 @@ def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profi
     with db.begin() as conn:
         trigger_id = conn.execute(pt_table.insert().values(
             symbol=symbol, direction=condition, trigger_price=trigger_price, side=side,
-            stop_loss=stop_loss, take_profit=take_profit, mode=mode,
+            stop_loss=stop_loss, take_profit=take_profit, take_profit_2=take_profit_2,
+            take_profit_3=take_profit_3, mode=mode,
             note=(note or "").strip()[:200] or None, status="active", created_at=db.now_utc(),
             created_by=created_by, price_at_creation=current,
         )).inserted_primary_key[0]
@@ -239,8 +251,11 @@ def cancel_all_active(reason="Cancelled by kill switch"):
 
 
 def _describe(t):
+    targets = f"T1 {t['take_profit']:g}"
+    if t.get("take_profit_2") and t.get("take_profit_3"):
+        targets += f" / T2 {t['take_profit_2']:g} / T3 {t['take_profit_3']:g}"
     return (f"#{t['id']} when {t['symbol']} goes {t['condition']} {t['trigger_price']:g} -> "
-            f"{t['side'].upper()} (SL {t['stop_loss']:g}, TP {t['take_profit']:g}, {t['mode']} mode)")
+            f"{t['side'].upper()} (SL {t['stop_loss']:g}, {targets}, {t['mode']} mode)")
 
 
 def _finish(trigger_id, status, result, fired_price):
@@ -263,6 +278,10 @@ def _execute(t, price):
     """Opens the position for a fired trigger. Returns (status, result_text)."""
     symbol, side = t["symbol"], t["side"]
     sl, tp = t["stop_loss"], t["take_profit"]
+    tp2, tp3 = t.get("take_profit_2"), t.get("take_profit_3")
+    if not (tp2 and tp3):  # rules created before three targets existed
+        tp2, tp3 = default_targets(side, t["trigger_price"], tp)
+    targets_text = f"T1={tp:g} T2={tp2:g} T3={tp3:g}"
 
     mode = rm.get_mode()
     if mode != t["mode"]:
@@ -291,9 +310,10 @@ def _execute(t, price):
     tags = {"source": SOURCE_TAG, "trigger_id": t["id"]}
 
     if mode == "paper":
-        rm.open_position(symbol, side, price, sl, tp, size, order_ids={"paper": True, **tags})
+        rm.open_position(symbol, side, price, sl, tp, size, order_ids={"paper": True, **tags},
+                         take_profit_2=tp2, take_profit_3=tp3)
         text = (f"PAPER {side.upper()} {symbol} @ {price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
-                f"SL={sl:g}{sl_note} TP={tp:g} size={size:.6f} risk=${risk_amount:.2f}")
+                f"SL={sl:g}{sl_note} {targets_text} size={size:.6f} risk=${risk_amount:.2f}")
         rm.log_decision(symbol, "TRIGGER_ENTRY", text,
                         {"trigger_id": t["id"], "equity": equity, "equity_source": equity_source,
                          "risk_amount": risk_amount, "mode": mode})
@@ -307,16 +327,18 @@ def _execute(t, price):
         product = broker.get_product(symbol)
         contract_value = float(product.get("contract_value", 1) or 1)
         lots = max(1, round(size / contract_value))
-        order_resp = broker.place_bracket_entry(
-            product_id=product["id"], size=lots, side=side,
-            entry_type="market_order", stop_loss_price=sl, take_profit_price=tp,
+        order_resp = broker.place_multi_target_entry(
+            product_id=product["id"], size=lots, side=side, entry_type="market_order",
+            stop_loss_price=sl, targets=list(zip((tp, tp2, tp3), split_contracts(lots))),
         )
+        order_resp["product_id"] = product["id"]
     except DeltaBrokerError as e:
         app_logger.log_error("price_triggers", f"Live order failed for trigger #{t['id']}: {e}", {"symbol": symbol})
         return "failed", f"Live order failed: {e}"
-    rm.open_position(symbol, side, price, sl, tp, lots, order_ids={**order_resp, **tags})
+    rm.open_position(symbol, side, price, sl, tp, lots, order_ids={**order_resp, **tags},
+                     take_profit_2=tp2, take_profit_3=tp3)
     text = (f"LIVE {side.upper()} {symbol} @ ~{price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
-            f"SL={sl:g}{sl_note} TP={tp:g} lots={lots} risk=${risk_amount:.2f}")
+            f"SL={sl:g}{sl_note} {targets_text} lots={lots} split={split_contracts(lots)} risk=${risk_amount:.2f}")
     rm.log_decision(symbol, "TRIGGER_ENTRY", text,
                     {"trigger_id": t["id"], "equity": equity, "equity_source": equity_source,
                      "risk_amount": risk_amount, "order_ids": order_resp, "mode": mode})
@@ -333,25 +355,11 @@ def _is_trigger_position(pos):
     return isinstance(ids, dict) and ids.get("source") == SOURCE_TAG
 
 
-def _check_trigger_position_exits(prices):
-    """SL/TP bookkeeping for trigger-opened positions while the strategy
-    scheduler (which normally does this in run_cycle) is stopped."""
-    if ts.is_running():
-        return
-    for pos in rm.get_all_open_positions():
-        if not _is_trigger_position(pos):
-            continue
-        price = prices.get(pos["symbol"])
-        if price is None:
-            continue
-        reason, exit_price = ts._check_exit(pos["symbol"], pos, price)
-        if not reason:
-            continue
-        pnl = rm.close_position(pos["symbol"], exit_price, reason, is_paper=(rm.get_mode() == "paper"))
-        if pnl is None:
-            continue  # closed elsewhere in the meantime
-        rm.log_decision(pos["symbol"], f"CLOSE_{reason}",
-                        f"Trigger position closed at {exit_price:g}, PnL={pnl:.2f}", {"pnl": pnl})
+def _check_position_exits(prices):
+    """Every 15 s: targets / trailing stop for ALL open positions (strategy
+    and trigger, paper and live) - see exit_manager.py. The strategy cycle
+    does the same every 10 minutes; a compare-and-set prevents double exits."""
+    exit_manager.manage_all(prices)
 
 
 def check_triggers():
@@ -366,9 +374,7 @@ def check_triggers():
                                  {"traceback": traceback.format_exc()})
     try:
         active = _active_triggers()
-        watched = {t["symbol"] for t in active}
-        if not ts.is_running():
-            watched |= {p["symbol"] for p in rm.get_all_open_positions() if _is_trigger_position(p)}
+        watched = {t["symbol"] for t in active} | {p["symbol"] for p in rm.get_all_open_positions()}
         if not watched:
             _last_check = {"ts": _now(), "ok": True, "error": None}
             return
@@ -397,7 +403,7 @@ def check_triggers():
                 else:
                     app_logger.log_info("price_triggers", f"Trigger #{t['id']} executed: {text}")
 
-        _check_trigger_position_exits(prices)
+        _check_position_exits(prices)
         _last_check = {"ts": _now(), "ok": True, "error": None}
     except Exception as e:
         _last_check = {"ts": _now(), "ok": False, "error": str(e)}

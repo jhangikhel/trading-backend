@@ -96,18 +96,24 @@ def narrative(symbol, h4, h1, m15, plan):
 
 
 def build_levels_table(symbol, plan, styles):
+    def t3(setup):  # plans saved before three targets existed have no T3
+        v = plan.get(f"{setup}_t3")
+        return fmt(v, symbol) if v is not None else "-"
+
     data = [
-        ["Setup", "Trigger / Entry", "Stop-Loss", "Target 1 (1.5R)", "Target 2 (structural)"],
+        ["Setup", "Trigger / Entry", "Stop-Loss", "T1 (65% exit)", "T2 (25%)", "T3 (10%)"],
         ["BUY (support bounce)", fmt(plan["buy_entry"], symbol), fmt(plan["buy_sl"], symbol),
-         fmt(plan["buy_t1"], symbol), fmt(plan["buy_t2"], symbol)],
+         fmt(plan["buy_t1"], symbol), fmt(plan["buy_t2"], symbol), t3("buy")],
         ["SELL (resistance rejection)", fmt(plan["sell_entry"], symbol), fmt(plan["sell_sl"], symbol),
-         fmt(plan["sell_t1"], symbol), fmt(plan["sell_t2"], symbol)],
+         fmt(plan["sell_t1"], symbol), fmt(plan["sell_t2"], symbol), t3("sell")],
         ["BUY Breakout (above resistance)", fmt(plan["breakout_entry"], symbol), fmt(plan["breakout_sl"], symbol),
-         fmt(plan["breakout_t1"], symbol), fmt(plan["breakout_t2"], symbol)],
+         fmt(plan["breakout_t1"], symbol), fmt(plan["breakout_t2"], symbol), t3("breakout")],
         ["SELL Breakdown (below support)", fmt(plan["breakdown_entry"], symbol), fmt(plan["breakdown_sl"], symbol),
-         fmt(plan["breakdown_t1"], symbol), fmt(plan["breakdown_t2"], symbol)],
+         fmt(plan["breakdown_t1"], symbol), fmt(plan["breakdown_t2"], symbol), t3("breakdown")],
+        ["Exits: 65% at T1 (stop -> entry), 25% at T2 (stop -> T1), rest at T3. "
+         "Stop-loss capped at 2x the T1 distance.", "", "", "", "", ""],
     ]
-    tbl = Table(data, colWidths=[55 * mm, 30 * mm, 28 * mm, 25 * mm, 32 * mm], hAlign="LEFT")
+    tbl = Table(data, colWidths=[52 * mm, 26 * mm, 24 * mm, 24 * mm, 22 * mm, 22 * mm], hAlign="LEFT")
     tbl.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1b2a4a")),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
@@ -118,7 +124,10 @@ def build_levels_table(symbol, plan, styles):
         ("TEXTCOLOR", (0, 2), (0, 2), colors.HexColor("#1b4fb0")),
         ("TEXTCOLOR", (0, 3), (0, 3), colors.HexColor("#1b8a3a")),
         ("TEXTCOLOR", (0, 4), (0, 4), colors.HexColor("#1b4fb0")),
-        ("FONTNAME", (0, 1), (0, -1), "Helvetica-Bold"),
+        ("FONTNAME", (0, 1), (0, -2), "Helvetica-Bold"),
+        ("SPAN", (0, -1), (-1, -1)),
+        ("FONTSIZE", (0, -1), (-1, -1), 7.2),
+        ("TEXTCOLOR", (0, -1), (-1, -1), colors.HexColor("#555555")),
         ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#bbbbbb")),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("TOPPADDING", (0, 0), (-1, -1), 4),

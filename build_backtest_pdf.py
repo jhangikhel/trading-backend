@@ -165,8 +165,10 @@ def build_by_tier_table(by_tier):
 def build_trade_log_table(trades):
     """Full trade log - ReportLab's Table automatically splits across pages
     when it doesn't fit on one."""
+    # Avg Exit = size-weighted average of the partial exits (65% T1 / 25% T2 /
+    # 10% T3 with a trailing stop); Reason = furthest target reached, else SL/TIME/OPEN.
     header = ["#", "Symbol", "Side", "Entry Time (IST)", "Entry", "SL", "T1",
-              "Exit", "Reason", "R-Mult.", "P&L ($)", "Equity After"]
+              "Avg Exit", "Reason", "R-Mult.", "P&L ($)", "Equity After"]
     data = [header]
     for idx, t in enumerate(trades, 1):
         sym = t["symbol"]

@@ -49,6 +49,7 @@ from analyze import (
     compute_volume_ma, is_volume_confirmed,
 )
 from fetch_data_range import fetch_range_for_backtest, to_unix, DATA_BACKTEST_ROOT
+from trade_rules import EXIT_REASONS, TARGET_SPLITS, stop_reason, trailing_stop
 import analysis_store
 
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD"]
@@ -89,6 +90,30 @@ def prepare_df(df):
     df["rsi14"] = compute_rsi(df["close"], 14)
     df["vol_ma"] = compute_volume_ma(df["volume"], period=VOLUME_MA_PERIOD)
     return df
+
+
+def _exit_part(trade, reason, price, fraction, when):
+    """Books `fraction` (of the original size) of a backtest trade at `price`."""
+    if fraction <= 1e-12:
+        return
+    trade["exits"].append({"reason": reason, "price": price, "fraction": round(fraction, 6), "time": str(when)})
+    trade["remaining"] = max(0.0, trade["remaining"] - fraction)
+
+
+def _finish_trade(trade, when, bars_held, still_open=False):
+    """One record per position: exit_price = size-weighted average of the
+    partial exits (so P&L = size x (exit_price - entry)); exit_reason = the
+    furthest target reached (T1/T2/T3 - a winner), else how it ended (SL /
+    TIME / OPEN)."""
+    total = sum(e["fraction"] for e in trade["exits"]) or 1.0
+    trade["exit_price"] = sum(e["price"] * e["fraction"] for e in trade["exits"]) / total
+    trade["exit_time"] = str(when)
+    trade["bars_held"] = bars_held
+    hit = trade["targets_hit"]
+    trade["exit_reason"] = "OPEN" if still_open else (EXIT_REASONS[hit - 1] if hit else trade["exits"][-1]["reason"])
+    trade["final_exit"] = trade["exits"][-1]["reason"]
+    trade["final_sl"] = trade.pop("current_sl")
+    trade.pop("remaining", None)
 
 
 def simulate_symbol(symbol, df_1h, df_4h, use_filters=USE_PRICE_ACTION_FILTERS,
@@ -132,28 +157,32 @@ def simulate_symbol(symbol, df_1h, df_4h, use_filters=USE_PRICE_ACTION_FILTERS,
 
         # ---- 1. Act on THIS bar using the plan computed as of the PREVIOUS bar's close ----
         if state == "open":
+            # Three targets + step-up trailing stop (trade_rules.py), same as
+            # live: 65% at T1 (stop -> entry), 25% at T2 (stop -> T1), rest at
+            # T3. Within a bar the CURRENT stop is checked first (conservative),
+            # then the targets in order; a trailed stop applies from the next bar.
             side = open_trade["side"]
-            sl = open_trade["sl"]
-            t1 = open_trade["t1"]
+            up = side == "BUY"
             bars_held = i - open_trade["entry_bar"]
-            exit_price, exit_reason = None, None
-            if side == "BUY":
-                if bar_low <= sl:
-                    exit_price, exit_reason = sl, "SL"
-                elif bar_high >= t1:
-                    exit_price, exit_reason = t1, "T1"
+            stop = open_trade["current_sl"]
+            if (bar_low <= stop) if up else (bar_high >= stop):
+                _exit_part(open_trade, stop_reason(open_trade["targets_hit"]), stop, open_trade["remaining"], now)
             else:
-                if bar_high >= sl:
-                    exit_price, exit_reason = sl, "SL"
-                elif bar_low <= t1:
-                    exit_price, exit_reason = t1, "T1"
-            if exit_price is None and bars_held >= MAX_HOLD_BARS:
-                exit_price, exit_reason = bar_close, "TIME"
-            if exit_price is not None:
-                open_trade.update({
-                    "exit_time": str(now), "exit_price": exit_price,
-                    "exit_reason": exit_reason, "bars_held": bars_held,
-                })
+                levels = (open_trade["t1"], open_trade["t2"], open_trade["t3"])
+                while open_trade["remaining"] > 1e-12 and open_trade["targets_hit"] < 3:
+                    k = open_trade["targets_hit"]
+                    if not ((bar_high >= levels[k]) if up else (bar_low <= levels[k])):
+                        break
+                    part = TARGET_SPLITS[k] if k < 2 else open_trade["remaining"]
+                    _exit_part(open_trade, EXIT_REASONS[k], levels[k], min(part, open_trade["remaining"]), now)
+                    open_trade["targets_hit"] = k + 1
+                    open_trade["current_sl"] = trailing_stop("buy" if up else "sell", k + 1,
+                                                             open_trade["entry_price"], levels[0],
+                                                             open_trade["current_sl"])
+            if open_trade["remaining"] > 1e-12 and bars_held >= MAX_HOLD_BARS:
+                _exit_part(open_trade, "TIME", bar_close, open_trade["remaining"], now)
+            if open_trade["remaining"] <= 1e-12:
+                _finish_trade(open_trade, now, bars_held)
                 trades.append(open_trade)
                 state, open_trade = "flat", None
         elif state == "flat" and current_plan is not None:
@@ -164,9 +193,11 @@ def simulate_symbol(symbol, df_1h, df_4h, use_filters=USE_PRICE_ACTION_FILTERS,
 
             triggered = None
             if take_buy and bar_low <= plan["buy_entry"] <= bar_high:
-                triggered = ("BUY", plan["buy_entry"], plan["buy_sl"], plan["buy_t1"], plan["buy_t2"])
+                triggered = ("BUY", plan["buy_entry"], plan["buy_sl"], plan["buy_t1"], plan["buy_t2"],
+                             plan["buy_t3"])
             elif take_sell and bar_low <= plan["sell_entry"] <= bar_high:
-                triggered = ("SELL", plan["sell_entry"], plan["sell_sl"], plan["sell_t1"], plan["sell_t2"])
+                triggered = ("SELL", plan["sell_entry"], plan["sell_sl"], plan["sell_t1"], plan["sell_t2"],
+                             plan["sell_t3"])
 
             if triggered and use_filters:
                 side = triggered[0]
@@ -183,11 +214,12 @@ def simulate_symbol(symbol, df_1h, df_4h, use_filters=USE_PRICE_ACTION_FILTERS,
                     triggered = None
 
             if triggered:
-                side, entry, sl, t1, t2 = triggered
+                side, entry, sl, t1, t2, t3 = triggered
                 open_trade = {
                     "symbol": symbol, "side": side,
                     "entry_time": str(now), "entry_bar": i,
-                    "entry_price": entry, "sl": sl, "t1": t1, "t2": t2,
+                    "entry_price": entry, "sl": sl, "t1": t1, "t2": t2, "t3": t3,
+                    "current_sl": sl, "remaining": 1.0, "targets_hit": 0, "exits": [],
                     "bias": bias, "confluence": plan["confluence"],
                     "confluence_tier": confluence_tier(plan["confluence"]),
                 }
@@ -219,12 +251,9 @@ def simulate_symbol(symbol, df_1h, df_4h, use_filters=USE_PRICE_ACTION_FILTERS,
     # Report it as OPEN, marked to the last completed bar's close.
     if open_trade is not None and len(df_1h):
         last_i = len(df_1h) - 1
-        open_trade.update({
-            "exit_time": str(df_1h.iloc[last_i]["datetime"]),
-            "exit_price": float(df_1h.iloc[last_i]["close"]),
-            "exit_reason": "OPEN",
-            "bars_held": last_i - open_trade["entry_bar"],
-        })
+        last_time = df_1h.iloc[last_i]["datetime"]
+        _exit_part(open_trade, "OPEN", float(df_1h.iloc[last_i]["close"]), open_trade["remaining"], last_time)
+        _finish_trade(open_trade, last_time, last_i - open_trade["entry_bar"], still_open=True)
         trades.append(open_trade)
 
     return trades, filtered_out
@@ -287,7 +316,7 @@ def run_backtest(from_date, to_date, run_id=None, use_filters=USE_PRICE_ACTION_F
         equity_curve.append({"time": t["exit_time"], "equity": round(equity, 2)})
 
     # ---- Summary statistics ----
-    wins = [t for t in all_trades if t["exit_reason"] == "T1"]
+    wins = [t for t in all_trades if t["exit_reason"] in EXIT_REASONS]  # reached at least T1
     losses = [t for t in all_trades if t["exit_reason"] == "SL"]
     time_exits = [t for t in all_trades if t["exit_reason"] == "TIME"]
     decisive = wins + losses
@@ -296,7 +325,7 @@ def run_backtest(from_date, to_date, run_id=None, use_filters=USE_PRICE_ACTION_F
     by_symbol = {}
     for symbol in SYMBOLS:
         sym_trades = [t for t in all_trades if t["symbol"] == symbol]
-        sym_wins = [t for t in sym_trades if t["exit_reason"] == "T1"]
+        sym_wins = [t for t in sym_trades if t["exit_reason"] in EXIT_REASONS]
         sym_losses = [t for t in sym_trades if t["exit_reason"] == "SL"]
         sym_decisive = sym_wins + sym_losses
         by_symbol[symbol] = {
@@ -311,7 +340,7 @@ def run_backtest(from_date, to_date, run_id=None, use_filters=USE_PRICE_ACTION_F
     by_tier = {}
     for tier in ["HIGH", "MEDIUM", "LOW/RANGE"]:
         tier_trades = [t for t in all_trades if t["confluence_tier"] == tier]
-        tier_wins = [t for t in tier_trades if t["exit_reason"] == "T1"]
+        tier_wins = [t for t in tier_trades if t["exit_reason"] in EXIT_REASONS]
         tier_losses = [t for t in tier_trades if t["exit_reason"] == "SL"]
         tier_decisive = tier_wins + tier_losses
         by_tier[tier] = {

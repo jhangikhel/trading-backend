@@ -144,13 +144,20 @@ def open_positions_with_pnl():
         out.append({
             "symbol": symbol, "side": p["side"], "mode": "paper" if paper else "live", "is_paper": paper,
             "entry_price": entry, "mark_price": mark, "stop_loss": p["stop_loss"], "take_profit": p["take_profit"],
+            # Three targets + trailing stop: stop_loss is the CURRENT stop.
+            "take_profit_2": p.get("take_profit_2"), "take_profit_3": p.get("take_profit_3"),
+            "targets": p.get("targets"), "targets_hit": p.get("targets_hit"), "next_target": p.get("next_target"),
+            "initial_stop_loss": p.get("initial_stop_loss"), "trailing_active": p.get("trailing_active"),
+            "initial_size": p.get("initial_size"),
             "size": p["size"], "units": units,
             "notional": units * mark if units is not None and mark is not None else None,
             "pnl": pnl,
             "pnl_pct": (mark - entry) / entry * 100 * direction if mark is not None and entry else None,
-            # Money lost if the stop-loss is hit (negative) / gained at take-profit.
+            # Money lost (or locked in, once trailing) if the current stop is hit /
+            # gained if what's still open exits at the NEXT target.
             "sl_amount": units * (p["stop_loss"] - entry) * direction if units is not None else None,
-            "tp_amount": units * (p["take_profit"] - entry) * direction if units is not None else None,
+            "tp_amount": (units * ((p.get("next_target") or p["take_profit"]) - entry) * direction
+                          if units is not None else None),
             "opened_at": p["opened_at"],
         })
     return out

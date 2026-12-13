@@ -20,7 +20,7 @@ import numpy as np
 import os
 import json
 import analysis_store
-from trade_rules import MAX_SL_TO_TARGET, cap_stop_loss
+from trade_rules import MAX_SL_TO_TARGET, cap_stop_loss, extend_target
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 
@@ -559,6 +559,18 @@ def build_trade_plan(h4, h1, m15):
     structural_breakdown = max(lower_4h_sup) if lower_4h_sup else breakdown_entry - breakdown_risk * 2.5
     breakdown_t1, breakdown_t2 = order_targets(breakdown_entry, breakdown_risk, measured_breakdown, structural_breakdown, "down")
 
+    # Third target: the next 4H level beyond T2, else one more T1->T2 step.
+    def third_target(t1, t2, levels, up):
+        beyond = [lv for lv in levels if (lv > t2 if up else lv < t2)]
+        if beyond:
+            return min(beyond) if up else max(beyond)
+        return extend_target(t1, t2)
+
+    buy_t3 = third_target(buy_t1, buy_t2, h4["resistance"], True)
+    sell_t3 = third_target(sell_t1, sell_t2, h4["support"], False)
+    breakout_t3 = third_target(breakout_t1, breakout_t2, h4["resistance"], True)
+    breakdown_t3 = third_target(breakdown_t1, breakdown_t2, h4["support"], False)
+
     # Stop-loss cap (trade_rules.py): the stop may be at most 2x as far from
     # the entry as the first target (T1, the exit every trade uses); wider
     # stops are moved in. Targets stay as computed.
@@ -581,12 +593,12 @@ def build_trade_plan(h4, h1, m15):
         "strategy": "Multi-Timeframe Trend-Aligned Support/Resistance Pullback (MTF-TASR)",
         "bias": bias,
         "confluence": confluence,
-        "buy_entry": buy_entry, "buy_sl": buy_sl, "buy_t1": buy_t1, "buy_t2": buy_t2,
-        "sell_entry": sell_entry, "sell_sl": sell_sl, "sell_t1": sell_t1, "sell_t2": sell_t2,
+        "buy_entry": buy_entry, "buy_sl": buy_sl, "buy_t1": buy_t1, "buy_t2": buy_t2, "buy_t3": buy_t3,
+        "sell_entry": sell_entry, "sell_sl": sell_sl, "sell_t1": sell_t1, "sell_t2": sell_t2, "sell_t3": sell_t3,
         "breakout_entry": breakout_entry, "breakout_sl": breakout_sl,
-        "breakout_t1": breakout_t1, "breakout_t2": breakout_t2,
+        "breakout_t1": breakout_t1, "breakout_t2": breakout_t2, "breakout_t3": breakout_t3,
         "breakdown_entry": breakdown_entry, "breakdown_sl": breakdown_sl,
-        "breakdown_t1": breakdown_t1, "breakdown_t2": breakdown_t2,
+        "breakdown_t1": breakdown_t1, "breakdown_t2": breakdown_t2, "breakdown_t3": breakdown_t3,
         "support_4h": h4["support"], "resistance_4h": h4["resistance"],
         "support_1h": h1["support"], "resistance_1h": h1["resistance"],
         "support_15m": m15["support"], "resistance_15m": m15["resistance"],

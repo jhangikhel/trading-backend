@@ -132,8 +132,10 @@ def load_plan_levels():
     for r in rows:
         out.append({
             "symbol": r.symbol, "bias": r.bias, "confluence": r.confluence, "plan_price": r.current_price,
-            "buy": {"entry": r.buy_entry, "stop_loss": r.buy_sl, "target1": r.buy_t1, "target2": r.buy_t2},
-            "sell": {"entry": r.sell_entry, "stop_loss": r.sell_sl, "target1": r.sell_t1, "target2": r.sell_t2},
+            "buy": {"entry": r.buy_entry, "stop_loss": r.buy_sl, "target1": r.buy_t1, "target2": r.buy_t2,
+                    "target3": (r.plan_json or {}).get("buy_t3")},
+            "sell": {"entry": r.sell_entry, "stop_loss": r.sell_sl, "target1": r.sell_t1, "target2": r.sell_t2,
+                     "target3": (r.plan_json or {}).get("sell_t3")},
         })
     return db.iso(rows[0].created_at), out
 

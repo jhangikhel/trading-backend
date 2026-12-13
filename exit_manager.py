@@ -1,0 +1,247 @@
+"""
+Exit management: three targets with partial exits and a step-up trailing stop
+==============================================================================
+Rules (trade_rules.py): at T1 close 65% of the original size and move the
+stop to the entry (breakeven); at T2 close 25% and move the stop to T1; at
+T3 close the rest. The stop (positions.stop_loss) is always the CURRENT one;
+positions.initial_stop_loss keeps the original.
+
+Paper positions are managed here against the mark price: every 15 s by the
+price-trigger monitor (manage_all) and on every strategy cycle
+(manage_position). risk_manager.partial_close is a compare-and-set on
+targets_hit, so the two callers can never book the same exit twice.
+
+Live positions carry real orders on Delta Exchange (placed by
+DeltaBroker.place_multi_target_entry): one reduce-only stop for the whole
+position and one reduce-only limit order per target. The exchange does the
+exiting; this module watches the orders, books each fill, and after T1/T2
+moves the stop order (DeltaBroker.replace_stop - if that fails the remaining
+position is closed at market rather than left unprotected).
+
+Positions opened before three targets existed (no take_profit_2/3) keep the
+old behaviour: one exit at T1 or the stop.
+"""
+import json
+import threading
+import traceback
+
+import app_logger
+import contracts
+import credential_store as cs
+import risk_manager as rm
+from delta_broker import DeltaBroker, DeltaBrokerError
+from trade_rules import EXIT_REASONS, split_contracts, split_units, stop_reason, trailing_stop
+
+_lock = threading.Lock()
+
+
+def _ids(pos):
+    ids = pos.get("order_ids")
+    if isinstance(ids, str):
+        try:
+            ids = json.loads(ids)
+        except ValueError:
+            ids = None
+    return ids if isinstance(ids, dict) else {}
+
+
+def targets_of(pos):
+    return [pos.get("take_profit"), pos.get("take_profit_2"), pos.get("take_profit_3")]
+
+
+def is_multi_target(pos):
+    t = targets_of(pos)
+    return t[1] is not None and t[2] is not None
+
+
+def _paper(pos):
+    return contracts.is_paper_position(pos.get("order_ids"), default=(rm.get_mode() == "paper"))
+
+
+def _reached(side, price, level):
+    return price >= level if side == "buy" else price <= level
+
+
+def _stop_hit(side, price, stop):
+    return price <= stop if side == "buy" else price >= stop
+
+
+def _event(symbol, kind, reason, text, pnl, **extra):
+    rm.log_decision(symbol, f"{kind}_{reason}", text, {"pnl": pnl, **extra})
+    app_logger.log_info("exits", f"{symbol}: {text}")
+    return {"symbol": symbol, "action": f"{kind.lower()}_{reason.lower()}", "reason": reason, "pnl": pnl, "text": text}
+
+
+# ---------------------------------------------------------------- paper
+def _manage_by_price(pos, price, paper):
+    """Price-driven exits (all paper positions; legacy live bookkeeping)."""
+    events = []
+    symbol = pos["symbol"]
+    for _ in range(4):  # a fast move can pass several targets in one check
+        if pos is None:
+            break
+        side, entry, stop = pos["side"], pos["entry_price"], pos["stop_loss"]
+        hit = int(pos.get("targets_hit") or 0)
+        tps = targets_of(pos)
+
+        if _stop_hit(side, price, stop):
+            reason = stop_reason(hit)
+            pnl = rm.close_position(symbol, stop, reason, is_paper=paper)
+            if pnl is not None:
+                events.append(_event(symbol, "CLOSE", reason, f"Stop {stop:g} hit ({reason}) - closed the rest, "
+                                     f"P&L {pnl:.2f}", pnl, price=price))
+            break
+
+        if not is_multi_target(pos):
+            if hit == 0 and tps[0] is not None and _reached(side, price, tps[0]):
+                pnl = rm.close_position(symbol, tps[0], "T1", is_paper=paper)
+                if pnl is not None:
+                    events.append(_event(symbol, "CLOSE", "T1", f"Target {tps[0]:g} hit - closed, P&L {pnl:.2f}", pnl))
+            break
+
+        if hit >= 3 or not _reached(side, price, tps[hit]):
+            break
+        level, reason = tps[hit], EXIT_REASONS[hit]
+        if hit == 2:
+            pnl = rm.close_position(symbol, level, reason, is_paper=paper)
+            if pnl is not None:
+                events.append(_event(symbol, "CLOSE", reason, f"T3 {level:g} hit - closed the last part, P&L {pnl:.2f}", pnl))
+            break
+
+        initial = pos.get("initial_size") or pos["size"]
+        parts = split_units(initial) if paper else split_contracts(initial)
+        part = min(parts[hit], pos["size"])
+        new_stop = trailing_stop(side, hit + 1, entry, tps[0], stop)
+        pnl = rm.partial_close(symbol, part, level, reason, is_paper=paper, expected_targets_hit=hit,
+                               new_stop_loss=new_stop)
+        if pnl is None:
+            break  # someone else booked it, or the position is gone
+        events.append(_event(symbol, "PARTIAL", reason,
+                             f"{reason} {level:g} hit - closed {part:g} ({'65%' if hit == 0 else '25%'}), "
+                             f"stop moved {stop:g} -> {new_stop:g}, P&L {pnl:.2f}", pnl, closed_size=part,
+                             new_stop=new_stop))
+        pos = rm.get_open_position(symbol)
+    return events
+
+
+# ---------------------------------------------------------------- live
+def _order_state(broker, order):
+    if not order or not isinstance(order, dict) or "id" not in order:
+        return None
+    return broker.get_order(order["id"])
+
+
+def _filled(state):
+    return bool(state) and state.get("state") == "closed" and float(state.get("unfilled_size") or 0) == 0
+
+
+def _cancel_targets(broker, product_id, ids, from_index):
+    for t in (ids.get("targets") or [])[from_index:]:
+        order = t.get("order") if isinstance(t, dict) else None
+        if isinstance(order, dict) and "id" in order:
+            try:
+                broker.cancel_order(product_id, order["id"])
+            except DeltaBrokerError:
+                pass
+
+
+def _manage_live(pos, broker):
+    """Books fills of the exchange's stop/target orders and trails the stop."""
+    events = []
+    symbol, side, entry = pos["symbol"], pos["side"], pos["entry_price"]
+    ids = _ids(pos)
+    product_id = ids.get("product_id")
+    tps = targets_of(pos)
+    hit = int(pos.get("targets_hit") or 0)
+
+    stop_state = _order_state(broker, ids.get("stop_loss"))
+    if _filled(stop_state):
+        price = float(stop_state.get("average_fill_price") or pos["stop_loss"])
+        _cancel_targets(broker, product_id, ids, hit)
+        reason = stop_reason(hit)
+        pnl = rm.close_position(symbol, price, reason, is_paper=False)
+        if pnl is not None:
+            events.append(_event(symbol, "CLOSE", reason, f"LIVE stop filled @ {price:g} ({reason}), P&L {pnl:.2f}", pnl))
+        return events
+
+    targets = ids.get("targets") or []
+    for k in range(hit, 3):
+        if k >= len(targets):
+            break
+        t = targets[k]
+        if not t.get("size"):
+            continue
+        state = _order_state(broker, t.get("order"))
+        if not _filled(state):
+            break
+        price = float(state.get("average_fill_price") or t["price"])
+        pos = rm.get_open_position(symbol)
+        if pos is None:
+            break
+        remaining = pos["size"] - t["size"]
+        reason = EXIT_REASONS[k]
+        if remaining <= 0:
+            try:
+                broker.cancel_order(product_id, ids["stop_loss"]["id"])
+            except (DeltaBrokerError, KeyError, TypeError):
+                pass
+            _cancel_targets(broker, product_id, ids, k + 1)
+            pnl = rm.close_position(symbol, price, reason, is_paper=False)
+            if pnl is not None:
+                events.append(_event(symbol, "CLOSE", reason, f"LIVE {reason} filled @ {price:g} - position closed, "
+                                     f"P&L {pnl:.2f}", pnl))
+            break
+        new_stop = trailing_stop(side, k + 1, entry, tps[0], pos["stop_loss"])
+        try:
+            new_order = broker.replace_stop(product_id, (ids.get("stop_loss") or {}).get("id"), int(remaining), side,
+                                            new_stop)
+        except DeltaBrokerError as e:
+            # replace_stop already closed the rest at market. Book the target
+            # fill, then the emergency close at the target price (best estimate).
+            rm.partial_close(symbol, t["size"], price, reason, is_paper=False, expected_targets_hit=k)
+            _cancel_targets(broker, product_id, ids, k + 1)
+            pnl = rm.close_position(symbol, price, "STOP_MOVE_FAILED", is_paper=False)
+            app_logger.log_error("exits", f"{symbol}: {e}")
+            events.append(_event(symbol, "CLOSE", "STOP_MOVE_FAILED", str(e), pnl))
+            break
+        ids["stop_loss"] = new_order
+        pnl = rm.partial_close(symbol, t["size"], price, reason, is_paper=False, expected_targets_hit=k,
+                               new_stop_loss=new_stop, order_ids=ids)
+        if pnl is None:
+            break
+        events.append(_event(symbol, "PARTIAL", reason, f"LIVE {reason} filled @ {price:g}: closed {t['size']} "
+                             f"contract(s), stop moved to {new_stop:g}, P&L {pnl:.2f}", pnl, new_stop=new_stop))
+    return events
+
+
+# ---------------------------------------------------------------- entry points
+def manage_position(pos, price, broker=None):
+    """Applies the exit rules to one open position. Returns a list of events."""
+    with _lock:
+        pos = rm.get_open_position(pos["symbol"])  # fresh row (other callers may have acted)
+        if pos is None:
+            return []
+        paper = _paper(pos)
+        ids = _ids(pos)
+        if not paper and ids.get("multi_target"):
+            if broker is None:
+                creds = cs.load_credentials()
+                if not creds:
+                    return []
+                broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+            return _manage_live(pos, broker)
+        if price is None:
+            return []
+        return _manage_by_price(pos, price, paper)
+
+
+def manage_all(prices, broker=None):
+    """Every open position (price monitor, every 15 s). prices: {symbol: mark}."""
+    events = []
+    for pos in rm.get_all_open_positions():
+        try:
+            events += manage_position(pos, prices.get(pos["symbol"]), broker=broker)
+        except Exception as e:
+            app_logger.log_error("exits", f"Exit management failed for {pos['symbol']}: {e}",
+                                 {"traceback": traceback.format_exc()})
+    return events

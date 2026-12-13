@@ -127,6 +127,10 @@ class DeltaBroker:
             params["product_id"] = product_id
         return self._request("GET", "/v2/orders", params=params)
 
+    def get_order(self, order_id):
+        """One order by id (state: open / pending / closed / cancelled)."""
+        return self._request("GET", f"/v2/orders/{order_id}")
+
     def get_product(self, symbol):
         return self._request("GET", f"/v2/products/{symbol}")
 
@@ -230,3 +234,68 @@ class DeltaBroker:
             tp_resp = {"error": str(e)}
 
         return {"entry": entry_resp, "stop_loss": sl_resp, "take_profit": tp_resp}
+
+    # ---- Three-target exits (trade_rules.py) ----
+    def place_multi_target_entry(self, product_id, size, side, entry_type, stop_loss_price, targets,
+                                 limit_price=None):
+        """Entry + a full-size reduce-only stop-loss + one reduce-only limit
+        take-profit per target. `targets` = [(price, contracts), ...] (parts
+        with 0 contracts are skipped). Same safety rule as
+        place_bracket_entry: if the stop-loss can't be placed the position is
+        closed immediately. Returns {"entry", "stop_loss", "targets":
+        [{"price", "size", "order"}], "multi_target": True}."""
+        opposite = "sell" if side == "buy" else "buy"
+        entry_resp = self.place_order(product_id=product_id, size=size, side=side,
+                                      order_type=entry_type, limit_price=limit_price)
+        try:
+            sl_resp = self.place_stop_order(product_id=product_id, size=size, side=opposite,
+                                            stop_price=stop_loss_price, order_type="market_order", reduce_only=True)
+        except Exception as e:
+            try:
+                self.place_order(product_id=product_id, size=size, side=opposite,
+                                 order_type="market_order", reduce_only=True)
+            except Exception:
+                pass
+            raise DeltaBrokerError(f"Stop-loss placement FAILED after entry filled - emergency close attempted. "
+                                   f"Original error: {e}") from e
+        target_orders = []
+        for price, lots in targets:
+            if not lots:
+                target_orders.append({"price": price, "size": 0, "order": None})
+                continue
+            try:
+                resp = self.place_order(product_id=product_id, size=lots, side=opposite,
+                                        order_type="limit_order", limit_price=price, reduce_only=True)
+            except Exception as e:
+                # The stop protects the position; a missing take-profit is
+                # reported, not unwound (same as place_bracket_entry).
+                resp = {"error": str(e)}
+            target_orders.append({"price": price, "size": lots, "order": resp})
+        return {"entry": entry_resp, "stop_loss": sl_resp, "targets": target_orders, "multi_target": True}
+
+    def replace_stop(self, product_id, old_order_id, size, side_of_position, stop_price):
+        """Moves the protective stop: cancels the old stop order and places a
+        new reduce-only one for `size`. If the new stop can't be placed after
+        one retry, the remaining position is closed at market - a live
+        position is never left without a stop. Returns the new order (or
+        raises DeltaBrokerError after the emergency close)."""
+        opposite = "sell" if side_of_position == "buy" else "buy"
+        if old_order_id:
+            try:
+                self.cancel_order(product_id, old_order_id)
+            except DeltaBrokerError:
+                pass  # already filled/cancelled - the new stop below still applies
+        last_error = None
+        for _ in range(2):
+            try:
+                return self.place_stop_order(product_id=product_id, size=size, side=opposite,
+                                             stop_price=stop_price, order_type="market_order", reduce_only=True)
+            except Exception as e:
+                last_error = e
+        try:
+            self.place_order(product_id=product_id, size=size, side=opposite,
+                             order_type="market_order", reduce_only=True)
+        except Exception:
+            pass
+        raise DeltaBrokerError(f"Could not move the stop-loss to {stop_price} - remaining position closed at "
+                               f"market. Error: {last_error}")

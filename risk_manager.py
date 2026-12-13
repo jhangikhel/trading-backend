@@ -69,6 +69,16 @@ def _position_dict(row):
     d = dict(row._mapping)
     d["opened_at"] = db.iso(d["opened_at"])
     d["order_ids"] = db.dumps(d["order_ids"]) if d["order_ids"] is not None else None
+    # Three-target view: all targets, which are done, the next one, and the
+    # stop (stop_loss = current/trailing, initial_stop_loss = original).
+    hit = d.get("targets_hit") or 0
+    targets = [d.get("take_profit"), d.get("take_profit_2"), d.get("take_profit_3")]
+    d["targets_hit"] = hit
+    d["targets"] = [{"label": f"T{i + 1}", "price": p, "hit": i < hit} for i, p in enumerate(targets) if p is not None]
+    d["next_target"] = targets[hit] if hit < 3 and targets[hit] is not None else None
+    d["trailing_active"] = hit > 0
+    if d.get("initial_stop_loss") is None:
+        d["initial_stop_loss"] = d.get("stop_loss")
     return d
 
 
@@ -163,11 +173,63 @@ def get_all_open_positions():
     return [_position_dict(r) for r in rows]
 
 
-def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order_ids=None):
+def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order_ids=None,
+                  take_profit_2=None, take_profit_3=None):
+    """take_profit is T1; with T2/T3 the position exits in three parts
+    (exit_manager.py / trade_rules.py). Without them it's a single target."""
     with _begin() as conn:
         conn.execute(positions.insert().values(
             symbol=symbol, side=side, entry_price=entry_price, stop_loss=stop_loss,
-            take_profit=take_profit, size=size, opened_at=db.now_utc(), order_ids=order_ids or {}))
+            take_profit=take_profit, size=size, opened_at=db.now_utc(), order_ids=order_ids or {},
+            take_profit_2=take_profit_2, take_profit_3=take_profit_3, initial_size=size,
+            initial_stop_loss=stop_loss, targets_hit=0))
+
+
+def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expected_targets_hit,
+                  new_stop_loss=None, order_ids=None):
+    """Closes `close_size` of an open position at `exit_price` (one transaction):
+    books its P&L as a trade row, shrinks the position, sets targets_hit to
+    expected_targets_hit + 1 and the stop to `new_stop_loss` (trailing).
+
+    Compare-and-set on targets_hit: returns None (and changes nothing) if the
+    position is gone or another caller already booked this target - so the
+    scheduler and the price monitor can never double-book an exit. Closing
+    the whole remaining size deletes the position."""
+    contract_value = contracts.contract_value(symbol)
+    with _begin() as conn:
+        pos = conn.execute(select(positions).where(positions.c.symbol == symbol).with_for_update()).first()
+        if not pos or (pos.targets_hit or 0) != expected_targets_hit:
+            return None
+        close_size = min(close_size, pos.size)
+        if close_size <= 0:
+            return None
+        paper = contracts.is_paper_position(pos.order_ids, default=bool(is_paper))
+        units = close_size if paper else close_size * contract_value
+        direction = 1 if pos.side == "buy" else -1
+        pnl = units * (exit_price - pos.entry_price) * direction
+        conn.execute(trades.insert().values(
+            symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
+            take_profit=exit_price, size=close_size, exit_price=exit_price, exit_reason=exit_reason,
+            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper))
+        remaining = pos.size - close_size
+        if remaining <= max(1e-12, abs(pos.size) * 1e-9):
+            conn.execute(positions.delete().where(positions.c.symbol == symbol))
+        else:
+            values = {"size": remaining, "targets_hit": expected_targets_hit + 1}
+            if new_stop_loss is not None:
+                values["stop_loss"] = new_stop_loss
+            if order_ids is not None:
+                values["order_ids"] = order_ids
+            conn.execute(positions.update().where(positions.c.symbol == symbol).values(**values))
+        conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
+                     .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))
+    return pnl
+
+
+def update_position(symbol, **values):
+    """Small field updates (e.g. live order ids after replacing the stop order)."""
+    with _begin() as conn:
+        return conn.execute(positions.update().where(positions.c.symbol == symbol).values(**values)).rowcount
 
 
 def close_position(symbol, exit_price, exit_reason, is_paper):

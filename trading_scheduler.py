@@ -39,6 +39,8 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 import app_logger
+import exit_manager
+from trade_rules import split_contracts
 import db
 from db import scheduler_state
 import fetch_data
@@ -175,6 +177,8 @@ def _check_signal(symbol):
         triggered = ("buy", plan["buy_entry"], plan["buy_sl"], plan["buy_t1"])
     elif take_sell and bar_low <= plan["sell_entry"] <= bar_high:
         triggered = ("sell", plan["sell_entry"], plan["sell_sl"], plan["sell_t1"])
+    t2 = plan.get(f"{triggered[0]}_t2") if triggered else None
+    t3 = plan.get(f"{triggered[0]}_t3") if triggered else None
 
     if not triggered:
         return {"signal": False, "reason": f"No level touch this bar (bias={bias}).", "plan": plan,
@@ -197,6 +201,7 @@ def _check_signal(symbol):
 
     return {
         "signal": True, "side": side, "entry": entry, "stop_loss": sl, "take_profit": t1,
+        "take_profit_2": t2, "take_profit_3": t3,
         "confluence": plan["confluence"], "bias": bias, "current_price": plan["current_price"],
     }
 
@@ -255,19 +260,22 @@ def run_cycle():
             if position:
                 info = _check_signal(symbol)  # also gives us current_price cheaply
                 current_price = info["current_price"]
-                reason, exit_price = _check_exit(symbol, position, current_price)
-                if reason:
-                    pnl = rm.close_position(symbol, exit_price, reason, is_paper=(mode == "paper"))
-                    rm.log_decision(symbol, f"CLOSE_{reason}", f"Closed at {exit_price:.4f}, PnL={pnl:.2f}",
-                                     {"mode": mode, "pnl": pnl})
-                    results.append({"symbol": symbol, "action": f"closed_{reason.lower()}", "pnl": pnl})
-                    _snapshot(symbol, f"CLOSE_{reason}", f"Closed at {exit_price:.4f}, PnL={pnl:.2f}",
-                              current_price, info.get("bias"))
-                else:
-                    rm.log_decision(symbol, "HOLD", "Position open, SL/TP not yet hit.",
-                                     {"current_price": current_price, "position": position})
+                # Three targets + trailing stop (exit_manager.py); the price
+                # monitor also runs this every 15 s.
+                events = exit_manager.manage_position(position, current_price)
+                for ev in events:
+                    results.append({"symbol": symbol, "action": ev["action"], "pnl": ev["pnl"]})
+                if events:
+                    _snapshot(symbol, events[-1]["action"].upper(), events[-1]["text"], current_price, info.get("bias"))
+                still = rm.get_open_position(symbol)
+                if still and not events:
+                    nxt = still.get("next_target")
+                    text = (f"Position open: stop {still['stop_loss']:g}"
+                            f"{' (trailing)' if still.get('trailing_active') else ''}, "
+                            f"next target {nxt:g}" if nxt is not None else f"Position open: stop {still['stop_loss']:g}")
+                    rm.log_decision(symbol, "HOLD", text, {"current_price": current_price, "targets_hit": still.get("targets_hit")})
                     results.append({"symbol": symbol, "action": "hold"})
-                    _snapshot(symbol, "HOLD", "Position open, SL/TP not yet hit.", current_price, info.get("bias"))
+                    _snapshot(symbol, "HOLD", text, current_price, info.get("bias"))
                 continue
 
             allowed, deny_reason = rm.can_open_new_position(symbol)
@@ -285,11 +293,14 @@ def run_cycle():
                 continue
 
             side, entry, sl, tp = info["side"], info["entry"], info["stop_loss"], info["take_profit"]
+            tp2, tp3 = info.get("take_profit_2"), info.get("take_profit_3")
             size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], entry, sl)
+            targets_text = f"T1={tp:.4f} T2={tp2:.4f} T3={tp3:.4f}" if tp2 and tp3 else f"TP={tp:.4f}"
 
             if mode == "paper":
-                rm.open_position(symbol, side, entry, sl, tp, size, order_ids={"paper": True})
-                reason_text = (f"{side.upper()} {symbol} @ {entry:.4f} SL={sl:.4f} TP={tp:.4f} "
+                rm.open_position(symbol, side, entry, sl, tp, size, order_ids={"paper": True},
+                                 take_profit_2=tp2, take_profit_3=tp3)
+                reason_text = (f"{side.upper()} {symbol} @ {entry:.4f} SL={sl:.4f} {targets_text} "
                                 f"size={size:.6f} (confluence={info['confluence']})")
                 rm.log_decision(symbol, "PAPER_ENTRY", reason_text,
                                  {"equity": equity, "equity_source": equity_source, "risk_amount": risk_amount})
@@ -310,12 +321,21 @@ def run_cycle():
                     contract_value = float(product.get("contract_value", 1) or 1)
                     lots = max(1, round(size / contract_value))
                     order_side = "buy" if side == "buy" else "sell"
-                    order_resp = broker.place_bracket_entry(
-                        product_id=product_id, size=lots, side=order_side,
-                        entry_type="market_order", stop_loss_price=sl, take_profit_price=tp,
-                    )
-                    rm.open_position(symbol, side, entry, sl, tp, lots, order_ids=order_resp)
-                    reason_text = f"{side.upper()} {symbol} @ {entry:.4f} SL={sl:.4f} TP={tp:.4f} lots={lots}"
+                    if tp2 and tp3:
+                        parts = split_contracts(lots)
+                        order_resp = broker.place_multi_target_entry(
+                            product_id=product_id, size=lots, side=order_side, entry_type="market_order",
+                            stop_loss_price=sl, targets=list(zip((tp, tp2, tp3), parts)),
+                        )
+                        order_resp["product_id"] = product_id
+                    else:
+                        order_resp = broker.place_bracket_entry(
+                            product_id=product_id, size=lots, side=order_side,
+                            entry_type="market_order", stop_loss_price=sl, take_profit_price=tp,
+                        )
+                    rm.open_position(symbol, side, entry, sl, tp, lots, order_ids=order_resp,
+                                     take_profit_2=tp2, take_profit_3=tp3)
+                    reason_text = f"{side.upper()} {symbol} @ {entry:.4f} SL={sl:.4f} {targets_text} lots={lots}"
                     rm.log_decision(symbol, "LIVE_ENTRY", reason_text,
                                      {"equity": equity, "equity_source": equity_source,
                                       "risk_amount": risk_amount, "order_ids": order_resp})

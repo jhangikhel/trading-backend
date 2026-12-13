@@ -54,7 +54,9 @@ class TriggerIn(BaseModel):
     trigger_price: float = Field(..., gt=0)
     side: str = Field(..., description="'buy' or 'sell' - executed as a market order when the condition is met")
     stop_loss: float = Field(..., gt=0)
-    take_profit: float = Field(..., gt=0)
+    take_profit: float = Field(..., gt=0, description="T1: 65% of the position exits here")
+    take_profit_2: float | None = Field(None, gt=0, description="T2: 25% exits here (default T1 + (T1 - entry))")
+    take_profit_3: float | None = Field(None, gt=0, description="T3: the rest exits here (default T2 + (T2 - T1))")
     note: str | None = Field(None, max_length=200)
 
 
@@ -274,7 +276,8 @@ def create_trigger(body: TriggerIn, request: Request):
     try:
         return pt.create_trigger(body.symbol, body.condition, body.trigger_price, body.side,
                                  body.stop_loss, body.take_profit, body.note,
-                                 created_by=(getattr(request.state, "user", None) or {}).get("username"))
+                                 created_by=(getattr(request.state, "user", None) or {}).get("username"),
+                                 take_profit_2=body.take_profit_2, take_profit_3=body.take_profit_3)
     except pt.TriggerError as e:
         raise HTTPException(400, str(e)) from e
 
