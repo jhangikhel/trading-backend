@@ -1,0 +1,376 @@
+# Price Action Trade Plan & Backtest API
+
+This project generates multi-timeframe (4H / 1H / 15M) price-action trade
+plans, Iron Condor option structures, and a walk-forward strategy backtester
+for **BTC, ETH, Gold (XAUT), Silver (SLVON), and SOL** on Delta Exchange —
+delivered as PDF reports, either by running the scripts directly or by
+calling a FastAPI web service.
+
+> **This is the backend project.** The React dashboard lives in its own
+> project, `trading-frontend` (a sibling folder / separate repository).
+>
+> **Related guides:** [deploy/README.md](deploy/README.md) for the current
+> AWS deployment and how to push updates,
+> [RUNNING_ON_ANOTHER_MACHINE.md](RUNNING_ON_ANOTHER_MACHINE.md) for setting
+> it up on a new computer, and [GCP_DEPLOYMENT.md](GCP_DEPLOYMENT.md) (older,
+> single-VM GCP guide with architecture diagrams).
+
+---
+
+## 1. Prerequisites
+
+- **Python 3.10+** (tested on Python 3.14)
+- Internet access (the scripts pull live market data from Delta Exchange's
+  public API — no API key required for any feature in this project)
+- Windows, macOS, or Linux — all commands below are PowerShell, use the
+  POSIX equivalents (`source`, `/`) on macOS/Linux
+
+---
+
+## 2. Installation
+
+Run these commands from inside this folder (`trading-backend/`).
+
+### Step 1 — Create a virtual environment (recommended)
+
+```powershell
+python -m venv venv
+venv\Scripts\activate        # Windows
+# source venv/bin/activate   # macOS / Linux
+```
+
+### Step 2 — Install the dependencies
+
+```powershell
+pip install -r requirements.txt
+```
+
+This installs: `fastapi`, `uvicorn`, `pandas`, `numpy`, `matplotlib`,
+`mplfinance`, `reportlab`, `requests`, `cryptography`, `APScheduler` —
+pinned versions, validated to install cleanly on a fresh machine. The last
+two (`cryptography`, `APScheduler`) are only used by the optional
+automated-trading feature described in section 6.
+
+### Step 3 — Verify the install
+
+```powershell
+python -c "import api; print('OK')"
+```
+
+If this prints `OK`, everything is installed correctly.
+
+---
+
+## 3. Running the FastAPI Web Service (recommended way to use this project)
+
+Start the server:
+
+```powershell
+uvicorn api:app --reload --port 8000
+```
+
+Once running, open your browser to:
+
+| URL | What it is |
+|---|---|
+| `http://127.0.0.1:8000/docs` | **Swagger UI** — interactive API docs, click "Try it out" to call endpoints from the browser |
+| `http://127.0.0.1:8000/redoc` | ReDoc — alternative read-only API docs |
+| `http://127.0.0.1:8000/openapi.json` | Raw OpenAPI schema |
+
+### Available endpoints
+
+**`GET /report/latest`** — no parameters needed.
+Pulls fresh live data, re-runs the full price-action + options + Iron
+Condor analysis, and returns a brand-new PDF trade plan. Takes ~30-90
+seconds.
+
+```powershell
+curl http://127.0.0.1:8000/report/latest -o Live_Report.pdf
+```
+
+**`GET /backtest?from_date=YYYY-MM-DD&to_date=YYYY-MM-DD`**
+Runs the strategy backtest over the given date range ($1,000 starting
+capital, 5% risk per trade, compounding) and returns a PDF report. Max
+range is 180 days per request.
+
+```powershell
+curl "http://127.0.0.1:8000/backtest?from_date=2026-08-07&to_date=2026-10-06" -o Backtest_Report.pdf
+```
+
+**`GET /backtest/data?from_date=YYYY-MM-DD&to_date=YYYY-MM-DD`**
+Same backtest engine, but returns structured JSON (summary, by-symbol/
+by-tier breakdown, full trade log, equity curve) instead of a PDF - used
+by the dashboard's Backtest page, faster since it skips PDF rendering.
+
+**`GET /health`** — simple health check, returns server status/time.
+
+**`GET /charts/list`** / **`POST /charts/regenerate`** — list or
+regenerate the annotated candlestick chart images (served statically at
+`/static/charts/...`) that power the dashboard's Charts page.
+
+**`GET /logs`** / **`DELETE /logs`** — read (with optional `level`,
+`source`, `search`, `limit` filters) or clear the centralized application
+log (see `app_logger.py`) that powers the dashboard's Logs page. Every
+unhandled exception anywhere in the API is automatically captured here
+with a full traceback.
+
+Every call writes its own uniquely-named, timestamped PDF into
+`reports/live/` or `reports/backtest/` — nothing is ever overwritten.
+
+---
+
+## 4. Running the Pipeline Manually (without the API)
+
+If you prefer to run the steps yourself instead of through the API:
+
+### Live trade-plan PDF
+```powershell
+python fetch_data.py        # pull live 4H/1H/15M candles for all 5 assets
+python analyze.py           # run the MTF-TASR price-action analysis
+python chart_gen.py         # render annotated candlestick charts
+python options_fetch.py     # pull live BTC/ETH/Gold option chains
+python options_summary.py   # summarize option strikes/premiums
+python iron_condor.py       # construct Iron Condor structures
+python condor_chart.py      # render Iron Condor payoff diagrams
+python build_pdf.py         # compile everything into the final PDF
+```
+Output: `reports/live/Price_Action_Report_<timestamp>.pdf`
+
+### Backtest PDF
+```powershell
+python backtest.py 2026-08-07 2026-10-06        # from_date to_date
+python build_backtest_pdf.py <run_id>           # run_id is printed by backtest.py
+```
+Output: `reports/backtest/Backtest_Report_<from>_to_<to>_<timestamp>.pdf`
+
+### Live option-chain inspector (utility)
+```powershell
+python today_chain_fetch.py   # pulls today's full BTC/ETH option chain -> data/today_chain.json
+```
+
+---
+
+## 5. Project Structure
+
+```
+trading-backend/
+├── api.py                      # FastAPI app (the web service)
+├── trading_api.py               # trading-automation REST endpoints (mounted into api.py)
+├── trading_scheduler.py         # 10-minute APScheduler job (signal detection + execution)
+├── risk_manager.py              # position sizing, daily-loss breaker, trade/decision log (SQLite)
+├── credential_store.py          # Fernet-encrypted Delta Exchange API credential storage
+├── delta_broker.py               # HMAC-signed Delta Exchange India REST client
+├── news.py                      # free/keyless market-news ticker feed (CoinDesk RSS)
+├── app_logger.py                # centralized JSON application log (errors/info, filterable)
+├── requirements.txt             # pinned Python dependencies
+│
+├── fetch_data.py             # live candle fetcher (recent window)
+├── fetch_data_range.py       # historical candle fetcher (date range, for backtesting)
+├── analyze.py                 # core price-action engine (swings, trend, S/R, targets, indicators)
+├── chart_gen.py               # candlestick chart renderer
+├── options_fetch.py           # live options chain fetcher (BTC/ETH/Gold)
+├── options_summary.py         # options summary table builder
+├── iron_condor.py             # Iron Condor structure builder
+├── condor_chart.py            # Iron Condor payoff diagram renderer
+├── build_pdf.py                # live trade-plan PDF compiler
+│
+├── backtest.py                 # walk-forward strategy backtest engine
+├── build_backtest_pdf.py       # backtest PDF compiler
+├── today_chain_fetch.py        # utility: pull today's full option chain
+│
+├── deploy/                   # AWS deploy script + server provisioning scripts (see deploy/README.md)
+├── docs/images/               # architecture diagrams referenced by GCP_DEPLOYMENT.md
+├── docs/samples/              # example generated PDF reports
+│
+├── data/                     # live pipeline's working data (CSVs, plans.json)
+├── data_backtest/            # one subfolder per backtest run (isolated, never overwritten)
+├── charts/                   # generated chart PNGs (also served statically for the dashboard)
+├── trading_data/             # SQLite trading state + encrypted API credentials (never commit)
+└── reports/
+    ├── live/                 # generated live trade-plan PDFs
+    └── backtest/             # generated backtest PDFs
+```
+
+See also: [RUNNING_ON_ANOTHER_MACHINE.md](RUNNING_ON_ANOTHER_MACHINE.md)
+and [GCP_DEPLOYMENT.md](GCP_DEPLOYMENT.md).
+
+---
+
+## 6. Automated Trading (Paper & Live) — Delta Exchange India
+
+This project includes an **optional, opt-in** automated trading system on
+top of the same price-action engine used by the PDF reports: a React
+dashboard + a 10-minute scheduler that can simulate trades (paper mode,
+the default) or place **real orders with real money** on Delta Exchange
+India (live mode, which requires explicit confirmation to ever enable).
+
+> ⚠️ **FINANCIAL RISK DISCLAIMER**: Live mode places real orders on a real
+> exchange with real money. Trading carries substantial risk of loss. This
+> system includes safety controls (mandatory stop-loss on every trade,
+> position-size limits, a daily-loss circuit breaker, a kill switch) but
+> **no automated trading system can guarantee profit or eliminate risk**.
+> Use live mode entirely at your own risk, start with small size, and
+> monitor it closely. Paper mode is the default and is strongly
+> recommended until you fully understand and trust the system's behavior.
+
+### 6.1 Architecture
+
+| Component | File | Purpose |
+|---|---|---|
+| Credential storage | `credential_store.py` | Fernet-encrypted-at-rest storage of your Delta API key/secret. Never logs or returns the secret — only a masked preview. |
+| Broker client | `delta_broker.py` | HMAC-signed REST client for Delta Exchange India (balances, positions, orders, bracket entries with mandatory SL). |
+| Risk manager | `risk_manager.py` | SQLite-backed state: risk config, paper/live mode, open positions, trade history, decision log, daily P&L / circuit breaker. |
+| Scheduler | `trading_scheduler.py` | APScheduler job (every 10 minutes) that scans all 5 symbols using the same MTF-TASR signal logic as the backtester, and opens/closes positions through the risk manager. State (running flag, timing, per-symbol snapshot) is mirrored to `trading_data/scheduler_status.json` and auto-resumes on backend restart. |
+| API | `trading_api.py` (mounted into `api.py`) | REST endpoints for credentials, mode, config, scheduler control, decisions/trades/positions, and the kill switch. |
+| News feed | `news.py` | Free, keyless crypto market news (CoinDesk RSS) powering the dashboard's header ticker. |
+| Frontend | separate `trading-frontend` project (React + Vite + React Router) | Multi-page dashboard — see 6.3 below for the page layout. |
+
+### 6.2 Safety defaults (live mode)
+
+- **Paper mode by default** — no real order is ever placed unless you
+  explicitly switch to live mode.
+- **Switching to live requires**: (1) valid credentials already saved, (2)
+  those credentials passing a live `test_connection()` call, **and** (3)
+  sending the exact confirmation phrase
+  `I UNDERSTAND THE RISK AND WANT TO TRADE LIVE` — there is no accidental
+  path into live mode.
+- **Every live entry has a mandatory stop-loss.** If stop-loss placement
+  ever fails after the entry fills, the code immediately attempts an
+  emergency market-close of the position rather than leaving it unprotected.
+- **Position-sizing** is fixed-fractional: `risk_amount = equity × risk_per_trade_pct`,
+  capped at 10% per trade (hard limit enforced by the API).
+- **Max concurrent positions** (default 3) and a **daily loss circuit
+  breaker** (default 8% of equity) block all new entries once tripped.
+- **Kill switch** — one click/call stops the scheduler and flattens every
+  open position (cancels resting orders, market-closes any live exposure).
+
+### 6.3 Running it
+
+**Backend** (from `trading-backend/`, same server as the PDF API):
+```powershell
+uvicorn api:app --reload --port 8000
+```
+New trading endpoints are mounted under `/trading/*` (see `/docs` for the
+full interactive list) — credentials, mode, config, scheduler start/stop/
+run-once, status, positions, trades, decisions, and kill-switch. A
+`/news/latest` endpoint also serves the header news ticker.
+
+**Frontend** (separate terminal, from the `trading-frontend` project folder):
+```powershell
+npm install     # first time only
+npm run dev
+```
+Then open `http://localhost:5173`. The dashboard polls the backend every
+8 seconds and talks to it at `http://127.0.0.1:8000` (CORS is already
+configured in `api.py` for `localhost:5173`).
+
+**Pages** (via the hamburger menu ☰ in the top app bar, which toggles the
+left sidebar):
+- **Dashboard** (`/`) — credentials, paper/live mode toggle, and open
+  positions.
+- **Scheduler** (`/scheduler`) — start/stop/run-once controls, scheduler
+  timing (status, next run, last run, daily loss breaker), and a live
+  "Tracked Symbols" table (current bias/price/last action/reason per
+  symbol, refreshed every scan cycle).
+- **Decision Log** (`/decisions`) — the full decision audit trail,
+  filterable by rows-to-fetch, symbol, action type, a reason-text search,
+  and a from/to date-time range, with a "showing X of Y" summary.
+- **Risk Management** (`/risk-config`) — risk per trade %, max concurrent
+  positions, daily loss breaker %, and paper starting equity, on its own
+  dedicated page.
+- **Trade History** (`/trades`) — the closed-trade log with rows-to-fetch
+  and symbol filters, plus a win/loss/total-P&L summary card.
+- **Kill Switch** (`/kill-switch`) — the emergency stop-and-flatten-all
+  control, on its own dedicated page.
+- **Charts** (`/charts`) — annotated candlestick charts (symbol/timeframe
+  selector) reusing the exact same chart images the PDF reports embed, a
+  "Regenerate All Charts" button to refresh them from live data on demand,
+  and a cumulative-P&L equity curve built from closed trades.
+- **Backtest** (`/backtest`) — pick a from/to date range and run the
+  walk-forward MTF-TASR backtest directly from the dashboard: summary
+  stats, an equity curve, by-symbol and by-confluence-tier breakdowns,
+  the full trade log, and a "Download PDF Report" button for the same
+  PDF the `GET /backtest` endpoint produces.
+- **Live Report** (`/live-report`) — every annotated chart embedded in
+  the live PDF (4H/1H/15M candlesticks + Iron Condor payoff diagrams, for
+  every symbol), grouped by symbol, plus a "Generate & Download Latest
+  Report" button that regenerates everything from fresh data, downloads
+  the resulting PDF with its real filename, and refreshes the charts
+  shown on the page to match.
+- **Logs** (`/logs`) — the centralized application error/info log (every
+  unhandled exception app-wide, plus report/backtest/chart generation and
+  scheduler/credential/mode lifecycle events), filterable by level,
+  source, and free-text search, with expandable per-entry details
+  (tracebacks, request params) and a "Clear All Logs" action.
+
+The header also shows a scrolling **market news ticker** (free, keyless
+CoinDesk RSS feed — a live Twitter/X feed would require developer API
+credentials, which were intentionally not requested; see `news.py`'s
+docstring for details).
+
+### 6.4 Typical workflow
+
+1. Start the backend and frontend as above. Dashboard opens in **paper
+   mode** by default — nothing real happens yet.
+2. (Optional, only for live trading) On the **Dashboard** page, enter your
+   Delta Exchange India API key/secret in the Credentials card and save —
+   they're encrypted at rest under `trading_data/`. Click "Test Connection"
+   to verify they work.
+3. Adjust risk settings if desired (risk per trade %, max concurrent
+   positions, daily loss breaker %) on the dedicated **Risk Management**
+   page.
+4. Go to the **Scheduler** page and click **Start Scheduler** — it will
+   scan all 5 symbols every 10 minutes using the exact same confirmed-
+   signal logic validated by the backtester, and log every decision
+   (trade or skip, with reasoning) to the Decision Log. The same page's
+   "Tracked Symbols" table shows each symbol's current bias/price/last
+   action in real time. In paper mode, qualifying signals open simulated
+   positions with simulated P&L.
+5. Visit the **Decision Log** page any time for the full, filterable audit
+   trail of every decision the scheduler has made, and the **Trade
+   History** page for a filterable closed-trade log with a win/loss/P&L
+   summary.
+6. Only once you're comfortable with the paper-mode behavior, consider
+   switching to live mode on the Dashboard page (requires the confirmation
+   phrase above). Keep the dashboard open and monitor the Positions table,
+   Trade History, and Decision Log.
+7. Use the **Kill Switch** page at any time to immediately stop the
+   scheduler and flatten all open positions.
+
+### 6.5 Data location
+
+All trading state lives under `trading_data/` (created automatically):
+`trading_state.db` (SQLite: config, positions, trades, decisions, daily
+P&L), `scheduler_status.json` (scheduler running flag, interval, next/last
+run time, and a live per-symbol snapshot — bias, current price, last
+action/reason — refreshed every cycle), `app_logs.jsonl` (the centralized
+application log behind the Logs page — one JSON object per line), and
+`credentials.enc` + `.keyfile` (encrypted API credentials). This folder is
+local-only and should never be committed to source control or shared —
+it's single-user/local-deployment-appropriate; a production multi-user
+deployment should use a proper secrets manager instead.
+
+The scheduler's running state is durable across backend restarts: if the
+API process stops while the scheduler was running, the next time it
+starts up it reads `scheduler_status.json` and automatically resumes the
+scheduler — you don't need to manually click Start again after a crash or
+redeploy. The dashboard's "Tracked Symbols" table reads this same file's
+per-symbol snapshot, so you always see each asset's current bias/price and
+the reasoning behind its most recent scan, whether or not a cycle has run
+since the last page load.
+
+---
+
+## 7. Troubleshooting
+
+- **`[Errno 10048] ... only one usage of each socket address`** — port 8000
+  is already in use (e.g. a previous server still running). Either stop
+  that process or start on a different port: `uvicorn api:app --port 8001`.
+- **`findfont: Failed to find font weight ...` warnings** — harmless
+  matplotlib font-substitution warnings, safe to ignore.
+- **Backtest/report request times out in a plain browser tab** — large
+  date ranges or first-time runs can take 30-90+ seconds; this is normal
+  for fresh data fetches. Use the Swagger UI or `curl`/`Invoke-WebRequest`
+  with no client-side timeout, or increase your HTTP client's timeout.
+- **Date range validation errors on `/backtest`** — `to_date` must be after
+  `from_date`, cannot be in the future, and the range cannot exceed 180 days.

@@ -1,0 +1,11 @@
+fastapi==0.115.6
+uvicorn==0.34.0
+pandas==3.0.6
+numpy==2.5.2
+matplotlib==3.11.2
+mplfinance==0.12.10b0
+six
+reportlab==5.0.1
+requests==2.34.2
+cryptography==50.0.1
+APScheduler==3.11.3

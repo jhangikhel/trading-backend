@@ -1,0 +1,233 @@
+"""
+Trading Automation API router.
+================================
+Exposes credential management, paper/live mode control (with an explicit
+confirmation phrase required to ever arm live trading), risk configuration,
+scheduler start/stop, and read-only visibility into decisions/trades/
+positions. Mounted into api.py as `app.include_router(trading_router)`.
+
+SAFETY NOTES:
+- Switching to "live" mode REQUIRES the request body to include the exact
+  confirmation phrase below, AND valid credentials must already be saved
+  AND must pass a live test_connection() call. There is no way to end up
+  in live mode by accident.
+- The kill-switch immediately stops the scheduler and, best-effort, flattens
+  every open position (paper: closed locally at last known price; live:
+  cancels all open orders and market-closes any open exchange position).
+"""
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+import credential_store as cs
+import fetch_data
+import risk_manager as rm
+import trading_scheduler as ts
+import app_logger
+from delta_broker import DeltaBroker, DeltaBrokerError
+
+router = APIRouter(prefix="/trading", tags=["trading automation"])
+
+LIVE_CONFIRMATION_PHRASE = "I UNDERSTAND THE RISK AND WANT TO TRADE LIVE"
+
+
+# ---------------- Request models ----------------
+class CredentialsIn(BaseModel):
+    api_key: str = Field(..., min_length=1)
+    api_secret: str = Field(..., min_length=1)
+    environment: str = Field("testnet", description="'testnet' (paper funds) or 'production' (real money)")
+
+
+class ModeIn(BaseModel):
+    mode: str = Field(..., description="'paper' or 'live'")
+    confirmation_phrase: str = Field("", description=f"Required exact phrase to switch to live: \"{LIVE_CONFIRMATION_PHRASE}\"")
+
+
+class ConfigIn(BaseModel):
+    risk_per_trade_pct: float | None = Field(None, gt=0, le=10, description="Max 10% per trade, hard-capped")
+    max_concurrent_positions: int | None = Field(None, ge=1, le=10)
+    max_daily_loss_pct: float | None = Field(None, gt=0, le=50)
+    paper_starting_equity: float | None = Field(None, gt=0)
+
+
+# ---------------- Credentials ----------------
+@router.post("/credentials", summary="Save (encrypted) Delta Exchange API credentials")
+def save_credentials(body: CredentialsIn):
+    if body.environment not in ("testnet", "production"):
+        raise HTTPException(400, "environment must be 'testnet' or 'production'")
+    cs.save_credentials(body.api_key, body.api_secret, body.environment)
+    app_logger.log_info("credentials", f"Credentials saved ({body.environment})")
+    return cs.credentials_status()
+
+
+@router.get("/credentials/status", summary="Check whether credentials are configured (never returns the secret)")
+def credentials_status():
+    return cs.credentials_status()
+
+
+@router.delete("/credentials", summary="Erase stored credentials")
+def clear_credentials():
+    cs.clear_credentials()
+    app_logger.log_info("credentials", "Credentials cleared")
+    return {"cleared": True}
+
+
+@router.post("/credentials/test", summary="Test the stored credentials against Delta Exchange (read-only balance call)")
+def test_credentials():
+    creds = cs.load_credentials()
+    if not creds:
+        raise HTTPException(400, "No credentials configured.")
+    try:
+        broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+        result = broker.test_connection()
+        app_logger.log_info("credentials", "Credential test succeeded", {"environment": creds["environment"]})
+        return result
+    except DeltaBrokerError as e:
+        app_logger.log_error("credentials", f"Credential test failed: {e}")
+        raise HTTPException(502, f"Connection test failed: {e}") from e
+
+
+# ---------------- Mode ----------------
+@router.get("/mode", summary="Get current trading mode")
+def get_mode():
+    return {"mode": rm.get_mode()}
+
+
+@router.post("/mode", summary="Switch between 'paper' and 'live' mode")
+def set_mode(body: ModeIn):
+    if body.mode not in ("paper", "live"):
+        raise HTTPException(400, "mode must be 'paper' or 'live'")
+
+    if body.mode == "live":
+        if body.confirmation_phrase != LIVE_CONFIRMATION_PHRASE:
+            raise HTTPException(
+                400,
+                f"To arm LIVE trading (real money), you must resend this request with "
+                f'confirmation_phrase exactly equal to: "{LIVE_CONFIRMATION_PHRASE}"',
+            )
+        creds = cs.load_credentials()
+        if not creds:
+            raise HTTPException(400, "Cannot switch to live mode: no credentials are configured.")
+        try:
+            broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+            broker.test_connection()
+        except DeltaBrokerError as e:
+            raise HTTPException(502, f"Cannot switch to live mode: credential test failed: {e}") from e
+
+    rm.set_mode(body.mode)
+    rm.log_decision("SYSTEM", "MODE_CHANGE", f"Mode switched to {body.mode}")
+    app_logger.log_info("mode", f"Mode switched to {body.mode}")
+    return {"mode": rm.get_mode()}
+
+
+# ---------------- Config ----------------
+@router.get("/config", summary="Get current risk-management configuration")
+def get_config():
+    return rm.get_config()
+
+
+@router.post("/config", summary="Update risk-management configuration")
+def set_config(body: ConfigIn):
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    if not updates:
+        raise HTTPException(400, "No fields provided to update.")
+    rm.set_config(updates)
+    rm.log_decision("SYSTEM", "CONFIG_CHANGE", f"Config updated: {updates}")
+    app_logger.log_info("config", f"Config updated: {updates}")
+    return rm.get_config()
+
+
+# ---------------- Scheduler ----------------
+@router.post("/scheduler/start", summary="Start the 10-minute automated trading scheduler")
+def start_scheduler():
+    started = ts.start_scheduler()
+    if not started:
+        return {"started": False, "message": "Scheduler was already running.", **ts.get_schedule_status()}
+    rm.log_decision("SYSTEM", "SCHEDULER_START", f"Scheduler started in {rm.get_mode()} mode")
+    app_logger.log_info("scheduler", f"Scheduler started in {rm.get_mode()} mode")
+    return {"started": True, **ts.get_schedule_status()}
+
+
+@router.post("/scheduler/stop", summary="Stop the automated trading scheduler")
+def stop_scheduler():
+    stopped = ts.stop_scheduler()
+    rm.log_decision("SYSTEM", "SCHEDULER_STOP", "Scheduler stopped")
+    app_logger.log_info("scheduler", "Scheduler stopped")
+    return {"stopped": stopped, **ts.get_schedule_status()}
+
+
+@router.post("/scheduler/run-once", summary="Manually trigger exactly one scan cycle right now (does not affect the schedule)")
+def run_once():
+    return ts.run_cycle()
+
+
+# ---------------- Status / visibility ----------------
+@router.get("/status", summary="Combined dashboard snapshot: mode, scheduler, credentials, config, breaker, positions")
+def status():
+    tripped, breaker_info = rm.is_daily_breaker_tripped()
+    return {
+        "mode": rm.get_mode(),
+        "scheduler": ts.get_schedule_status(),
+        "credentials": cs.credentials_status(),
+        "config": rm.get_config(),
+        "daily_breaker": {"tripped": tripped, **(breaker_info or {})},
+        "open_position_count": rm.count_open_positions(),
+        "server_time_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@router.get("/positions", summary="List all currently open positions")
+def positions():
+    return rm.get_all_open_positions()
+
+
+@router.get("/trades", summary="Recent closed trade history")
+def trades(limit: int = 50):
+    return rm.get_recent_trades(limit)
+
+
+@router.get("/decisions", summary="Recent decision log (every scan decision, trade or skip, with reasoning)")
+def decisions(limit: int = 50):
+    return rm.get_recent_decisions(limit)
+
+
+# ---------------- Kill switch ----------------
+@router.post("/kill-switch", summary="EMERGENCY STOP: halts the scheduler and flattens every open position immediately")
+def kill_switch():
+    ts.stop_scheduler()
+    mode = rm.get_mode()
+    closed = []
+    errors = []
+
+    for pos in rm.get_all_open_positions():
+        symbol = pos["symbol"]
+        try:
+            # Use the current mark price for accurate P&L bookkeeping rather
+            # than the entry price (which would always record a zero P&L).
+            try:
+                exit_price = float(fetch_data.fetch_ticker(symbol)["mark_price"])
+            except Exception:
+                exit_price = pos["entry_price"]
+
+            if mode == "live":
+                creds = cs.load_credentials()
+                if creds:
+                    broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+                    for order in broker.get_open_orders():
+                        try:
+                            broker.cancel_order(order["product_id"], order["id"])
+                        except Exception:
+                            pass
+                    product = broker.get_product(symbol)
+                    opposite_side = "sell" if pos["side"] == "buy" else "buy"
+                    broker.place_order(product_id=product["id"], size=pos["size"], side=opposite_side,
+                                        order_type="market_order", reduce_only=True)
+            pnl = rm.close_position(symbol, exit_price, "KILL_SWITCH", is_paper=(mode == "paper"))
+            closed.append({"symbol": symbol, "pnl": pnl})
+        except Exception as e:
+            errors.append({"symbol": symbol, "error": str(e)})
+
+    rm.log_decision("SYSTEM", "KILL_SWITCH", f"Emergency stop triggered. Closed: {closed}. Errors: {errors}")
+    app_logger.log_warning("kill_switch", "Emergency stop triggered", {"closed": closed, "errors": errors})
+    return {"scheduler_stopped": True, "closed_positions": closed, "errors": errors}

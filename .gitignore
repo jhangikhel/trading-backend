@@ -1,0 +1,25 @@
+# Secrets / live trading state - NEVER commit
+# (Fernet key, encrypted Delta credentials, SQLite positions/trades, logs)
+trading_data/
+.env
+.env.*
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Generated output (regenerated on demand, not source)
+data/
+data_backtest/
+charts/
+reports/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

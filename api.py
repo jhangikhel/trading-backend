@@ -1,0 +1,437 @@
+"""
+FastAPI service exposing the Price-Action Trade Plan generator and the
+MTF-TASR Strategy Backtester as two simple, parameter-light HTTP endpoints.
+
+Run locally with:
+    uvicorn api:app --reload --port 8000
+
+Interactive API docs (Swagger UI):  http://127.0.0.1:8000/docs
+Alternative docs (ReDoc):           http://127.0.0.1:8000/redoc
+OpenAPI schema (JSON):              http://127.0.0.1:8000/openapi.json
+"""
+import hmac
+import json
+import os
+import time
+import traceback
+from datetime import datetime, timezone, date
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+import app_logger
+import fetch_data
+import analyze
+import chart_gen
+import options_fetch
+import options_summary
+import iron_condor
+import condor_chart
+import build_pdf
+import backtest
+import build_backtest_pdf
+import news
+import trading_scheduler
+from trading_api import router as trading_router
+
+MAX_BACKTEST_DAYS = 180  # guard rail against accidentally huge/slow requests
+
+
+def _validate_backtest_dates(from_date, to_date):
+    """Shared validation for both the PDF (/backtest) and JSON (/backtest/data)
+    backtest endpoints, so the two can never silently drift apart."""
+    if to_date <= from_date:
+        raise HTTPException(status_code=400, detail="to_date must be after from_date.")
+    if to_date > datetime.now(timezone.utc).date():
+        raise HTTPException(status_code=400, detail="to_date cannot be in the future.")
+    if (to_date - from_date).days > MAX_BACKTEST_DAYS:
+        raise HTTPException(status_code=400, detail=f"Date range too large - max {MAX_BACKTEST_DAYS} days per request.")
+
+app = FastAPI(
+    title="Price Action Trade Plan & Backtest API",
+    description=(
+        "Live multi-timeframe (4H/1H/15M) price-action trade plans, Iron Condor option "
+        "structures, and a walk-forward strategy backtester for BTC, ETH, Gold, Silver, "
+        "and SOL on Delta Exchange.\n\n"
+        "- **GET /report/latest** - no parameters. Regenerates and returns the latest "
+        "live PDF trade plan.\n"
+        "- **GET /backtest** - pass `from_date` and `to_date` (YYYY-MM-DD). Runs the "
+        "MTF-TASR strategy backtest over that period ($1,000 starting capital, 5% risk "
+        "per trade) and returns a PDF report.\n\n"
+        "Every call writes a uniquely-named PDF into its own dated/timestamped subfolder "
+        "under `reports/live/` or `reports/backtest/` - files are never overwritten."
+    ),
+    version="1.0.0",
+)
+
+# --- Admin-token protection -------------------------------------------------
+# Reads (GET) are public so a frontend can display data without logging in.
+# Anything that changes state (every POST/PUT/PATCH/DELETE: credentials,
+# mode, risk config, scheduler, kill-switch, chart regeneration, clearing
+# logs) plus reading the logs requires:  Authorization: Bearer <ADMIN_TOKEN>
+# ADMIN_TOKEN comes from the environment (set via systemd on the server).
+# If it is unset, protection is disabled so local `uvicorn --reload` dev keeps
+# working - a warning is logged at startup in that case.
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
+_PUBLIC_METHODS = {"GET", "HEAD", "OPTIONS"}
+_PROTECTED_GET_PREFIXES = ("/logs",)
+
+
+def _requires_admin(request: Request) -> bool:
+    if request.method not in _PUBLIC_METHODS:
+        return True
+    return request.method == "GET" and request.url.path.startswith(_PROTECTED_GET_PREFIXES)
+
+
+# Registered before CORSMiddleware so CORS wraps it: a 401 still carries CORS
+# headers and reaches the browser as a readable 401, not an opaque CORS error.
+@app.middleware("http")
+async def _admin_token_guard(request: Request, call_next):
+    if ADMIN_TOKEN and _requires_admin(request):
+        auth = request.headers.get("authorization", "")
+        supplied = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        if not supplied or not hmac.compare_digest(supplied.encode(), ADMIN_TOKEN.encode()):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Admin token required for this action. Unlock controls in the dashboard."},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    return await call_next(request)
+
+
+# Allows the React dashboard to call this API directly from the browser.
+# Defaults to the local Vite dev server origins; for a production
+# deployment (e.g. GCP), set CORS_ALLOWED_ORIGINS to a comma-separated
+# list of the real frontend origin(s), e.g.:
+#   CORS_ALLOWED_ORIGINS=https://trading.yourdomain.com,http://34.12.34.56
+_default_origins = "http://localhost:5173,http://127.0.0.1:5173"
+_allowed_origins = [o.strip() for o in os.environ.get("CORS_ALLOWED_ORIGINS", _default_origins).split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    # Content-Disposition isn't in the CORS safelist by default, so without
+    # this the browser silently hides it from JS - the frontend needs it to
+    # name downloaded PDFs correctly (see TradingAPI.generateLiveReport()).
+    expose_headers=["Content-Disposition"],
+)
+
+
+# --- Failed-request logging -------------------------------------------------
+# Registered last, so it is the OUTERMOST middleware: it sees the final
+# status of every request, including 401s from the admin guard, 400s from
+# CORS preflight rejections, 422 validation errors and every HTTPException.
+# Only failures (status >= 400) are logged; successful calls are not, to
+# keep the log readable. 4xx -> WARNING, 5xx -> ERROR, source "http".
+# Unhandled exceptions are logged (with traceback) by the exception handler
+# below instead, so they are not double-logged here.
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.headers.get("x-real-ip") or (request.client.host if request.client else "")
+
+
+def _error_text(body: bytes) -> str:
+    """Pulls FastAPI's `detail` out of a JSON error body (a string for
+    HTTPException, a list of field errors for 422s); falls back to raw text."""
+    try:
+        detail = json.loads(body).get("detail", body.decode(errors="replace"))
+    except Exception:
+        return body.decode(errors="replace")[:1000]
+    if isinstance(detail, list):  # 422 validation errors
+        return "; ".join(
+            f"{'.'.join(str(p) for p in d.get('loc', []))}: {d.get('msg')}" if isinstance(d, dict) else str(d)
+            for d in detail
+        )
+    return str(detail)
+
+
+@app.middleware("http")
+async def _log_failed_requests(request: Request, call_next):
+    started = time.perf_counter()
+    response = await call_next(request)
+    status = response.status_code
+    # A 404 for a path that matches no route at all is almost always an
+    # internet scanner (/wp-admin, /.env, ...) - skip it so it can't bury
+    # real errors. 404s raised by real endpoints are still logged.
+    if status < 400 or (status == 404 and "endpoint" not in request.scope):
+        return response
+
+    # Read the error body so the message can be logged, then rebuild the
+    # response (the original body stream can only be consumed once).
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    error = _error_text(body)
+    path = request.url.path
+    app_logger.log_event(
+        "ERROR" if status >= 500 else "WARNING",
+        "http",
+        f"{request.method} {path} -> {status}: {error}",
+        {
+            "method": request.method,
+            "path": path,
+            "query": str(request.url.query) or None,
+            "status_code": status,
+            "error": error,
+            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+            "client_ip": _client_ip(request),
+            "origin": request.headers.get("origin"),
+        },
+    )
+    return Response(content=body, status_code=status, headers=dict(response.headers),
+                    media_type=response.media_type, background=response.background)
+
+
+app.include_router(trading_router)
+
+# Serves the annotated candlestick PNGs written by chart_gen.py (e.g.
+# charts/BTCUSD_1h.png) directly to the frontend's Charts page - no need to
+# round-trip binary image data through a JSON API.
+app.mount("/static/charts", StaticFiles(directory=chart_gen.CHART_DIR), name="charts")
+
+
+@app.exception_handler(Exception)
+async def _log_unhandled_exceptions(request: Request, exc: Exception):
+    """Catches anything not already turned into an HTTPException by an
+    endpoint, so a bug anywhere in the app is guaranteed to show up in the
+    Logs page with a full traceback - not just silently fail or only show
+    up in the server's own stdout, which nobody is watching once this runs
+    as a background/deployed service."""
+    tb = traceback.format_exc()
+    app_logger.log_error(
+        "unhandled_exception",
+        f"{request.method} {request.url.path} -> 500: {exc}",
+        {"method": request.method, "path": str(request.url.path), "status_code": 500,
+         "error": f"{type(exc).__name__}: {exc}", "traceback": tb},
+    )
+    return JSONResponse(status_code=500, content={"detail": f"Internal error: {exc}"})
+
+
+@app.get(
+    "/logs",
+    tags=["meta"],
+    summary="Application error/info log, with optional filters",
+    description=(
+        "Returns structured JSON log entries (newest first) covering report/backtest/"
+        "chart generation, scheduler lifecycle, credential/mode changes, and any "
+        "unhandled exception anywhere in the API. All filters are optional and combine "
+        "with AND."
+    ),
+)
+def get_logs(
+    limit: int = Query(200, ge=1, le=2000),
+    level: str = Query(None, description="INFO, WARNING, ERROR, or omit/ALL for all levels"),
+    source: str = Query(None, description="e.g. report, backtest, charts, scheduler, credentials - omit/ALL for all"),
+    search: str = Query(None, description="Case-insensitive substring match across the whole entry"),
+):
+    return {"items": app_logger.get_logs(limit=limit, level=level, source=source, search=search)}
+
+
+@app.delete("/logs", tags=["meta"], summary="Clear the application log")
+def delete_logs():
+    app_logger.clear_logs()
+    return {"cleared": True}
+
+
+@app.on_event("startup")
+def _resume_trading_scheduler():
+    """If the scheduler was running when the process last stopped (tracked
+    in trading_data/scheduler_status.json), restart it automatically so an
+    unattended backend restart doesn't silently stop live/paper trading."""
+    if not ADMIN_TOKEN:
+        app_logger.log_warning(
+            "security",
+            "ADMIN_TOKEN is not set - write endpoints (credentials, mode, scheduler, kill-switch) are UNPROTECTED. "
+            "Fine for local development, never for a public deployment.",
+        )
+    trading_scheduler.restore_scheduler_if_needed()
+
+
+@app.get("/", include_in_schema=False)
+def root():
+    """Redirect the bare root URL to the interactive Swagger UI docs."""
+    return RedirectResponse(url="/docs")
+
+
+@app.get("/health", tags=["meta"], summary="Health check")
+def health():
+    return {"status": "ok", "time_utc": datetime.now(timezone.utc).isoformat()}
+
+
+@app.get(
+    "/news/latest",
+    tags=["meta"],
+    summary="Latest crypto/market news headlines (for the dashboard header ticker)",
+    description=(
+        "Returns the latest headlines from a public, keyless crypto news feed "
+        "(CoinDesk RSS). Cached server-side for ~2 minutes to avoid excessive "
+        "upstream requests."
+    ),
+)
+def news_latest(limit: int = Query(15, ge=1, le=30)):
+    return {"items": news.fetch_crypto_news(limit=limit)}
+
+
+@app.get(
+    "/charts/list",
+    tags=["charts"],
+    summary="List available annotated candlestick chart images (symbol x timeframe)",
+    description=(
+        "Returns every chart currently on disk under charts/ (written by chart_gen.py), "
+        "with its URL (served via /static/charts/...) and last-modified time, so the "
+        "frontend's Charts page can show how fresh the current images are."
+    ),
+)
+def charts_list():
+    items = []
+    if os.path.isdir(chart_gen.CHART_DIR):
+        for fname in sorted(os.listdir(chart_gen.CHART_DIR)):
+            if not fname.endswith(".png"):
+                continue
+            symbol, _, rest = fname.partition("_")
+            resolution = rest.replace(".png", "")
+            full_path = os.path.join(chart_gen.CHART_DIR, fname)
+            items.append({
+                "symbol": symbol,
+                "resolution": resolution,
+                "filename": fname,
+                "url": f"/static/charts/{fname}",
+                "updated_at": datetime.fromtimestamp(os.path.getmtime(full_path), tz=timezone.utc).isoformat(),
+            })
+    return {"items": items}
+
+
+@app.post(
+    "/charts/regenerate",
+    tags=["charts"],
+    summary="Pull fresh data and regenerate all annotated candlestick charts (4H/1H/15M x 5 symbols)",
+    description=(
+        "Runs fetch_data -> analyze -> chart_gen for all 5 symbols. Takes roughly "
+        "20-60 seconds. Returns the refreshed chart listing on success."
+    ),
+)
+def charts_regenerate():
+    try:
+        fetch_data.main()
+        analyze.run_live_analysis()
+        chart_gen.run_chart_gen()
+    except Exception as e:
+        traceback.print_exc()
+        app_logger.log_error("charts", f"Chart regeneration failed: {e}", {"traceback": traceback.format_exc()})
+        raise HTTPException(status_code=502, detail=f"Chart regeneration failed: {e}") from e
+    app_logger.log_info("charts", "Charts regenerated from fresh data")
+    return charts_list()
+
+
+@app.get(
+    "/report/latest",
+    tags=["live report"],
+    summary="Get the latest live price-action trade plan PDF (no parameters required)",
+    description=(
+        "Pulls fresh 4H/1H/15M data from Delta Exchange for BTC, ETH, Gold, Silver, and SOL, "
+        "re-runs the full MTF-TASR price-action analysis, options strategy, and Iron Condor "
+        "construction, and returns the brand-new PDF report. Takes roughly 30-90 seconds to "
+        "run. No query parameters are needed or accepted - just call the endpoint."
+    ),
+    response_class=FileResponse,
+)
+def get_latest_report():
+    try:
+        fetch_data.main()
+        analyze.run_live_analysis()
+        chart_gen.run_chart_gen()
+        options_fetch.main()
+        options_summary.main()
+        iron_condor.main()
+        condor_chart.run_condor_charts()
+        out_pdf = build_pdf.main()
+    except Exception as e:
+        app_logger.log_error("report", f"Failed to generate live report: {e}", {"traceback": traceback.format_exc()})
+        raise HTTPException(status_code=502, detail=f"Failed to generate live report: {e}") from e
+
+    if not out_pdf or not os.path.exists(out_pdf):
+        app_logger.log_error("report", "Report generation finished but the output PDF was not found.")
+        raise HTTPException(status_code=500, detail="Report generation finished but the output PDF was not found.")
+
+    app_logger.log_info("report", "Live report generated", {"file": os.path.basename(out_pdf)})
+    return FileResponse(
+        path=out_pdf,
+        media_type="application/pdf",
+        filename=os.path.basename(out_pdf),
+    )
+
+
+@app.get(
+    "/backtest",
+    tags=["backtest"],
+    summary="Run the MTF-TASR strategy backtest over a date range and get a PDF report",
+    description=(
+        "Replays the exact live-report trading rules (4H trend + 1H structure/entry, with "
+        "candle-close + RSI confirmation filters) bar-by-bar with no lookahead bias across "
+        "BTC, ETH, Gold, Silver, and SOL for the requested date range. Assumes a $1,000 "
+        "starting account risking 5% of current equity per trade (compounding). Returns a "
+        "PDF with summary stats, a by-instrument and by-confluence-tier breakdown, an "
+        "equity curve chart, and the full trade log."
+    ),
+    response_class=FileResponse,
+)
+def get_backtest(
+    from_date: date = Query(..., description="Start date, inclusive, format YYYY-MM-DD"),
+    to_date: date = Query(..., description="End date, inclusive, format YYYY-MM-DD"),
+):
+    _validate_backtest_dates(from_date, to_date)
+
+    try:
+        summary, trades, equity_curve, data_dir = backtest.run_backtest(str(from_date), str(to_date))
+        out_pdf = build_backtest_pdf.main(summary["run_id"])
+    except Exception as e:
+        traceback.print_exc()
+        app_logger.log_error("backtest", f"Backtest failed: {e}",
+                              {"from_date": str(from_date), "to_date": str(to_date), "traceback": traceback.format_exc()})
+        raise HTTPException(status_code=502, detail=f"Backtest failed: {e}") from e
+
+    if not out_pdf or not os.path.exists(out_pdf):
+        app_logger.log_error("backtest", "Backtest finished but the output PDF was not found.")
+        raise HTTPException(status_code=500, detail="Backtest finished but the output PDF was not found.")
+
+    app_logger.log_info("backtest", "Backtest PDF generated",
+                         {"from_date": str(from_date), "to_date": str(to_date), "total_trades": summary["total_trades"]})
+    return FileResponse(
+        path=out_pdf,
+        media_type="application/pdf",
+        filename=os.path.basename(out_pdf),
+    )
+
+
+@app.get(
+    "/backtest/data",
+    tags=["backtest"],
+    summary="Run the MTF-TASR strategy backtest over a date range and get the raw JSON results",
+    description=(
+        "Same backtest engine as GET /backtest, but returns structured JSON (summary stats, "
+        "by-symbol/by-confluence-tier breakdown, the full trade log, and equity curve points) "
+        "instead of a PDF - built for the dashboard's Backtest page. Faster than /backtest "
+        "since it skips PDF/chart rendering."
+    ),
+)
+def get_backtest_data(
+    from_date: date = Query(..., description="Start date, inclusive, format YYYY-MM-DD"),
+    to_date: date = Query(..., description="End date, inclusive, format YYYY-MM-DD"),
+):
+    _validate_backtest_dates(from_date, to_date)
+
+    try:
+        summary, trades, equity_curve, data_dir = backtest.run_backtest(str(from_date), str(to_date))
+    except Exception as e:
+        traceback.print_exc()
+        app_logger.log_error("backtest", f"Backtest failed: {e}",
+                              {"from_date": str(from_date), "to_date": str(to_date), "traceback": traceback.format_exc()})
+        raise HTTPException(status_code=502, detail=f"Backtest failed: {e}") from e
+
+    app_logger.log_info("backtest", "Backtest data computed",
+                         {"from_date": str(from_date), "to_date": str(to_date), "total_trades": summary["total_trades"]})
+    return {"summary": summary, "trades": trades, "equity_curve": equity_curve}

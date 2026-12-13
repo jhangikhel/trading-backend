@@ -1,0 +1,13 @@
+# Normalise text to LF in the repo; check out with the OS default.
+* text=auto
+
+# Shell scripts run on the Linux server - must always be LF.
+*.sh text eol=lf
+
+# Binary files - never touch line endings.
+*.pdf binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff binary
+*.woff2 binary

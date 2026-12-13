@@ -1,0 +1,95 @@
+"""
+Fetch OHLC candle data for an explicit historical date range (used by the
+backtest engine). Unlike fetch_data.py (which always pulls a fixed recent
+lookback window for the live report), this fetcher takes explicit from/to
+dates plus a warm-up buffer so swing/trend/EMA context exists right at the
+start of the requested window.
+
+Each backtest run writes into its own uniquely-named subfolder under
+data_backtest/ so concurrent or repeated runs never collide or overwrite
+each other's cached candles.
+"""
+import requests
+import pandas as pd
+import time
+import os
+from datetime import datetime, timezone
+
+BASE = "https://api.india.delta.exchange/v2"
+DATA_BACKTEST_ROOT = os.path.join(os.path.dirname(__file__), "data_backtest")
+
+SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD"]
+WARMUP_DAYS = 20  # extra history before from_date so indicators/swings have context
+
+
+def to_unix(date_str, end_of_day=False):
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    if end_of_day:
+        dt = dt.replace(hour=23, minute=59, second=59)
+    return int(dt.timestamp())
+
+
+def fetch_candles_range(symbol, resolution, start_unix, end_unix):
+    """Delta Exchange candle endpoint returns a bounded number of candles per
+    call; for safety we page backward in ~1000-bar chunks matching the bar
+    duration, so arbitrarily long ranges are covered without silent gaps."""
+    bar_seconds = {"15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}[resolution]
+    chunk_seconds = bar_seconds * 1000  # ~1000 bars per request, well under any API cap
+
+    all_rows = []
+    cur_end = end_unix
+    guard = 0
+    while cur_end > start_unix and guard < 200:
+        guard += 1
+        cur_start = max(start_unix, cur_end - chunk_seconds)
+        url = f"{BASE}/history/candles"
+        params = {"resolution": resolution, "symbol": symbol, "start": cur_start, "end": cur_end}
+        r = requests.get(url, params=params, timeout=30)
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("success"):
+            raise RuntimeError(f"API error for {symbol} {resolution}: {data}")
+        rows = data["result"]
+        if rows:
+            all_rows.extend(rows)
+        cur_end = cur_start - 1
+        time.sleep(0.05)
+
+    if not all_rows:
+        return pd.DataFrame(columns=["datetime", "open", "high", "low", "close", "volume"])
+
+    df = pd.DataFrame(all_rows)
+    df = df.drop_duplicates(subset="time").sort_values("time").reset_index(drop=True)
+    df["datetime"] = pd.to_datetime(df["time"], unit="s", utc=True)
+    df = df[["datetime", "open", "high", "low", "close", "volume"]]
+    return df
+
+
+def fetch_range_for_backtest(from_date, to_date, run_id):
+    """Fetch 1H and 4H candles for [from_date - WARMUP_DAYS, to_date] for all
+    5 symbols, writing CSVs into data_backtest/<run_id>/. Returns the output
+    directory path."""
+    out_dir = os.path.join(DATA_BACKTEST_ROOT, run_id)
+    os.makedirs(out_dir, exist_ok=True)
+
+    end_unix = to_unix(to_date, end_of_day=True)
+    warm_start_unix = to_unix(from_date) - WARMUP_DAYS * 86400
+
+    for symbol in SYMBOLS:
+        for res in ["4h", "1h"]:
+            df = fetch_candles_range(symbol, res, warm_start_unix, end_unix)
+            fname = os.path.join(out_dir, f"{symbol}_{res}.csv")
+            df.to_csv(fname, index=False)
+            print(f"{symbol} {res}: {len(df)} candles -> {fname}")
+
+    return out_dir
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) >= 3:
+        f, t = sys.argv[1], sys.argv[2]
+    else:
+        f, t = "2026-08-06", "2026-10-05"
+    run_id = f"test_{f}_{t}"
+    fetch_range_for_backtest(f, t, run_id)

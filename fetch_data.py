@@ -1,0 +1,70 @@
+"""Fetch OHLC candle data from Delta Exchange public API."""
+import requests
+import pandas as pd
+import time
+import json
+import os
+
+BASE = "https://api.india.delta.exchange/v2"
+
+ASSETS = {
+    "BTCUSD": "Bitcoin (BTCUSD Perpetual)",
+    "ETHUSD": "Ethereum (ETHUSD Perpetual)",
+    "SOLUSD": "Solana (SOLUSD Perpetual)",
+    "XAUTUSD": "Gold (XAUT/Tether Gold Perpetual)",
+    "SLVONUSD": "Silver (iShares Silver ONDO Perpetual)",
+}
+
+RESOLUTIONS = {
+    "4h": 3600 * 24 * 48,   # ~48 days of 4h candles (~288 bars) - higher-timeframe trend filter
+    "1h": 3600 * 24 * 12,   # ~12 days of 1h candles (~288 bars) - structure / S-R
+    "15m": 3600 * 24 * 3,   # ~3 days of 15m candles (~288 bars) - entry trigger
+}
+
+
+def fetch_candles(symbol, resolution, lookback_seconds):
+    end = int(time.time())
+    start = end - lookback_seconds
+    url = f"{BASE}/history/candles"
+    params = {"resolution": resolution, "symbol": symbol, "start": start, "end": end}
+    r = requests.get(url, params=params, timeout=30)
+    r.raise_for_status()
+    data = r.json()
+    if not data.get("success"):
+        raise RuntimeError(f"API error for {symbol} {resolution}: {data}")
+    rows = data["result"]
+    df = pd.DataFrame(rows)
+    df = df.sort_values("time").reset_index(drop=True)
+    df["datetime"] = pd.to_datetime(df["time"], unit="s", utc=True)
+    df = df[["datetime", "open", "high", "low", "close", "volume"]]
+    return df
+
+
+def fetch_ticker(symbol):
+    url = f"{BASE}/tickers/{symbol}"
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    return r.json()["result"]
+
+
+def main():
+    out_dir = os.path.join(os.path.dirname(__file__), "data")
+    os.makedirs(out_dir, exist_ok=True)
+    summary = {}
+    for symbol in ASSETS:
+        summary[symbol] = {}
+        for res, lookback in RESOLUTIONS.items():
+            df = fetch_candles(symbol, res, lookback)
+            fname = os.path.join(out_dir, f"{symbol}_{res}.csv")
+            df.to_csv(fname, index=False)
+            print(f"{symbol} {res}: {len(df)} candles -> {fname}")
+        ticker = fetch_ticker(symbol)
+        summary[symbol]["ticker"] = ticker
+        time.sleep(0.3)
+    with open(os.path.join(out_dir, "tickers.json"), "w") as f:
+        json.dump(summary, f, indent=2, default=str)
+    print("Done fetching all data.")
+
+
+if __name__ == "__main__":
+    main()
