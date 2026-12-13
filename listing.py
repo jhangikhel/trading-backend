@@ -138,7 +138,7 @@ def _sql_condition(col, op, value):
 
 
 def query_table(table, params: GridParams, columns: dict, *, search=(), bar=None, default_sort="id",
-                base_where=None, row: Callable = None, aggregates: dict = None):
+                base_where=None, row: Callable = None, aggregates: dict = None, sums=()):
     """Runs one page of `table`.
 
     columns      {field: Col} - the only fields that may be sorted or used
@@ -150,6 +150,8 @@ def query_table(table, params: GridParams, columns: dict, *, search=(), bar=None
     row          converts a result row to the JSON dict.
     aggregates   {name: SQL aggregate expression} computed over ALL filtered
                  rows (not just the page), returned as "aggregates".
+    sums         column fields to total over ALL filtered rows, returned as
+                 "totals" {field: sum} (the grids' footer totals).
     """
     conds = [base_where] if base_where is not None else []
 
@@ -186,8 +188,11 @@ def query_table(table, params: GridParams, columns: dict, *, search=(), bar=None
     if where is not None:
         count_q, page_q = count_q.where(where), page_q.where(where)
     agg_q = None
-    if aggregates:
-        agg_q = select(*[expr.label(name) for name, expr in aggregates.items()]).select_from(table)
+    all_aggs = dict(aggregates or {})
+    for f in sums:
+        all_aggs[f"__sum_{f}"] = func.coalesce(func.sum(columns[f].expr), 0.0)
+    if all_aggs:
+        agg_q = select(*[expr.label(name) for name, expr in all_aggs.items()]).select_from(table)
         if where is not None:
             agg_q = agg_q.where(where)
     with db.begin() as conn:
@@ -197,7 +202,11 @@ def query_table(table, params: GridParams, columns: dict, *, search=(), bar=None
     convert = row or (lambda r: dict(r._mapping))
     out = {"items": [convert(r) for r in rows], "total": total, "page": params.page, "page_size": params.page_size}
     if agg is not None:
-        out["aggregates"] = {k: (v if v is not None else 0) for k, v in agg.items()}
+        if aggregates:
+            out["aggregates"] = {k: (agg[k] if agg[k] is not None else 0) for k in aggregates}
+        out["totals"] = {f: float(agg[f"__sum_{f}"] or 0) for f in sums}
+    else:
+        out["totals"] = {}
     return out
 
 
@@ -229,7 +238,7 @@ def _py_condition(kind, op, value):
     return (lambda x: x is not None and f(conv(x))) if f else None
 
 
-def query_list(items, params: GridParams, kinds: dict, *, search=(), bar=None, default_sort=None):
+def query_list(items, params: GridParams, kinds: dict, *, search=(), bar=None, default_sort=None, sums=()):
     """Same contract as query_table() for an in-memory list of dicts.
     kinds = {field: "text" | "number" | "time" | "bool"} (the whitelist)."""
     out = list(items)
@@ -257,8 +266,9 @@ def query_list(items, params: GridParams, kinds: dict, *, search=(), bar=None, d
         out = present + missing
     total = len(out)
     start = params.page * params.page_size
+    totals = {f: sum(float(i.get(f) or 0) for i in out) for f in sums}  # over ALL filtered rows
     return {"items": out[start:start + params.page_size], "total": total, "page": params.page,
-            "page_size": params.page_size}
+            "page_size": params.page_size, "totals": totals}
 
 
 # ---------------------------------------------------------------- common filter-bar pieces

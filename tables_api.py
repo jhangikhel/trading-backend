@@ -95,7 +95,7 @@ def trades_page(p: GridParams = Depends(grid_params)):
         "losses": func.coalesce(func.sum(case((trades.c.pnl <= 0, 1), else_=0)), 0),
     }
     return query_table(trades, p, TRADE_COLUMNS, search=("symbol", "exit_reason"), bar=bar,
-                       default_sort="id", row=_trade_row, aggregates=aggregates)
+                       default_sort="id", row=_trade_row, aggregates=aggregates, sums=("pnl",))
 
 
 # ---------------------------------------------------------------- decisions
@@ -173,9 +173,10 @@ def positions_page(p: GridParams = Depends(grid_params)):
     items = open_positions_with_pnl()
     bar = {"symbol": lambda i, v: i["symbol"] == v, "side": lambda i, v: i["side"] == v,
            "mode": lambda i, v: i["mode"] == v}
-    page = query_list(items, p, POSITION_KINDS, search=("symbol",), bar=bar, default_sort="opened_at")
-    page["total_pnl"] = sum(i["pnl"] for i in items if i["pnl"] is not None)
-    page["total_sl_amount"] = sum(i["sl_amount"] for i in items if i["sl_amount"] is not None)
+    page = query_list(items, p, POSITION_KINDS, search=("symbol",), bar=bar, default_sort="opened_at",
+                      sums=("pnl", "sl_amount", "tp_amount", "notional"))
+    page["total_pnl"] = page["totals"]["pnl"]
+    page["total_sl_amount"] = page["totals"]["sl_amount"]
     return page
 
 
@@ -317,7 +318,7 @@ def backtest_trades_page(run_id: str, p: GridParams = Depends(grid_params)):
     if not p.sort:
         p.sort, p.order = "seq", "asc"
     return query_table(backtest_trades, p, BT_COLUMNS, search=("symbol", "exit_reason"), bar=bar,
-                       default_sort="seq", base_where=backtest_trades.c.run_id == run_id, row=_bt_row)
+                       default_sort="seq", base_where=backtest_trades.c.run_id == run_id, row=_bt_row, sums=("pnl",))
 
 
 @router.get("/backtest/runs/{run_id}/by-symbol", summary="Per-symbol stats of one backtest run (paged)")
@@ -326,7 +327,7 @@ def backtest_by_symbol(run_id: str, p: GridParams = Depends(grid_params)):
     items = [{"symbol": k, **v} for k, v in (s.get("by_symbol") or {}).items()]
     kinds = {"symbol": "text", "trades": "number", "wins": "number", "losses": "number", "time_exits": "number",
              "win_rate": "number", "total_pnl": "number", "avg_bars_to_win": "number"}
-    return query_list(items, p, kinds, search=("symbol",), default_sort="symbol")
+    return query_list(items, p, kinds, search=("symbol",), default_sort="symbol", sums=("total_pnl",))
 
 
 @router.get("/backtest/runs/{run_id}/by-tier", summary="Per-confluence-tier stats of one backtest run (paged)")

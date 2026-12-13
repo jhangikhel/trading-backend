@@ -48,7 +48,8 @@ def open_positions_page(p: GridParams = Depends(grid_params)):
         "mode": lambda i, v: i["mode"] == v,
     }
     page = query_list(book["open"], p, OPEN_KINDS, search=("product_symbol", "underlying", "note"), bar=bar,
-                      default_sort="opened_at")
+                      default_sort="opened_at",
+                      sums=("premium_value", "unrealized_pnl", "close_now_pnl", "realized_pnl", "fees"))
     page["summary"] = book["summary"]
     page["mode"] = book["mode"]
     return page
@@ -82,7 +83,7 @@ def closed_positions_page(p: GridParams = Depends(grid_params)):
         "mode": _eq(t.c.mode), "status": _eq(t.c.status), **time_range_bar(t.c.closed_at),
     }
     return query_table(t, p, CLOSED_COLUMNS, search=("product_symbol", "underlying"), bar=bar, default_sort="id",
-                       base_where=t.c.status != "open", row=ot._pos_view)
+                       base_where=t.c.status != "open", row=ot._pos_view, sums=("realized_pnl", "fees"))
 
 
 # ---------------------------------------------------------------- triggers
