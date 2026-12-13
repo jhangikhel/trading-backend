@@ -67,7 +67,8 @@ cd ~/app && sudo bash -c 'set -a; . /etc/trading-api.env; set +a; sudo -E -u ubu
 # same pattern for: create <name> --role admin|viewer, set-password <name>, disable <name>
 ```
 
-`/etc/trading-api.env` (root-only, on the encrypted EBS volume) holds
+`/etc/trading-api.env` (root-only, on the encrypted EBS volume; same
+variables as [`.env.example`](../.env.example)) holds
 `DATABASE_URL`, `DB_SSL_CA`, `JWT_SECRET`, `CREDENTIALS_KEY` and
 `CORS_ALLOWED_ORIGINS`. Changing `JWT_SECRET` signs everyone out.
 

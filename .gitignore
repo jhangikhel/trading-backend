@@ -3,6 +3,7 @@
 trading_data/
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 

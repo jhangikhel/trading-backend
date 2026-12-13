@@ -11,7 +11,8 @@ Single source of truth for the schema of every persisted table:
               iron_condors, option_chain_snapshots
   backtests   backtest_runs, backtest_trades, backtest_equity_points
 
-Connection: DATABASE_URL, e.g.
+Settings are read from the environment, with a local .env file as fallback
+(template: .env.example). Connection: DATABASE_URL, e.g.
     mysql+pymysql://trading_app:<password>@<host>:3306/trading?charset=utf8mb4
 If DATABASE_URL is unset, a local SQLite file (trading_data/local_dev.db) is
 used so `uvicorn api:app --reload` and the CLI scripts work with zero setup.
@@ -41,8 +42,16 @@ from sqlalchemy import (
 from sqlalchemy.dialects import mysql
 from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlalchemy.types import TypeDecorator
+from dotenv import load_dotenv
 
-TRADING_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trading_data")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TRADING_DATA_DIR = os.path.join(BASE_DIR, "trading_data")
+
+# Settings come from the environment; a .env file next to this one (see
+# .env.example) fills in anything not already set. db is imported before any
+# other module reads its settings, so this covers the whole app and the CLIs.
+# Real environment / systemd (/etc/trading-api.env) values always win.
+load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
 
 # ---------------------------------------------------------------- types

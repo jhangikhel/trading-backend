@@ -343,6 +343,15 @@ docstring for details).
 7. Use the **Kill Switch** page at any time to immediately stop the
    scheduler and flatten all open positions.
 
+### 6.4a Configuration (`.env`)
+
+Every setting (database URL, TLS CA, JWT secret and lifetime, credentials
+key, CORS origins) is listed and explained in [`.env.example`](.env.example).
+Copy it to `.env` for local development - the app loads it automatically.
+On the server the same variables live in `/etc/trading-api.env`, and real
+environment variables always take precedence over `.env`. Never commit
+`.env` (it's git-ignored); the template must never hold real secrets.
+
 ### 6.5 Data location (database)
 
 All state lives in one database (see `db.py`; MySQL DDL in `db/schema.sql`):
