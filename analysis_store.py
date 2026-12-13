@@ -120,6 +120,23 @@ def load_plans():
             for r in _latest_rows(trade_plans, "trade plans")}
 
 
+
+def load_plan_levels():
+    """Latest buy/sell levels per symbol (the lines drawn on the charts).
+    Returns (generated_at, [row dicts]); (None, []) if nothing saved yet."""
+    try:
+        rows = _latest_rows(trade_plans, "trade plans")
+    except NoDataError:
+        return None, []
+    out = []
+    for r in rows:
+        out.append({
+            "symbol": r.symbol, "bias": r.bias, "confluence": r.confluence, "plan_price": r.current_price,
+            "buy": {"entry": r.buy_entry, "stop_loss": r.buy_sl, "target1": r.buy_t1, "target2": r.buy_t2},
+            "sell": {"entry": r.sell_entry, "stop_loss": r.sell_sl, "target1": r.sell_t1, "target2": r.sell_t2},
+        })
+    return db.iso(rows[0].created_at), out
+
 # ---------------------------------------------------------------- options plan
 def save_options_plan(out):
     """out: {symbol: {"spot","bias","chain"}} (options_fetch.main)."""

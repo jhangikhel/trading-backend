@@ -15,14 +15,13 @@ SAFETY NOTES:
   every open position (paper: closed locally at last known price; live:
   cancels all open orders and market-closes any open exchange position).
 """
-import json
 import time
 from datetime import datetime, timezone
 
-import requests
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+import contracts
 import credential_store as cs
 import fetch_data
 import risk_manager as rm
@@ -334,29 +333,6 @@ def balance():
 
 
 # ---------------- Open-position P&L ----------------
-_contract_values = {}
-
-
-def _contract_value(symbol):
-    """Underlying units per contract (Delta public product spec), cached.
-    Live positions are stored in contracts (lots); paper ones in units."""
-    if symbol not in _contract_values:
-        r = requests.get(f"{fetch_data.BASE}/products/{symbol}", timeout=15)
-        r.raise_for_status()
-        _contract_values[symbol] = float(r.json()["result"].get("contract_value") or 1)
-    return _contract_values[symbol]
-
-
-def _is_paper_position(pos):
-    ids = pos.get("order_ids")
-    if isinstance(ids, str):
-        try:
-            ids = json.loads(ids)
-        except ValueError:
-            ids = None
-    return isinstance(ids, dict) and bool(ids.get("paper"))
-
-
 @router.get("/positions/pnl", summary="Unrealized P&L of every open position at the current mark price")
 def positions_pnl():
     positions = rm.get_all_open_positions()
@@ -365,9 +341,9 @@ def positions_pnl():
     for p in positions:
         symbol = p["symbol"]
         mark = prices.get(symbol)
-        paper = _is_paper_position(p)
+        paper = bool(contracts.is_paper_position(p.get("order_ids"), default=False))
         try:
-            units = p["size"] if paper else p["size"] * _contract_value(symbol)
+            units = contracts.units(symbol, p["size"], paper)
         except Exception:
             units = None
         direction = 1 if p["side"] == "buy" else -1
@@ -389,3 +365,11 @@ def positions_pnl():
             "pnl_pct": pnl_pct,
         })
     return {"positions": items, "total_pnl": total, "ts": datetime.now(timezone.utc).isoformat()}
+
+
+# ---------------- Trade-plan levels ----------------
+@router.get("/levels", summary="Latest buy/sell entry, stop-loss and target levels per symbol (as drawn on the charts)")
+def levels():
+    import analysis_store  # local import: keeps the trading router light at startup
+    generated_at, items = analysis_store.load_plan_levels()
+    return {"generated_at": generated_at, "items": items}

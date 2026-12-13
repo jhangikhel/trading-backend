@@ -24,6 +24,7 @@ from datetime import datetime, timezone, date
 
 from sqlalchemy import func, select
 
+import contracts
 import db
 from db import daily_pnl, decisions, positions, risk_config, trades, trading_mode
 
@@ -170,17 +171,30 @@ def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order
 
 def close_position(symbol, exit_price, exit_reason, is_paper):
     """Moves the position to the trade history and books its P&L - all in
-    one transaction, so a crash can't leave it half-closed."""
+    one transaction, so a crash can't leave it half-closed.
+
+    Paper vs live is taken from the position itself (order_ids carries
+    "paper": true for paper entries); `is_paper` (the caller's current mode)
+    is only the fallback for a position with no order ids. Live positions
+    are stored in contracts, so their P&L is converted to underlying units
+    with the product's contract_value - otherwise e.g. BTCUSD (0.001 BTC per
+    contract) would be booked 1000x too large."""
+    # Contract size lookup happens before the transaction: it may hit the
+    # network (cached afterwards, with built-in fallbacks) and must not run
+    # while the position row is locked.
+    contract_value = contracts.contract_value(symbol)
     with _begin() as conn:
         pos = conn.execute(select(positions).where(positions.c.symbol == symbol).with_for_update()).first()
         if not pos:
             return None
+        paper = contracts.is_paper_position(pos.order_ids, default=bool(is_paper))
+        units = pos.size if paper else pos.size * contract_value
         direction = 1 if pos.side == "buy" else -1
-        pnl = pos.size * (exit_price - pos.entry_price) * direction
+        pnl = units * (exit_price - pos.entry_price) * direction
         conn.execute(trades.insert().values(
             symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
             take_profit=pos.take_profit, size=pos.size, exit_price=exit_price, exit_reason=exit_reason,
-            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=bool(is_paper)))
+            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper))
         conn.execute(positions.delete().where(positions.c.symbol == symbol))
         conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
                      .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))
