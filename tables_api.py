@@ -33,6 +33,7 @@ import db
 import listing
 import price_triggers as pt
 import risk_manager as rm
+import strategy_core
 import trading_scheduler as ts
 from db import app_logs, backtest_decisions, backtest_runs, backtest_trades, decisions, price_triggers, trades
 from listing import IST, Col, GridParams, grid_params, query_list, query_table, time_range_bar
@@ -602,4 +603,114 @@ def backtest_compare(run_id: str, p: GridParams = Depends(grid_params)):
     page["counts"] = counts
     page["live_evaluated"] = sum(1 for r in rows if r.get("live_kind"))
     page["backtest_evaluated"] = sum(1 for r in rows if r["backtest_kind"])
+    return page
+
+
+# ---------------------------------------------------------------- next signal per symbol
+# When the scheduler will next decide on each symbol (Price Action) and at
+# which prices that decision would be an entry - from the same
+# strategy_core.live_signal() the scheduler trades with, so the levels shown
+# are exactly the ones it will test against the next closed 1H bar.
+_next_cache = {}          # symbol -> (last_closed_bar, computed dict)
+_NEXT_STALE_SECONDS = 15 * 60
+
+
+def _ensure_fresh_candles():
+    """The scheduler refreshes data/ every 10 minutes while it runs; when it's
+    stopped, fetch here if the candles are stale."""
+    import os
+    import time as _time
+    import fetch_data
+    import smc_api
+    p = os.path.join(smc_api.DATA_DIR, f"{strategy_core.SYMBOLS[0]}_1h.csv")
+    if not os.path.exists(p) or _time.time() - os.path.getmtime(p) > _NEXT_STALE_SECONDS:
+        with smc_api._fetch_lock:
+            fetch_data.main()
+
+
+def _next_check_time(bar_close, scheduler):
+    """First scheduler tick at/after the bar close (ticks every interval)."""
+    if not scheduler.get("running") or not scheduler.get("next_run"):
+        return None
+    tick = listing.parse_time(scheduler["next_run"])
+    step = timedelta(minutes=scheduler.get("interval_minutes") or 10)
+    while tick < bar_close:
+        tick += step
+    return tick
+
+
+def _pct(price, level):
+    return (level - price) / price * 100 if price and level is not None else None
+
+
+def _next_signal_rows():
+    import smc_api
+    from strategy_pa import PriceAction
+    _ensure_fresh_candles()
+    strategy = PriceAction()
+    scheduler = ts.get_schedule_status()
+    prices = pt.cached_mark_prices()
+    rows = []
+    for symbol in strategy_core.SYMBOLS:
+        try:
+            df_1h, df_4h = smc_api._candles(symbol)
+            last_bar = str(strategy_core.closed_only(df_1h, strategy_core.H1)["datetime"].iloc[-1])
+            cached = _next_cache.get(symbol)
+            if cached and cached[0] == last_bar:
+                base = cached[1]
+            else:
+                sig = strategy_core.live_signal(strategy, symbol, df_1h, df_4h)
+                plan = sig["next_plan"] or {}
+                bias = plan.get("bias") or ""
+                base = {
+                    "last_closed_bar": sig["bar_time"], "bias": bias or None, "confluence": plan.get("confluence"),
+                    "take_buy": "BUY-ON-DIPS" in bias or "RANGE" in bias,
+                    "take_sell": "SELL-ON-RISE" in bias or "RANGE" in bias,
+                    **{k: (float(plan[k]) if plan.get(k) is not None else None)
+                       for k in ("buy_entry", "buy_sl", "buy_t1", "sell_entry", "sell_sl", "sell_t1")},
+                }
+                _next_cache[symbol] = (last_bar, base)
+            bar_open = listing.parse_time(base["last_closed_bar"]) + timedelta(hours=1)   # the forming bar
+            bar_close = bar_open + timedelta(hours=1)
+            check = _next_check_time(bar_close, scheduler)
+            price = prices.get(symbol)
+            position = rm.get_open_position(symbol)
+            if position:
+                status, note = "position_open", "A position is open - entries aren't checked until it closes."
+            elif not scheduler.get("running"):
+                status, note = "scheduler_stopped", "The scheduler is stopped - nothing is checked until it starts."
+            elif not (base["take_buy"] or base["take_sell"]):
+                status, note = "no_setup", f"No buy or sell setup for this bias ({base['bias'] or 'none'})."
+            else:
+                status, note = "waiting", "Checked when the 1H candle closes."
+            buy = base["take_buy"] and base["buy_entry"] is not None
+            sell = base["take_sell"] and base["sell_entry"] is not None
+            rows.append({
+                "symbol": symbol, "strategy": strategy.name, "status": status, "note": note,
+                "bias": base["bias"], "confluence": base["confluence"], "price": price,
+                "last_closed_bar": base["last_closed_bar"], "bar_open": bar_open.isoformat(),
+                "bar_close": bar_close.isoformat(), "next_check": check.isoformat() if check else None,
+                "buy_entry": base["buy_entry"] if buy else None, "buy_sl": base["buy_sl"] if buy else None,
+                "buy_t1": base["buy_t1"] if buy else None, "buy_distance_pct": _pct(price, base["buy_entry"]) if buy else None,
+                "sell_entry": base["sell_entry"] if sell else None, "sell_sl": base["sell_sl"] if sell else None,
+                "sell_t1": base["sell_t1"] if sell else None,
+                "sell_distance_pct": _pct(price, base["sell_entry"]) if sell else None,
+            })
+        except Exception as e:
+            rows.append({"symbol": symbol, "strategy": strategy.name, "status": "error", "note": f"Couldn't compute: {e}"})
+    return rows, scheduler
+
+
+NEXT_KINDS = {"symbol": "text", "status": "text", "bias": "text", "price": "number", "bar_close": "time",
+              "next_check": "time", "buy_entry": "number", "buy_distance_pct": "number", "sell_entry": "number",
+              "sell_distance_pct": "number"}
+
+
+@router.get("/trading/next-signals/page", summary="When each symbol is next checked (Price Action) and its entry levels")
+def next_signals_page(p: GridParams = Depends(grid_params)):
+    rows, scheduler = _next_signal_rows()
+    bar = {"symbol": lambda i, v: i["symbol"] == v, "status": lambda i, v: i["status"] == v}
+    page = query_list(rows, p, NEXT_KINDS, search=("symbol", "bias", "note"), bar=bar, default_sort="symbol")
+    page.update(scheduler_running=bool(scheduler.get("running")), interval_minutes=scheduler.get("interval_minutes"),
+                server_time=datetime.now(timezone.utc).isoformat())
     return page
