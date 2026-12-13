@@ -10,7 +10,7 @@ order-block/FVG strategy (smc.py). On each tick, for every symbol:
      the backtest evaluates bar i (plan from the 300 closed bars before it,
      signal on the bar itself) - once per bar. The first strategy with a
      signal opens the position at market (one position per symbol), sized
-     by the Risk Management risk % with the stop capped at 2x the T1 distance.
+     by the Risk Management risk %, with T1 at least 1.5x the stop distance.
   4. Every decision - trade or skip, and why - goes to the decision log.
 
 SAFETY: this module NEVER places a live order unless risk_manager.get_mode()
@@ -33,7 +33,7 @@ import exit_manager
 import strategy_core
 from smc import SMC
 from strategy_pa import PriceAction
-from trade_rules import cap_stop_loss, split_contracts
+from trade_rules import enforce_min_reward, split_contracts
 import db
 from db import scheduler_state
 import fetch_data
@@ -158,9 +158,10 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
     if not ((sl < price < t1) if side == "buy" else (t1 < price < sl)):
         return "skip", (f"{strategy.label}: signal on the closed bar, but price {price:g} is already past the "
                         f"stop {sl:g} / T1 {t1:g} - no entry.")
-    sl, capped = cap_stop_loss(side, price, sl, t1)
+    # Minimum reward at the actual fill price: T1 >= 1.5x the stop distance.
+    t1, t2, t3, moved = enforce_min_reward(side, price, sl, t1, t2, t3)
     size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], price, sl)
-    levels = f"SL={sl:.4f}{' (capped)' if capped else ''} T1={t1:.4f} T2={t2:.4f} T3={t3:.4f}"
+    levels = f"SL={sl:.4f} T1={t1:.4f} T2={t2:.4f} T3={t3:.4f}{' (targets moved out to 1.5R)' if moved else ''}"
     tags = {"strategy": strategy.name, "setup": setup.get("setup"), "confluence": setup.get("confluence")}
     if mode == "paper":
         rm.open_position(symbol, side, price, sl, t1, size, order_ids={"paper": True, **tags},

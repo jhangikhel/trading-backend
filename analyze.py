@@ -20,7 +20,7 @@ import numpy as np
 import os
 import json
 import analysis_store
-from trade_rules import MAX_SL_TO_TARGET, cap_stop_loss, extend_target
+from trade_rules import MIN_T1_R, enforce_min_reward, extend_target
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 
@@ -572,25 +572,28 @@ def build_trade_plan(h4, h1, m15):
     breakout_t3 = third_target(breakout_t1, breakout_t2, h4["resistance"], True)
     breakdown_t3 = third_target(breakdown_t1, breakdown_t2, h4["support"], False)
 
-    # Stop-loss cap (trade_rules.py): the stop may be at most 2x as far from
-    # the entry as the first target (T1, the exit every trade uses); wider
-    # stops are moved in. Targets stay as computed.
-    sl_adjustments = {}
-    for setup, side, entry_, sl_, t1_ in (("buy", "buy", buy_entry, buy_sl, buy_t1),
-                                          ("sell", "sell", sell_entry, sell_sl, sell_t1),
-                                          ("breakout", "buy", breakout_entry, breakout_sl, breakout_t1),
-                                          ("breakdown", "sell", breakdown_entry, breakdown_sl, breakdown_t1)):
-        capped, adjusted = cap_stop_loss(side, entry_, sl_, t1_)
+    # Minimum reward (trade_rules.py): T1 must be >= 1.5x the stop distance;
+    # a closer T1 is moved out (the stop stays), T2/T3 pushed beyond it if needed.
+    target_adjustments = {}
+    levels = {
+        "buy": ["buy", buy_entry, buy_sl, buy_t1, buy_t2, buy_t3],
+        "sell": ["sell", sell_entry, sell_sl, sell_t1, sell_t2, sell_t3],
+        "breakout": ["buy", breakout_entry, breakout_sl, breakout_t1, breakout_t2, breakout_t3],
+        "breakdown": ["sell", breakdown_entry, breakdown_sl, breakdown_t1, breakdown_t2, breakdown_t3],
+    }
+    for setup, (side, entry_, sl_, t1_, t2_, t3_) in levels.items():
+        n1, n2, n3, adjusted = enforce_min_reward(side, entry_, sl_, t1_, t2_, t3_)
         if adjusted:
-            sl_adjustments[setup] = {"original": sl_, "capped": capped}
-    buy_sl = sl_adjustments.get("buy", {}).get("capped", buy_sl)
-    sell_sl = sl_adjustments.get("sell", {}).get("capped", sell_sl)
-    breakout_sl = sl_adjustments.get("breakout", {}).get("capped", breakout_sl)
-    breakdown_sl = sl_adjustments.get("breakdown", {}).get("capped", breakdown_sl)
+            target_adjustments[setup] = {"original": [t1_, t2_, t3_], "adjusted": [n1, n2, n3]}
+            levels[setup][3:6] = [n1, n2, n3]
+    buy_t1, buy_t2, buy_t3 = levels["buy"][3:6]
+    sell_t1, sell_t2, sell_t3 = levels["sell"][3:6]
+    breakout_t1, breakout_t2, breakout_t3 = levels["breakout"][3:6]
+    breakdown_t1, breakdown_t2, breakdown_t3 = levels["breakdown"][3:6]
 
     plan.update({
-        "sl_adjustments": sl_adjustments,
-        "max_sl_to_target": MAX_SL_TO_TARGET,
+        "target_adjustments": target_adjustments,
+        "min_t1_r": MIN_T1_R,
         "strategy": "Multi-Timeframe Trend-Aligned Support/Resistance Pullback (MTF-TASR)",
         "bias": bias,
         "confluence": confluence,

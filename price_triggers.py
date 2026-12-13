@@ -57,7 +57,7 @@ import fetch_data
 import risk_manager as rm
 import trading_scheduler as ts
 from delta_broker import DeltaBroker, DeltaBrokerError
-from trade_rules import MAX_SL_TO_TARGET, cap_stop_loss, default_targets, split_contracts, validate_targets
+from trade_rules import MIN_T1_R, default_targets, enforce_min_reward, split_contracts, validate_targets
 import exit_manager
 
 CHECK_SECONDS = 15
@@ -191,9 +191,11 @@ def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profi
     err = validate_targets(side, trigger_price, take_profit, take_profit_2, take_profit_3)
     if err:
         raise TriggerError(err)
-    # Stop-loss cap (trade_rules.py): at most 2x the target distance.
-    requested_sl = stop_loss
-    stop_loss, sl_adjusted = cap_stop_loss(side, trigger_price, stop_loss, take_profit)
+    # Minimum reward (trade_rules.py): T1 >= 1.5x the stop distance - a closer
+    # T1 is moved out (the stop stays), T2/T3 pushed beyond it if needed.
+    requested_targets = (take_profit, take_profit_2, take_profit_3)
+    take_profit, take_profit_2, take_profit_3, targets_adjusted = enforce_min_reward(
+        side, trigger_price, stop_loss, take_profit, take_profit_2, take_profit_3)
 
     try:
         current = mark_price(symbol)
@@ -215,16 +217,19 @@ def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profi
         )).inserted_primary_key[0]
 
     desc = _describe(get_trigger(trigger_id))
-    if sl_adjusted:
-        desc += f" - stop-loss moved from {requested_sl:g} to {stop_loss:g} (max {MAX_SL_TO_TARGET:g}x target distance)"
+    if targets_adjusted:
+        desc += (f" - targets moved from {'/'.join(f'{x:g}' for x in requested_targets)} so T1 is at least "
+                 f"{MIN_T1_R:g}x the stop distance")
     rm.log_decision(symbol, "TRIGGER_CREATED", desc, {"trigger_id": trigger_id, "mode": mode})
     app_logger.log_info("price_triggers", f"Trigger #{trigger_id} created: {desc}")
     ensure_monitor_running()
     out = get_trigger(trigger_id)
-    if sl_adjusted:
-        out["sl_adjusted_from"] = requested_sl
-        out["sl_adjustment_note"] = (f"Stop-loss moved from {requested_sl:g} to {stop_loss:g}: it may be at most "
-                                     f"{MAX_SL_TO_TARGET:g}x as far from the entry as the target.")
+    if targets_adjusted:
+        out["targets_adjusted_from"] = {"t1": requested_targets[0], "t2": requested_targets[1], "t3": requested_targets[2]}
+        out["target_adjustment_note"] = (
+            f"T1 must be at least {MIN_T1_R:g}x the stop distance ({abs(trigger_price - stop_loss) * MIN_T1_R:g} from the "
+            f"entry): targets set to T1 {take_profit:g} / T2 {take_profit_2:g} / T3 {take_profit_3:g} "
+            f"(were {'/'.join(f'{x:g}' for x in requested_targets)}).")
     return out
 
 
@@ -297,11 +302,11 @@ def _execute(t, price):
     level_err = validate_levels(side, price, sl, tp)
     if level_err:
         return "failed", f"Not executed: price {price:g} is already past the stop-loss/take-profit. {level_err}"
-    # Re-apply the stop-loss cap at the real fill price: if the market ran
-    # past the trigger, the target got closer and the stop must follow.
-    sl_before = sl
-    sl, sl_adjusted = cap_stop_loss(side, price, sl, tp)
-    sl_note = f" (SL capped from {sl_before:g}, max {MAX_SL_TO_TARGET:g}x target distance)" if sl_adjusted else ""
+    # Re-apply the minimum reward at the real fill price: if the market ran
+    # past the trigger, the stop got further away and T1 must move out too.
+    tp, tp2, tp3, targets_moved = enforce_min_reward(side, price, sl, tp, tp2, tp3)
+    targets_text = f"T1={tp:g} T2={tp2:g} T3={tp3:g}"
+    sl_note = f" (targets moved out: T1 >= {MIN_T1_R:g}x the stop distance)" if targets_moved else ""
 
     cfg = rm.get_config()
     rm.ensure_today_row(cfg["paper_starting_equity"])

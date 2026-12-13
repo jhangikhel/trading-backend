@@ -384,15 +384,18 @@ while the scheduler was running, the next start reads `scheduler_state` and
 resumes it. The dashboard's "Tracked Symbols" table reads the same row's
 per-symbol snapshot.
 
-### 6.4b Stop-loss cap (max 2x the target distance)
+### 6.4b Minimum reward: T1 at least 1.5x the stop distance
 
-A stop-loss may be at most 2x as far from the entry as the target
-(`trade_rules.py`, `MAX_SL_TO_TARGET = 2.0`); a wider stop is moved in
-automatically. Example: BUY @100, target 110 -> SL no lower than 80 (SL 70
-becomes 80). It applies to the strategy's levels (`analyze.build_trade_plan`,
-against T1 - so the scheduler, backtests, Charts levels and the PDF report),
-and to Price Trigger rules: when created, and again at the real fill price
-when they fire. Plans list what was moved in `plan["sl_adjustments"]`.
+T1 must be at least 1.5x as far from the entry as the stop-loss
+(`trade_rules.enforce_min_reward`, `MIN_T1_R = 1.5`). A closer T1 is moved
+out to exactly 1.5R; the stop-loss stays where the structure puts it. T2/T3
+keep their levels when already beyond the new T1, otherwise they are pushed
+out (T2 = T1 + 0.5R, T3 = T2 + 0.5R). Example: BUY @100, SL 90 -> T1 at
+least 115. Applies to the price-action and SMC plans (so live trading,
+backtests, Charts levels and the PDF) and to Price Trigger rules; live and
+paper entries re-apply it at the actual fill price. It replaced the earlier
+"stop-loss at most 2x the T1 distance" cap. Plans list changes in
+`plan["target_adjustments"]`.
 
 ### 6.4d Strategies: one engine for backtests and live trading
 

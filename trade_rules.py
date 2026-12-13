@@ -1,42 +1,48 @@
 """
-Trade rules shared by every place that sets a stop-loss.
+Trade rules shared by every place that sets trade levels.
 
-Stop-loss cap: the stop-loss may be at most MAX_SL_TO_TARGET times as far
-from the entry as the target. A wider stop is moved in to exactly that
-distance (never widened, never moved past the entry):
+Minimum reward at T1: T1 must be at least MIN_T1_R (1.5) times as far from
+the entry as the stop-loss. A closer T1 is moved OUT to exactly 1.5R; the
+stop-loss is never moved (it sits where the structure puts it). T2/T3 keep
+their levels when they are already beyond the new T1, otherwise they are
+pushed out in 0.5R steps (T2 = T1 + 0.5R, T3 = T2 + 0.5R):
 
-    BUY  @100, target 110 (10 away) -> SL no lower than  80 (20 away); SL 70 -> 80
-    SELL @100, target  90 (10 away) -> SL no higher than 120;          SL 135 -> 120
+    BUY  @100, SL 90 (risk 10), T1 110 -> T1 115 (1.5R); T2 118 stays; T2 112 -> 120
+    SELL @100, SL 110,          T1  95 -> T1  85
 
-Applied in analyze.build_trade_plan() - so the automated strategy, the
-backtest, the Charts levels / Price Triggers prefill and the PDF report all
-use capped levels - and in price_triggers.py for user-entered rules (at
-creation and again at the actual fill price when the rule fires).
+Applied in analyze.build_trade_plan (price action - live, backtest, Charts
+levels, PDF), smc.SMC.plan, and price_triggers (when a rule is created and
+again at the real fill price); live/paper entries re-apply it at the fill
+price. Replaces the earlier "stop-loss at most 2x the T1 distance" cap.
 """
 
-MAX_SL_TO_TARGET = 2.0
+MIN_T1_R = 1.5        # T1 >= 1.5 x the stop distance
+PUSH_STEP_R = 0.5     # T2/T3 pushed out in 0.5R steps when needed
 
 
-def cap_stop_loss(side, entry, stop_loss, target, max_ratio=MAX_SL_TO_TARGET):
-    """Returns (stop_loss, adjusted). side: 'buy' or 'sell'.
+def enforce_min_reward(side, entry, stop_loss, t1, t2=None, t3=None, min_r=MIN_T1_R):
+    """Returns (t1, t2, t3, adjusted). side: 'buy' or 'sell'.
 
-    Leaves the stop alone when the levels are on the wrong sides (target not
-    beyond the entry) - that is reported by the callers' own validation."""
+    Leaves the levels alone when the stop is on the wrong side of the entry
+    (the callers' own validation reports that)."""
     try:
-        entry, stop_loss, target = float(entry), float(stop_loss), float(target)
+        entry, stop_loss, t1 = float(entry), float(stop_loss), float(t1)
     except (TypeError, ValueError):
-        return stop_loss, False
-    if side == "buy":
-        reward, risk = target - entry, entry - stop_loss
-    else:
-        reward, risk = entry - target, stop_loss - entry
-    if reward <= 0 or risk <= 0:
-        return stop_loss, False
-    max_risk = reward * max_ratio
-    if risk <= max_risk + 1e-12:
-        return stop_loss, False
-    capped = entry - max_risk if side == "buy" else entry + max_risk
-    return capped, True
+        return t1, t2, t3, False
+    risk = (entry - stop_loss) if side == "buy" else (stop_loss - entry)
+    if risk <= 0:
+        return t1, t2, t3, False
+    d = 1 if side == "buy" else -1
+    beyond = (lambda x, ref: x > ref + 1e-12) if side == "buy" else (lambda x, ref: x < ref - 1e-12)
+    min_t1 = entry + d * min_r * risk
+    adjusted = False
+    if not (beyond(t1, min_t1) or abs(t1 - min_t1) <= 1e-12 * max(1.0, abs(entry))):
+        t1, adjusted = min_t1, True
+    if t2 is not None and not beyond(float(t2), t1):
+        t2, adjusted = t1 + d * PUSH_STEP_R * risk, True
+    if t3 is not None and t2 is not None and not beyond(float(t3), float(t2)):
+        t3, adjusted = float(t2) + d * PUSH_STEP_R * risk, True
+    return t1, (float(t2) if t2 is not None else None), (float(t3) if t3 is not None else None), adjusted
 
 
 # ----------------------------------------------------------------------------

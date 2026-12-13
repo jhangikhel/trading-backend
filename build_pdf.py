@@ -111,7 +111,7 @@ def build_levels_table(symbol, plan, styles):
         ["SELL Breakdown (below support)", fmt(plan["breakdown_entry"], symbol), fmt(plan["breakdown_sl"], symbol),
          fmt(plan["breakdown_t1"], symbol), fmt(plan["breakdown_t2"], symbol), t3("breakdown")],
         ["Exits: 65% at T1 (stop -> entry), 25% at T2 (stop -> T1), rest at T3. "
-         "Stop-loss capped at 2x the T1 distance.", "", "", "", "", ""],
+         "T1 is at least 1.5x the stop-loss distance.", "", "", "", "", ""],
     ]
     tbl = Table(data, colWidths=[52 * mm, 26 * mm, 24 * mm, 24 * mm, 22 * mm, 22 * mm], hAlign="LEFT")
     tbl.setStyle(TableStyle([

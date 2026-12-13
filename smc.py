@@ -24,7 +24,8 @@ Levels (long; short is mirrored):
   T1     first 1H swing high >= 1R above the entry, else entry + 2R
   T2     next 1H swing high or 4H resistance beyond T1, else T1 + (T1 - entry)
   T3     next 4H level beyond T2, else T2 + (T2 - T1)
-  then the usual stop-loss cap (<= 2x the T1 distance) and the 65/25/10 exits
+  then the minimum reward rule (T1 >= 1.5x the stop distance - T1 moved out
+  if closer, T2/T3 pushed beyond it) and the 65/25/10 exits
   with a trailing stop (trade_rules.py / exit_manager.py).
 
 Signal (next closed 1H bar): price trades into the zone (touches the entry)
@@ -33,7 +34,7 @@ and the bar does not break the stop (the zone holds).
 import numpy as np
 
 from analyze import analyze_df
-from trade_rules import cap_stop_loss, extend_target, validate_targets
+from trade_rules import enforce_min_reward, extend_target, validate_targets
 
 ZONE_LOOKBACK = 120     # 1H bars searched for zones
 STRUCTURE_BARS = 10     # bars whose high/low the impulse must break
@@ -155,12 +156,12 @@ class SMC:
             entry, sl = float(z["bottom"]), float(z["top"]) + SL_BUFFER_ATR * atr
             swings = w1h.loc[w1h["swing_low"], "low"].to_numpy(float)
         t1, t2, t3 = _levels(side, entry, sl, swings, h4)
-        sl, capped = cap_stop_loss(side, entry, sl, t1)
+        t1, t2, t3, adjusted = enforce_min_reward(side, entry, sl, t1, t2, t3)
         if validate_targets(side, entry, t1, t2, t3):
             plan["confluence"] = "Targets out of order - skipped"
             return plan
         plan[side] = {"entry": entry, "sl": sl, "t1": t1, "t2": t2, "t3": t3, "zone_kind": z["kind"],
-                      "zone_top": float(z["top"]), "zone_bottom": float(z["bottom"]), "sl_capped": capped}
+                      "zone_top": float(z["top"]), "zone_bottom": float(z["bottom"]), "targets_adjusted": adjusted}
         plan["confluence"] = f"Fresh {z['kind']} {z['bottom']:.6g}-{z['top']:.6g}"
         return plan
 

@@ -5,8 +5,8 @@ now shared with live/paper trading, the Charts levels and the PDF report
 
 Plan (as of a closed 1H bar): 4H trend + 1H structure -> analyze.build_trade_plan
 with the 1H analysis doubling as the entry timeframe; BUY-ON-DIPS -> buy
-setup, SELL-ON-RISE -> sell setup, RANGE -> both. Levels include the 2x
-stop-loss cap and T1/T2/T3 (analyze.py / trade_rules.py).
+setup, SELL-ON-RISE -> sell setup, RANGE -> both. Levels include T1/T2/T3
+with T1 at least 1.5x the stop distance (analyze.py / trade_rules.py).
 
 Signal (on the next closed 1H bar): the bar trades through the entry level
 AND closes as a confirmation candle (bullish for buys / bearish for sells)
