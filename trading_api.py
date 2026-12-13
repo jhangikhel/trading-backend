@@ -15,9 +15,11 @@ SAFETY NOTES:
   every open position (paper: closed locally at last known price; live:
   cancels all open orders and market-closes any open exchange position).
 """
+import json
 import time
 from datetime import datetime, timezone
 
+import requests
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -329,3 +331,61 @@ def balance():
     data = {"configured": True, "environment": creds["environment"], "assets": assets, "fetched_at": now.isoformat()}
     _balance_cache.update(at=time.monotonic(), key=key, data=data)
     return data
+
+
+# ---------------- Open-position P&L ----------------
+_contract_values = {}
+
+
+def _contract_value(symbol):
+    """Underlying units per contract (Delta public product spec), cached.
+    Live positions are stored in contracts (lots); paper ones in units."""
+    if symbol not in _contract_values:
+        r = requests.get(f"{fetch_data.BASE}/products/{symbol}", timeout=15)
+        r.raise_for_status()
+        _contract_values[symbol] = float(r.json()["result"].get("contract_value") or 1)
+    return _contract_values[symbol]
+
+
+def _is_paper_position(pos):
+    ids = pos.get("order_ids")
+    if isinstance(ids, str):
+        try:
+            ids = json.loads(ids)
+        except ValueError:
+            ids = None
+    return isinstance(ids, dict) and bool(ids.get("paper"))
+
+
+@router.get("/positions/pnl", summary="Unrealized P&L of every open position at the current mark price")
+def positions_pnl():
+    positions = rm.get_all_open_positions()
+    prices = pt.cached_mark_prices() if positions else {}
+    items, total = [], 0.0
+    for p in positions:
+        symbol = p["symbol"]
+        mark = prices.get(symbol)
+        paper = _is_paper_position(p)
+        try:
+            units = p["size"] if paper else p["size"] * _contract_value(symbol)
+        except Exception:
+            units = None
+        direction = 1 if p["side"] == "buy" else -1
+        pnl = pnl_pct = None
+        if mark is not None and units is not None:
+            pnl = units * (mark - p["entry_price"]) * direction
+            total += pnl
+        if mark is not None and p["entry_price"]:
+            pnl_pct = (mark - p["entry_price"]) / p["entry_price"] * 100 * direction
+        items.append({
+            "symbol": symbol,
+            "side": p["side"],
+            "is_paper": paper,
+            "entry_price": p["entry_price"],
+            "mark_price": mark,
+            "units": units,
+            "notional": units * mark if units is not None and mark is not None else None,
+            "pnl": pnl,
+            "pnl_pct": pnl_pct,
+        })
+    return {"positions": items, "total_pnl": total, "ts": datetime.now(timezone.utc).isoformat()}
