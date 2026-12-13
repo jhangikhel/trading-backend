@@ -25,7 +25,7 @@ $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "server\update_code.sh")
 [IO.File]::WriteAllText((Join-Path $Tmp "deploy\server\update_code.sh"), $text)
 
 $Archive = Join-Path $env:TEMP "trading-backend.tgz"
-tar --force-local -czf $Archive -C $Tmp .
+tar -czf $Archive -C $Tmp .
 if ($LASTEXITCODE -ne 0) { throw "packaging failed" }
 
 $Key = "releases/manual-$(Get-Date -Format yyyyMMddHHmmss).tgz"
