@@ -49,6 +49,7 @@ from analyze import (
     compute_volume_ma, is_volume_confirmed,
 )
 from fetch_data_range import fetch_range_for_backtest, to_unix, DATA_BACKTEST_ROOT
+import analysis_store
 
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD"]
 DECIMALS = {"BTCUSD": 2, "ETHUSD": 2, "SOLUSD": 3, "XAUTUSD": 2, "SLVONUSD": 3}
@@ -339,12 +340,7 @@ def run_backtest(from_date, to_date, run_id=None, use_filters=USE_PRICE_ACTION_F
     }
 
     out_dir = os.path.join(DATA_BACKTEST_ROOT, run_id)
-    with open(os.path.join(out_dir, "trades.json"), "w") as f:
-        json.dump(all_trades, f, indent=2, default=str)
-    with open(os.path.join(out_dir, "summary.json"), "w") as f:
-        json.dump(summary, f, indent=2, default=str)
-    with open(os.path.join(out_dir, "equity_curve.json"), "w") as f:
-        json.dump(equity_curve, f, indent=2, default=str)
+    analysis_store.save_backtest(summary, all_trades, equity_curve)
 
     print(json.dumps(summary, indent=2, default=str))
     return summary, all_trades, equity_curve, out_dir

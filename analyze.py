@@ -19,6 +19,7 @@ import pandas as pd
 import numpy as np
 import os
 import json
+import analysis_store
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 
@@ -607,8 +608,7 @@ def run_live_analysis():
         all_plans[symbol] = {"h4": h4, "h1": h1, "m15": m15, "plan": plan}
         print(f"\n=== {symbol} ===")
         print(json.dumps(plan, indent=2, default=str))
-    with open(os.path.join(DATA_DIR, "plans.json"), "w") as f:
-        json.dump(all_plans, f, indent=2, default=str)
+    analysis_store.save_plans(all_plans)
     return all_plans
 
 

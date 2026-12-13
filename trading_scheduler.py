@@ -34,10 +34,13 @@ import traceback
 from datetime import datetime, timezone
 
 import pandas as pd
+from sqlalchemy import select
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 import app_logger
+import db
+from db import scheduler_state
 import fetch_data
 from analyze import (
     find_swings, ema, compute_rsi, compute_volume_ma, analyze_df, build_trade_plan,
@@ -54,31 +57,48 @@ RSI_NEUTRAL = 50.0
 VOLUME_MULT = 1.0
 
 # All scheduler status (running flag, timing, and per-symbol snapshots) is
-# mirrored to this JSON file after every cycle and every start/stop, so the
-# dashboard (and anyone else) can inspect it externally, and so a backend
-# restart can tell whether the scheduler was supposed to be running.
-STATUS_FILE = os.path.join(rm.TRADING_DATA_DIR, "scheduler_status.json")
-
+# mirrored to the scheduler_state table (single row) after every cycle and
+# every start/stop, so the dashboard can inspect it and a backend restart can
+# tell whether the scheduler was supposed to be running.
 _scheduler = None
 _last_run = {"ts": None, "ok": None, "error": None}
 _symbol_snapshots = {}  # symbol -> {bias, current_price, last_action, last_reason, updated_at}
 
 
 def _load_status_file():
+    """Last persisted scheduler status ({} if never saved / DB unreachable)."""
     try:
-        with open(STATUS_FILE, "r") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+        with db.begin() as conn:
+            row = conn.execute(select(scheduler_state).where(scheduler_state.c.id == 1)).first()
+    except Exception:
+        traceback.print_exc()
         return {}
+    if not row:
+        return {}
+    return {
+        "running": bool(row.running),
+        "interval_minutes": row.interval_minutes,
+        "next_run": row.next_run,
+        "last_run": row.last_run,
+        "symbols": row.symbols or {},
+        "updated_at": db.iso(row.updated_at),
+    }
 
 
 def _save_status_file(data):
-    """Atomic write (temp file + replace) so a crash mid-write never leaves
-    a corrupt/partial JSON file behind."""
-    tmp_path = STATUS_FILE + ".tmp"
-    with open(tmp_path, "w") as f:
-        json.dump(data, f, indent=2, default=str)
-    os.replace(tmp_path, STATUS_FILE)
+    """Upsert of the single scheduler_state row (one transaction)."""
+    values = {
+        "running": bool(data.get("running")),
+        "interval_minutes": data.get("interval_minutes"),
+        "next_run": str(data["next_run"]) if data.get("next_run") is not None else None,
+        "last_run": data.get("last_run"),
+        "symbols": data.get("symbols"),
+        "updated_at": db.now_utc(),
+    }
+    with db.begin() as conn:
+        done = conn.execute(scheduler_state.update().where(scheduler_state.c.id == 1).values(**values)).rowcount
+        if not done:
+            conn.execute(scheduler_state.insert().values(id=1, **values))
 
 
 def _persist_status():
@@ -112,10 +132,7 @@ def _current_equity():
     cfg = rm.get_config()
     mode = rm.get_mode()
     if mode == "paper":
-        conn = rm.sqlite3.connect(rm.DB_PATH)
-        row = conn.execute("SELECT COALESCE(SUM(pnl),0) AS total FROM trades WHERE is_paper = 1").fetchone()
-        conn.close()
-        return cfg["paper_starting_equity"] + (row[0] or 0.0), "paper"
+        return cfg["paper_starting_equity"] + rm.total_paper_pnl(), "paper"
 
     creds = cs.load_credentials()
     if not creds:

@@ -1,6 +1,7 @@
 import json
 import os
 from datetime import datetime, timezone
+import analysis_store
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 
@@ -22,10 +23,8 @@ def breakeven(strike, premium, is_call):
 
 
 def main():
-    with open(os.path.join(DATA_DIR, "options_plan.json")) as f:
-        opt = json.load(f)
-    with open(os.path.join(DATA_DIR, "plans.json")) as f:
-        plans = json.load(f)
+    opt = analysis_store.load_options_plan()
+    plans = analysis_store.load_plans()
 
     rows = []
     for sym in ["BTCUSD", "ETHUSD", "XAUTUSD"]:
@@ -51,8 +50,7 @@ def main():
                 "sell_entry": plan["sell_entry"], "sell_sl": plan["sell_sl"], "sell_t1": plan["sell_t1"], "sell_t2": plan["sell_t2"],
             })
 
-    with open(os.path.join(DATA_DIR, "options_summary.json"), "w") as f:
-        json.dump(rows, f, indent=2, default=str)
+    analysis_store.save_options_summary(rows)
 
     for r in rows:
         print(f"\n{r['symbol']} [{r['horizon']}] spot={r['spot']:.2f} bias={r['bias']}")

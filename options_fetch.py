@@ -5,6 +5,7 @@ import requests
 import json
 import os
 from datetime import datetime, timezone, timedelta
+import analysis_store
 
 BASE = "https://api.india.delta.exchange/v2"
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -59,8 +60,7 @@ def pick_expiries(products, underlying):
 
 def main():
     products = get_products()
-    with open(os.path.join(DATA_DIR, "plans.json")) as f:
-        plans = json.load(f)
+    plans = analysis_store.load_plans()
 
     spot = {
         "BTCUSD": get_ticker("BTCUSD")["mark_price"],
@@ -118,8 +118,7 @@ def main():
         print(f"\n=== {sym} spot={px} bias={plan['bias']} ===")
         print(json.dumps(res, indent=2, default=str))
 
-    with open(os.path.join(DATA_DIR, "options_plan.json"), "w") as f:
-        json.dump(out, f, indent=2, default=str)
+    analysis_store.save_options_plan(out)
 
 
 if __name__ == "__main__":

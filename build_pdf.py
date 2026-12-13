@@ -3,6 +3,7 @@ import json
 import os
 from datetime import datetime, timezone
 
+import analysis_store
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.lib import colors
@@ -279,12 +280,9 @@ def build_condor_summary_table(condor, symbol):
 
 
 def main():
-    with open(os.path.join(DATA_DIR, "plans.json")) as f:
-        all_plans = json.load(f)
-    with open(os.path.join(DATA_DIR, "options_summary.json")) as f:
-        options_rows = json.load(f)
-    with open(os.path.join(DATA_DIR, "iron_condors.json")) as f:
-        condors = json.load(f)
+    all_plans = analysis_store.load_plans()
+    options_rows = analysis_store.load_options_summary()
+    condors = analysis_store.load_iron_condors()
 
     styles = getSampleStyleSheet()
     styles.add(ParagraphStyle(name="TitleBig", fontSize=26, leading=30, alignment=TA_CENTER,

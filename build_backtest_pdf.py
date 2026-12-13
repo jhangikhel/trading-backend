@@ -10,6 +10,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+import analysis_store
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.lib import colors
@@ -187,12 +188,8 @@ def build_trade_log_table(trades):
 
 def main(run_id):
     data_dir = os.path.join(DATA_BACKTEST_ROOT, run_id)
-    with open(os.path.join(data_dir, "summary.json")) as f:
-        summary = json.load(f)
-    with open(os.path.join(data_dir, "trades.json")) as f:
-        trades = json.load(f)
-    with open(os.path.join(data_dir, "equity_curve.json")) as f:
-        equity_curve = json.load(f)
+    os.makedirs(data_dir, exist_ok=True)
+    summary, trades, equity_curve = analysis_store.load_backtest(run_id)
 
     chart_png = os.path.join(data_dir, "equity_curve.png")
     plot_equity_curve(equity_curve, chart_png)

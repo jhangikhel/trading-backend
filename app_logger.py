@@ -1,62 +1,62 @@
 """
-Centralized Application Logging (JSON-based)
-===============================================
-A lightweight, dependency-free structured logger for the whole app -
+Centralized Application Logging (database-backed)
+=================================================
+A lightweight structured logger for the whole app -
 distinct from risk_manager.py's trading decision log (which is specifically
 about buy/sell/skip reasoning for the scheduler). This module captures
 general application events and errors from anywhere in the codebase: API
 request failures, report/backtest/chart generation errors, scheduler
 lifecycle events, credential/mode/config changes, etc.
 
-Every event is appended as one JSON object per line to
-trading_data/app_logs.jsonl (JSON Lines - cheap to append, cheap to tail,
-never requires rewriting the whole file). get_logs() reads it back with
-optional level/source/text-search/time-range filtering for the dashboard's
-Logs page.
+Every event is one row in the app_logs table (db.py). get_logs() reads it
+back with optional level/source/text-search/time-range filtering for the
+dashboard's Logs page.
 """
-import json
-import os
-import threading
+import sys
+import traceback
 from datetime import datetime, timezone
 
-TRADING_DATA_DIR = os.path.join(os.path.dirname(__file__), "trading_data")
-os.makedirs(TRADING_DATA_DIR, exist_ok=True)
-LOG_FILE = os.path.join(TRADING_DATA_DIR, "app_logs.jsonl")
+from sqlalchemy import Text, cast, func, or_, select
+
+import db
+from db import app_logs
 
 LEVELS = ("INFO", "WARNING", "ERROR")
 
-# A plain in-process lock is sufficient here (single uvicorn worker process,
-# as used throughout this project) - avoids any extra dependency just to
-# serialize appends from different request-handling threads.
-_lock = threading.Lock()
-
-# Cap how many lines we'll ever scan/keep to protect against the log file
-# growing unbounded over a long-running deployment - oldest entries beyond
-# this are silently dropped the next time the file is rewritten (see
-# clear_logs(), which a very large file will naturally benefit from).
-MAX_LINES_SCANNED = 5000
+# Rows older than the newest MAX_ROWS are pruned now and then, so the table
+# can't grow without bound on a long-running deployment.
+MAX_ROWS = 50000
+_writes = 0
 
 
 def log_event(level, source, message, details=None):
-    """Appends one structured log entry. `level` should be one of LEVELS,
+    """Stores one structured log entry. `level` should be one of LEVELS,
     `source` is a short tag for where the event came from (e.g. "report",
     "scheduler", "backtest", "credentials"), `message` is human-readable,
     and `details` is an optional JSON-serializable dict with extra context
-    (e.g. a traceback string, request params, counts)."""
+    (e.g. a traceback string, request params, counts).
+
+    Never raises: if the database is unreachable the entry goes to stderr
+    (the systemd journal) instead, so logging can't break a request."""
+    global _writes
     level = level.upper() if level else "INFO"
     if level not in LEVELS:
         level = "INFO"
-    entry = {
-        "ts": datetime.now(timezone.utc).isoformat(),
-        "level": level,
-        "source": source,
-        "message": str(message),
-        "details": details,
-    }
-    line = json.dumps(entry, default=str)
-    with _lock:
-        with open(LOG_FILE, "a") as f:
-            f.write(line + "\n")
+    ts = datetime.now(timezone.utc)
+    entry = {"ts": ts.isoformat(), "level": level, "source": source, "message": str(message), "details": details}
+    try:
+        with db.begin() as conn:
+            conn.execute(app_logs.insert().values(ts=ts, level=level, source=str(source)[:50],
+                                                  message=str(message), details=details))
+            _writes += 1
+            if _writes % 500 == 0:
+                cutoff = conn.execute(select(app_logs.c.id).order_by(app_logs.c.id.desc())
+                                      .offset(MAX_ROWS).limit(1)).scalar()
+                if cutoff:
+                    conn.execute(app_logs.delete().where(app_logs.c.id <= cutoff))
+    except Exception:
+        print(f"[app_logger] could not store log entry: {db.dumps(entry)}", file=sys.stderr)
+        traceback.print_exc()
     return entry
 
 
@@ -75,49 +75,28 @@ def log_error(source, message, details=None):
 def get_logs(limit=200, level=None, source=None, search=None, since=None, until=None):
     """Returns the most recent matching log entries (newest first). All
     filters are optional and combine with AND. `since`/`until` are ISO
-    timestamp strings compared lexicographically (safe since all entries
-    use the same ISO-8601 UTC format)."""
-    if not os.path.exists(LOG_FILE):
-        return []
-
-    with _lock:
-        with open(LOG_FILE, "r") as f:
-            lines = f.readlines()
-
-    # Only scan the most recent MAX_LINES_SCANNED raw lines for performance
-    # on a long-running deployment - filtering further down to `limit` below.
-    lines = lines[-MAX_LINES_SCANNED:]
-
-    level = level.upper() if level and level != "ALL" else None
-    search_lower = search.lower() if search else None
-
-    results = []
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if level and entry.get("level") != level:
-            continue
-        if source and source != "ALL" and entry.get("source") != source:
-            continue
-        if search_lower and search_lower not in json.dumps(entry).lower():
-            continue
-        if since and entry.get("ts", "") < since:
-            continue
-        if until and entry.get("ts", "") > until:
-            continue
-        results.append(entry)
-        if len(results) >= limit:
-            break
-    return results
+    timestamps."""
+    q = select(app_logs).order_by(app_logs.c.id.desc()).limit(limit)
+    if level and level.upper() != "ALL":
+        q = q.where(app_logs.c.level == level.upper())
+    if source and source != "ALL":
+        q = q.where(app_logs.c.source == source)
+    if search:
+        pattern = f"%{search.lower()}%"
+        q = q.where(or_(func.lower(app_logs.c.message).like(pattern),
+                        func.lower(app_logs.c.source).like(pattern),
+                        func.lower(cast(app_logs.c.details, Text)).like(pattern)))
+    if since:
+        q = q.where(app_logs.c.ts >= since)
+    if until:
+        q = q.where(app_logs.c.ts <= until)
+    with db.begin() as conn:
+        rows = conn.execute(q).all()
+    return [{"ts": db.iso(r.ts), "level": r.level, "source": r.source,
+             "message": r.message, "details": r.details} for r in rows]
 
 
 def clear_logs():
-    """Truncates the log file. Also serves as a natural way to cap disk
-    usage on a long-running deployment."""
-    with _lock:
-        open(LOG_FILE, "w").close()
+    """Deletes every log entry."""
+    with db.begin() as conn:
+        conn.execute(app_logs.delete())

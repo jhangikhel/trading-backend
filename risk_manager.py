@@ -10,7 +10,7 @@ Centralizes every safety-critical decision for the live trading scheduler:
     of this process running)
   - Per-symbol "already in a position" tracking so the scheduler can never
     duplicate an entry on the same symbol
-  - All state persisted to a local SQLite database so a process restart
+  - All state persisted to the database (db.py: MySQL in production) so a restart
     does not forget open positions / today's realized P&L / the decision
     log.
 
@@ -19,14 +19,13 @@ and does NOT decide trading signals (see analyze.py / backtest.py's
 confirmation logic, reused by trading_scheduler.py) - it is purely the
 money-management and state layer sitting between the two.
 """
-import os
-import sqlite3
-import json
+import threading
 from datetime import datetime, timezone, date
 
-TRADING_DATA_DIR = os.path.join(os.path.dirname(__file__), "trading_data")
-os.makedirs(TRADING_DATA_DIR, exist_ok=True)
-DB_PATH = os.path.join(TRADING_DATA_DIR, "trading_state.db")
+from sqlalchemy import func, select
+
+import db
+from db import daily_pnl, decisions, positions, risk_config, trades, trading_mode
 
 DEFAULT_CONFIG = {
     "risk_per_trade_pct": 2.0,       # % of current equity risked per trade (deliberately
@@ -38,154 +37,112 @@ DEFAULT_CONFIG = {
     "paper_starting_equity": 1000.0, # used only in paper mode (no real balance to query)
 }
 
-
-def _conn():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+_defaults_done = False
+_defaults_lock = threading.Lock()
 
 
 def init_db():
-    conn = _conn()
-    conn.executescript("""
-    CREATE TABLE IF NOT EXISTS config (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS mode (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        mode TEXT NOT NULL DEFAULT 'paper'
-    );
-    CREATE TABLE IF NOT EXISTS positions (
-        symbol TEXT PRIMARY KEY,
-        side TEXT NOT NULL,
-        entry_price REAL NOT NULL,
-        stop_loss REAL NOT NULL,
-        take_profit REAL NOT NULL,
-        size REAL NOT NULL,
-        opened_at TEXT NOT NULL,
-        order_ids TEXT
-    );
-    CREATE TABLE IF NOT EXISTS trades (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        symbol TEXT NOT NULL,
-        side TEXT NOT NULL,
-        entry_price REAL NOT NULL,
-        stop_loss REAL NOT NULL,
-        take_profit REAL NOT NULL,
-        size REAL NOT NULL,
-        exit_price REAL,
-        exit_reason TEXT,
-        pnl REAL,
-        opened_at TEXT NOT NULL,
-        closed_at TEXT,
-        is_paper INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS decisions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts TEXT NOT NULL,
-        symbol TEXT NOT NULL,
-        action TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        details TEXT
-    );
-    CREATE TABLE IF NOT EXISTS daily_pnl (
-        trade_date TEXT PRIMARY KEY,
-        start_equity REAL NOT NULL,
-        realized_pnl REAL NOT NULL DEFAULT 0,
-        breaker_tripped INTEGER NOT NULL DEFAULT 0
-    );
-    """)
-    conn.commit()
-    row = conn.execute("SELECT 1 FROM mode WHERE id = 1").fetchone()
-    if not row:
-        conn.execute("INSERT INTO mode (id, mode) VALUES (1, 'paper')")
-    for k, v in DEFAULT_CONFIG.items():
-        row = conn.execute("SELECT 1 FROM config WHERE key = ?", (k,)).fetchone()
-        if not row:
-            conn.execute("INSERT INTO config (key, value) VALUES (?, ?)", (k, json.dumps(v)))
-    conn.commit()
-    conn.close()
+    """Creates the schema (via db.get_engine) and inserts any missing
+    default config keys. Safe to call repeatedly."""
+    global _defaults_done
+    if _defaults_done:
+        return
+    with _defaults_lock:
+        if _defaults_done:
+            return
+        with db.begin() as conn:
+            existing = set(conn.execute(select(risk_config.c.config_key)).scalars())
+            for k, v in DEFAULT_CONFIG.items():
+                if k not in existing:
+                    conn.execute(risk_config.insert().values(config_key=k, config_value=v))
+        _defaults_done = True
 
 
-init_db()
+def _begin():
+    init_db()
+    return db.begin()
+
+
+def _position_dict(row):
+    d = dict(row._mapping)
+    d["opened_at"] = db.iso(d["opened_at"])
+    d["order_ids"] = db.dumps(d["order_ids"]) if d["order_ids"] is not None else None
+    return d
+
+
+def _trade_dict(row):
+    d = dict(row._mapping)
+    d["opened_at"] = db.iso(d["opened_at"])
+    d["closed_at"] = db.iso(d["closed_at"])
+    d["is_paper"] = 1 if d["is_paper"] else 0
+    return d
 
 
 # ---------------- Config ----------------
 def get_config():
-    conn = _conn()
-    rows = conn.execute("SELECT key, value FROM config").fetchall()
-    conn.close()
-    return {r["key"]: json.loads(r["value"]) for r in rows}
+    with _begin() as conn:
+        rows = conn.execute(select(risk_config.c.config_key, risk_config.c.config_value)).all()
+    return {k: v for k, v in rows}
 
 
 def set_config(updates):
-    conn = _conn()
-    for k, v in updates.items():
+    for k in updates:
         if k not in DEFAULT_CONFIG:
             raise ValueError(f"Unknown config key: {k}")
-        conn.execute("INSERT INTO config (key, value) VALUES (?, ?) "
-                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                     (k, json.dumps(v)))
-    conn.commit()
-    conn.close()
+    with _begin() as conn:
+        for k, v in updates.items():
+            done = conn.execute(risk_config.update().where(risk_config.c.config_key == k)
+                                .values(config_value=v, updated_at=db.now_utc())).rowcount
+            if not done:
+                conn.execute(risk_config.insert().values(config_key=k, config_value=v))
     return get_config()
 
 
 # ---------------- Mode (paper / live) ----------------
 def get_mode():
-    conn = _conn()
-    row = conn.execute("SELECT mode FROM mode WHERE id = 1").fetchone()
-    conn.close()
-    return row["mode"]
+    with _begin() as conn:
+        return conn.execute(select(trading_mode.c.mode).where(trading_mode.c.id == 1)).scalar_one()
 
 
 def set_mode(mode):
     if mode not in ("paper", "live"):
         raise ValueError("mode must be 'paper' or 'live'")
-    conn = _conn()
-    conn.execute("UPDATE mode SET mode = ? WHERE id = 1", (mode,))
-    conn.commit()
-    conn.close()
+    with _begin() as conn:
+        conn.execute(trading_mode.update().where(trading_mode.c.id == 1)
+                     .values(mode=mode, updated_at=db.now_utc()))
 
 
 # ---------------- Daily P&L / circuit breaker ----------------
 def _today():
-    return str(datetime.now(timezone.utc).date())
+    return datetime.now(timezone.utc).date()
 
 
 def ensure_today_row(start_equity):
-    conn = _conn()
     today = _today()
-    row = conn.execute("SELECT * FROM daily_pnl WHERE trade_date = ?", (today,)).fetchone()
-    if not row:
-        conn.execute("INSERT INTO daily_pnl (trade_date, start_equity, realized_pnl, breaker_tripped) "
-                     "VALUES (?, ?, 0, 0)", (today, start_equity))
-        conn.commit()
-    conn.close()
+    with _begin() as conn:
+        exists = conn.execute(select(daily_pnl.c.trade_date).where(daily_pnl.c.trade_date == today)).first()
+        if not exists:
+            conn.execute(daily_pnl.insert().values(trade_date=today, start_equity=start_equity,
+                                                   realized_pnl=0, breaker_tripped=False))
 
 
 def record_realized_pnl(pnl):
-    conn = _conn()
-    today = _today()
-    conn.execute("UPDATE daily_pnl SET realized_pnl = realized_pnl + ? WHERE trade_date = ?", (pnl, today))
-    conn.commit()
-    conn.close()
+    with _begin() as conn:
+        conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
+                     .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))
 
 
 def is_daily_breaker_tripped():
     cfg = get_config()
-    conn = _conn()
-    today = _today()
-    row = conn.execute("SELECT * FROM daily_pnl WHERE trade_date = ?", (today,)).fetchone()
-    conn.close()
+    with _begin() as conn:
+        row = conn.execute(select(daily_pnl).where(daily_pnl.c.trade_date == _today())).first()
     if not row:
         return False, None
-    loss_pct = -row["realized_pnl"] / row["start_equity"] * 100 if row["start_equity"] else 0
+    loss_pct = -row.realized_pnl / row.start_equity * 100 if row.start_equity else 0
     tripped = loss_pct >= cfg["max_daily_loss_pct"]
     return tripped, {
-        "start_equity": row["start_equity"],
-        "realized_pnl": row["realized_pnl"],
+        "start_equity": row.start_equity,
+        "realized_pnl": row.realized_pnl,
         "loss_pct": round(loss_pct, 2),
         "limit_pct": cfg["max_daily_loss_pct"],
     }
@@ -193,87 +150,77 @@ def is_daily_breaker_tripped():
 
 # ---------------- Positions ----------------
 def get_open_position(symbol):
-    conn = _conn()
-    row = conn.execute("SELECT * FROM positions WHERE symbol = ?", (symbol,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
+    with _begin() as conn:
+        row = conn.execute(select(positions).where(positions.c.symbol == symbol)).first()
+    return _position_dict(row) if row else None
 
 
 def get_all_open_positions():
-    conn = _conn()
-    rows = conn.execute("SELECT * FROM positions").fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    with _begin() as conn:
+        rows = conn.execute(select(positions).order_by(positions.c.opened_at)).all()
+    return [_position_dict(r) for r in rows]
 
 
 def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order_ids=None):
-    conn = _conn()
-    conn.execute(
-        "INSERT INTO positions (symbol, side, entry_price, stop_loss, take_profit, size, opened_at, order_ids) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (symbol, side, entry_price, stop_loss, take_profit, size,
-         datetime.now(timezone.utc).isoformat(), json.dumps(order_ids or {}))
-    )
-    conn.commit()
-    conn.close()
+    with _begin() as conn:
+        conn.execute(positions.insert().values(
+            symbol=symbol, side=side, entry_price=entry_price, stop_loss=stop_loss,
+            take_profit=take_profit, size=size, opened_at=db.now_utc(), order_ids=order_ids or {}))
 
 
 def close_position(symbol, exit_price, exit_reason, is_paper):
-    pos = get_open_position(symbol)
-    if not pos:
-        return None
-    direction = 1 if pos["side"] == "buy" else -1
-    pnl = pos["size"] * (exit_price - pos["entry_price"]) * direction
-
-    conn = _conn()
-    conn.execute(
-        "INSERT INTO trades (symbol, side, entry_price, stop_loss, take_profit, size, exit_price, "
-        "exit_reason, pnl, opened_at, closed_at, is_paper) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (symbol, pos["side"], pos["entry_price"], pos["stop_loss"], pos["take_profit"], pos["size"],
-         exit_price, exit_reason, pnl, pos["opened_at"], datetime.now(timezone.utc).isoformat(),
-         1 if is_paper else 0)
-    )
-    conn.execute("DELETE FROM positions WHERE symbol = ?", (symbol,))
-    conn.commit()
-    conn.close()
-
-    record_realized_pnl(pnl)
+    """Moves the position to the trade history and books its P&L - all in
+    one transaction, so a crash can't leave it half-closed."""
+    with _begin() as conn:
+        pos = conn.execute(select(positions).where(positions.c.symbol == symbol).with_for_update()).first()
+        if not pos:
+            return None
+        direction = 1 if pos.side == "buy" else -1
+        pnl = pos.size * (exit_price - pos.entry_price) * direction
+        conn.execute(trades.insert().values(
+            symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
+            take_profit=pos.take_profit, size=pos.size, exit_price=exit_price, exit_reason=exit_reason,
+            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=bool(is_paper)))
+        conn.execute(positions.delete().where(positions.c.symbol == symbol))
+        conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
+                     .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))
     return pnl
 
 
 def count_open_positions():
-    return len(get_all_open_positions())
+    with _begin() as conn:
+        return conn.execute(select(func.count()).select_from(positions)).scalar_one()
+
+
+def total_paper_pnl():
+    """All-time realized P&L of paper trades (paper equity = start + this)."""
+    with _begin() as conn:
+        return conn.execute(select(func.coalesce(func.sum(trades.c.pnl), 0.0))
+                            .where(trades.c.is_paper.is_(True))).scalar_one() or 0.0
 
 
 # ---------------- Decision log ----------------
 def log_decision(symbol, action, reason, details=None):
-    conn = _conn()
-    conn.execute(
-        "INSERT INTO decisions (ts, symbol, action, reason, details) VALUES (?, ?, ?, ?, ?)",
-        (datetime.now(timezone.utc).isoformat(), symbol, action, reason,
-         json.dumps(details) if details else None)
-    )
-    conn.commit()
-    conn.close()
+    with _begin() as conn:
+        conn.execute(decisions.insert().values(ts=db.now_utc(), symbol=symbol, action=action,
+                                               reason=reason, details=details or None))
 
 
 def get_recent_decisions(limit=50):
-    conn = _conn()
-    rows = conn.execute("SELECT * FROM decisions ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    conn.close()
+    with _begin() as conn:
+        rows = conn.execute(select(decisions).order_by(decisions.c.id.desc()).limit(limit)).all()
     out = []
     for r in rows:
-        d = dict(r)
-        d["details"] = json.loads(d["details"]) if d["details"] else None
+        d = dict(r._mapping)
+        d["ts"] = db.iso(d["ts"])
         out.append(d)
     return out
 
 
 def get_recent_trades(limit=50):
-    conn = _conn()
-    rows = conn.execute("SELECT * FROM trades ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    with _begin() as conn:
+        rows = conn.execute(select(trades).order_by(trades.c.id.desc()).limit(limit)).all()
+    return [_trade_dict(r) for r in rows]
 
 
 # ---------------- Position sizing ----------------

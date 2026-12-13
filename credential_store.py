@@ -9,30 +9,33 @@ are:
     ever reveal whether credentials are configured, plus a masked preview
     of the key (first 4 + last 4 characters) for the user to visually
     confirm they saved the right key.
-  - Stored in a local file (`trading_data/credentials.enc`) outside the
-    web-servable `reports/`/`charts/` directories.
-  - The encryption key itself is stored in a separate local file
-    (`trading_data/.keyfile`) - this is a convenience default for local/
-    single-user deployment. For any multi-user or internet-exposed
-    deployment, replace this with a proper secrets manager (e.g. a KMS,
-    HashiCorp Vault, or at minimum an OS-keychain-backed store) and put
-    the whole service behind authentication + HTTPS.
+  - Stored in the broker_credentials table (db.py), as a Fernet token.
+  - The encryption key is NOT in the database: it comes from the
+    CREDENTIALS_KEY environment variable (root-only /etc/trading-api.env on
+    the server). A database dump alone therefore can't reveal the secret.
+    Without CREDENTIALS_KEY (local development) a key file
+    trading_data/.keyfile is generated and used instead.
 """
-import os
 import json
+import os
+
 from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import select
 
-TRADING_DATA_DIR = os.path.join(os.path.dirname(__file__), "trading_data")
-os.makedirs(TRADING_DATA_DIR, exist_ok=True)
+import db
+from db import broker_credentials
 
-KEY_FILE = os.path.join(TRADING_DATA_DIR, ".keyfile")
-CRED_FILE = os.path.join(TRADING_DATA_DIR, "credentials.enc")
+KEY_FILE = os.path.join(db.TRADING_DATA_DIR, ".keyfile")
 
 
 def _get_or_create_key():
+    env_key = os.environ.get("CREDENTIALS_KEY", "").strip()
+    if env_key:
+        return env_key.encode()
+    os.makedirs(db.TRADING_DATA_DIR, exist_ok=True)
     if os.path.exists(KEY_FILE):
         with open(KEY_FILE, "rb") as f:
-            return f.read()
+            return f.read().strip()
     key = Fernet.generate_key()
     with open(KEY_FILE, "wb") as f:
         f.write(key)
@@ -62,31 +65,31 @@ def save_credentials(api_key, api_secret, environment="testnet"):
         "environment": environment,
     }).encode("utf-8")
     token = _fernet().encrypt(payload)
-    with open(CRED_FILE, "wb") as f:
-        f.write(token)
-    try:
-        os.chmod(CRED_FILE, 0o600)
-    except (OSError, NotImplementedError):
-        pass
+    with db.begin() as conn:
+        done = conn.execute(broker_credentials.update().where(broker_credentials.c.id == 1)
+                            .values(environment=environment, ciphertext=token, updated_at=db.now_utc())).rowcount
+        if not done:
+            conn.execute(broker_credentials.insert().values(id=1, environment=environment, ciphertext=token))
 
 
 def load_credentials():
     """Returns dict {api_key, api_secret, environment} or None if not
-    configured / cannot be decrypted (e.g. keyfile was rotated)."""
-    if not os.path.exists(CRED_FILE):
+    configured / cannot be decrypted (e.g. the key was rotated)."""
+    with db.begin() as conn:
+        token = conn.execute(select(broker_credentials.c.ciphertext)
+                             .where(broker_credentials.c.id == 1)).scalar()
+    if not token:
         return None
-    with open(CRED_FILE, "rb") as f:
-        token = f.read()
     try:
-        payload = _fernet().decrypt(token)
+        payload = _fernet().decrypt(bytes(token))
     except InvalidToken:
         return None
     return json.loads(payload.decode("utf-8"))
 
 
 def clear_credentials():
-    if os.path.exists(CRED_FILE):
-        os.remove(CRED_FILE)
+    with db.begin() as conn:
+        conn.execute(broker_credentials.delete())
 
 
 def credentials_status():

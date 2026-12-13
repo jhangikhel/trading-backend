@@ -1,0 +1,267 @@
+-- Generated from db.py (python db.py schema). MySQL 8.x, utf8mb4.
+-- The app also creates these tables itself on first start.
+CREATE DATABASE IF NOT EXISTS trading CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+USE trading;
+
+CREATE TABLE IF NOT EXISTS app_logs (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	ts DATETIME(6) NOT NULL, 
+	level VARCHAR(10) NOT NULL, 
+	source VARCHAR(50) NOT NULL, 
+	message TEXT NOT NULL, 
+	details LONGTEXT, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_app_logs_level ON app_logs (level);
+CREATE INDEX ix_app_logs_source ON app_logs (source);
+CREATE INDEX ix_app_logs_ts ON app_logs (ts);
+
+CREATE TABLE IF NOT EXISTS backtest_runs (
+	run_id VARCHAR(80) NOT NULL, 
+	from_date VARCHAR(10) NOT NULL, 
+	to_date VARCHAR(10) NOT NULL, 
+	total_trades INTEGER, 
+	win_rate_pct FLOAT(53), 
+	total_return_pct FLOAT(53), 
+	final_equity FLOAT(53), 
+	max_drawdown_pct FLOAT(53), 
+	summary_json LONGTEXT NOT NULL, 
+	created_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (run_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_backtest_runs_created_at ON backtest_runs (created_at);
+
+CREATE TABLE IF NOT EXISTS broker_credentials (
+	id SMALLINT NOT NULL, 
+	environment VARCHAR(16) NOT NULL, 
+	ciphertext BLOB NOT NULL, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_broker_credentials_singleton CHECK (id = 1), 
+	CONSTRAINT ck_broker_credentials_env CHECK (environment IN ('testnet', 'production'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS daily_pnl (
+	trade_date DATE NOT NULL, 
+	start_equity FLOAT(53) NOT NULL, 
+	realized_pnl FLOAT(53) NOT NULL DEFAULT '0', 
+	breaker_tripped BOOL NOT NULL DEFAULT '0', 
+	PRIMARY KEY (trade_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS decisions (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	ts DATETIME(6) NOT NULL, 
+	symbol VARCHAR(20) NOT NULL, 
+	action VARCHAR(32) NOT NULL, 
+	reason TEXT NOT NULL, 
+	details LONGTEXT, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_decisions_symbol ON decisions (symbol);
+CREATE INDEX ix_decisions_ts ON decisions (ts);
+
+CREATE TABLE IF NOT EXISTS iron_condors (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	batch_id VARCHAR(32) NOT NULL, 
+	created_at DATETIME(6) NOT NULL, 
+	symbol VARCHAR(20) NOT NULL, 
+	underlying VARCHAR(20), 
+	expiry VARCHAR(40), 
+	net_credit FLOAT(53), 
+	max_profit FLOAT(53), 
+	max_loss FLOAT(53), 
+	condor_json LONGTEXT, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_iron_condors_batch_id ON iron_condors (batch_id);
+
+CREATE TABLE IF NOT EXISTS market_tickers (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	batch_id VARCHAR(32) NOT NULL, 
+	created_at DATETIME(6) NOT NULL, 
+	symbol VARCHAR(20) NOT NULL, 
+	mark_price FLOAT(53), 
+	ticker_json LONGTEXT, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_market_tickers_batch_id ON market_tickers (batch_id);
+
+CREATE TABLE IF NOT EXISTS option_chain_snapshots (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	batch_id VARCHAR(32) NOT NULL, 
+	created_at DATETIME(6) NOT NULL, 
+	symbol VARCHAR(20) NOT NULL, 
+	snapshot_json LONGTEXT, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_option_chain_snapshots_batch_id ON option_chain_snapshots (batch_id);
+
+CREATE TABLE IF NOT EXISTS options_plans (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	batch_id VARCHAR(32) NOT NULL, 
+	created_at DATETIME(6) NOT NULL, 
+	symbol VARCHAR(20) NOT NULL, 
+	spot FLOAT(53), 
+	bias VARCHAR(32), 
+	chain_json LONGTEXT, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_options_plans_batch_id ON options_plans (batch_id);
+
+CREATE TABLE IF NOT EXISTS options_summaries (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	batch_id VARCHAR(32) NOT NULL, 
+	created_at DATETIME(6) NOT NULL, 
+	seq INTEGER NOT NULL, 
+	symbol VARCHAR(20) NOT NULL, 
+	horizon VARCHAR(10), 
+	expiry VARCHAR(40), 
+	spot FLOAT(53), 
+	call_strike FLOAT(53), 
+	put_strike FLOAT(53), 
+	row_json LONGTEXT NOT NULL, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_options_summaries_batch_id ON options_summaries (batch_id);
+
+CREATE TABLE IF NOT EXISTS positions (
+	symbol VARCHAR(20) NOT NULL, 
+	side VARCHAR(4) NOT NULL, 
+	entry_price FLOAT(53) NOT NULL, 
+	stop_loss FLOAT(53) NOT NULL, 
+	take_profit FLOAT(53) NOT NULL, 
+	size FLOAT(53) NOT NULL, 
+	opened_at DATETIME(6) NOT NULL, 
+	order_ids LONGTEXT, 
+	PRIMARY KEY (symbol)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS risk_config (
+	config_key VARCHAR(64) NOT NULL, 
+	config_value LONGTEXT NOT NULL, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (config_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS scheduler_state (
+	id SMALLINT NOT NULL, 
+	running BOOL NOT NULL DEFAULT '0', 
+	interval_minutes INTEGER, 
+	next_run VARCHAR(64), 
+	last_run LONGTEXT, 
+	symbols LONGTEXT, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_scheduler_state_singleton CHECK (id = 1)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS trade_plans (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	batch_id VARCHAR(32) NOT NULL, 
+	created_at DATETIME(6) NOT NULL, 
+	symbol VARCHAR(20) NOT NULL, 
+	bias VARCHAR(32), 
+	confluence VARCHAR(64), 
+	current_price FLOAT(53), 
+	buy_entry FLOAT(53), 
+	buy_sl FLOAT(53), 
+	buy_t1 FLOAT(53), 
+	buy_t2 FLOAT(53), 
+	sell_entry FLOAT(53), 
+	sell_sl FLOAT(53), 
+	sell_t1 FLOAT(53), 
+	sell_t2 FLOAT(53), 
+	h4_json LONGTEXT, 
+	h1_json LONGTEXT, 
+	m15_json LONGTEXT, 
+	plan_json LONGTEXT, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_trade_plans_batch_id ON trade_plans (batch_id);
+CREATE INDEX ix_trade_plans_symbol ON trade_plans (symbol);
+
+CREATE TABLE IF NOT EXISTS trades (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	symbol VARCHAR(20) NOT NULL, 
+	side VARCHAR(4) NOT NULL, 
+	entry_price FLOAT(53) NOT NULL, 
+	stop_loss FLOAT(53) NOT NULL, 
+	take_profit FLOAT(53) NOT NULL, 
+	size FLOAT(53) NOT NULL, 
+	exit_price FLOAT(53), 
+	exit_reason VARCHAR(32), 
+	pnl FLOAT(53), 
+	opened_at DATETIME(6) NOT NULL, 
+	closed_at DATETIME(6), 
+	is_paper BOOL NOT NULL, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_trades_closed_at ON trades (closed_at);
+CREATE INDEX ix_trades_symbol ON trades (symbol);
+
+CREATE TABLE IF NOT EXISTS trading_mode (
+	id SMALLINT NOT NULL, 
+	mode VARCHAR(10) NOT NULL DEFAULT 'paper', 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_trading_mode_singleton CHECK (id = 1), 
+	CONSTRAINT ck_trading_mode_mode CHECK (mode IN ('paper', 'live'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS users (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	username VARCHAR(64) NOT NULL, 
+	password_hash VARCHAR(255) NOT NULL, 
+	`role` VARCHAR(20) NOT NULL DEFAULT 'viewer', 
+	is_active BOOL NOT NULL DEFAULT '1', 
+	token_version INTEGER NOT NULL DEFAULT '0', 
+	failed_login_count INTEGER NOT NULL DEFAULT '0', 
+	locked_until DATETIME(6), 
+	last_login_at DATETIME(6), 
+	created_at DATETIME(6) NOT NULL, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_users_role CHECK (role IN ('admin', 'viewer')), 
+	UNIQUE (username)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS backtest_equity_points (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	run_id VARCHAR(80) NOT NULL, 
+	seq INTEGER NOT NULL, 
+	point_time VARCHAR(40), 
+	equity FLOAT(53), 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(run_id) REFERENCES backtest_runs (run_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_backtest_equity_run_seq ON backtest_equity_points (run_id, seq);
+
+CREATE TABLE IF NOT EXISTS backtest_trades (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	run_id VARCHAR(80) NOT NULL, 
+	seq INTEGER NOT NULL, 
+	symbol VARCHAR(20), 
+	side VARCHAR(8), 
+	entry_time VARCHAR(40), 
+	exit_time VARCHAR(40), 
+	exit_reason VARCHAR(16), 
+	pnl FLOAT(53), 
+	trade_json LONGTEXT NOT NULL, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(run_id) REFERENCES backtest_runs (run_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_backtest_trades_run_seq ON backtest_trades (run_id, seq);
+

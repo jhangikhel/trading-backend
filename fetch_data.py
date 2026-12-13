@@ -4,6 +4,7 @@ import pandas as pd
 import time
 import json
 import os
+import analysis_store
 
 BASE = "https://api.india.delta.exchange/v2"
 
@@ -61,8 +62,7 @@ def main():
         ticker = fetch_ticker(symbol)
         summary[symbol]["ticker"] = ticker
         time.sleep(0.3)
-    with open(os.path.join(out_dir, "tickers.json"), "w") as f:
-        json.dump(summary, f, indent=2, default=str)
+    analysis_store.save_tickers(summary)
     print("Done fetching all data.")
 
 

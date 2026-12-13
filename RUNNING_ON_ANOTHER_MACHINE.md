@@ -99,22 +99,22 @@ order:
 
 ## 5. (Optional) Carrying over existing trade history / credentials
 
-If you want the new machine to have the **exact same** trading state
+If you want the new machine to have the **exact same** local trading state
 (open positions, trade history, decision log, saved API credentials) as
 the original machine, copy the entire `trading_data/` folder across —
-**all three files together**, as a unit:
+**both files together**, as a unit:
 
 ```
 trading_data/
-├── .keyfile          # the Fernet encryption key
-├── credentials.enc   # your encrypted API key/secret (only if you saved any)
-└── trading_state.db  # SQLite: config, positions, trades, decisions
+├── .keyfile          # the Fernet key that encrypts the saved Delta credentials
+└── local_dev.db      # local SQLite database (all tables, see README 6.5)
 ```
 
-The `.keyfile` and `credentials.enc` **must travel together** — the key
-file is what decrypts the credentials file. If you copy `credentials.enc`
-without its matching `.keyfile` (e.g. one comes from an old copy, one is
-freshly generated on the new machine), decryption will fail. If this
+The `.keyfile` and the database **must travel together** — the key file is
+what decrypts the credentials stored in the database. If they don't match
+(e.g. one comes from an old copy, one is freshly generated on the new
+machine), decryption will fail. (Alternatively point both machines at the
+same MySQL database with `DATABASE_URL` and the same `CREDENTIALS_KEY`.) If this
 happens, there's no way to recover the old credentials from the file
 alone — just re-enter them in the Credentials page on the new machine
 and save fresh.

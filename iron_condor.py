@@ -22,6 +22,7 @@ import requests
 import json
 import os
 from datetime import datetime, timezone, timedelta
+import analysis_store
 
 BASE = "https://api.india.delta.exchange/v2"
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -141,8 +142,7 @@ def build_condor(symbol, underlying, expiry, products, h1_support, h1_resistance
 
 def main():
     products = get_products()
-    with open(os.path.join(DATA_DIR, "plans.json")) as f:
-        plans = json.load(f)
+    plans = analysis_store.load_plans()
 
     out = {}
     for symbol, underlying in UNDERLYINGS.items():
@@ -159,8 +159,7 @@ def main():
         print(f"\n=== {symbol} Iron Condor (expiry {expiry}) ===")
         print(json.dumps(condor, indent=2, default=str))
 
-    with open(os.path.join(DATA_DIR, "iron_condors.json"), "w") as f:
-        json.dump(out, f, indent=2, default=str)
+    analysis_store.save_iron_condors(out)
 
 
 if __name__ == "__main__":

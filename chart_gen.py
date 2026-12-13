@@ -5,6 +5,7 @@ import mplfinance as mpf
 import matplotlib.pyplot as plt
 import os
 import json
+import analysis_store
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 CHART_DIR = os.path.join(os.path.dirname(__file__), "charts")
@@ -133,8 +134,7 @@ def plot_chart(symbol, res, plan, info, n_bars):
 
 
 def run_chart_gen():
-    with open(os.path.join(DATA_DIR, "plans.json")) as f:
-        all_plans = json.load(f)
+    all_plans = analysis_store.load_plans()
 
     for symbol, info in all_plans.items():
         plan = info["plan"]

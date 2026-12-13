@@ -157,11 +157,17 @@ trading-backend/
 ├── api.py                      # FastAPI app (the web service)
 ├── trading_api.py               # trading-automation REST endpoints (mounted into api.py)
 ├── trading_scheduler.py         # 10-minute APScheduler job (signal detection + execution)
-├── risk_manager.py              # position sizing, daily-loss breaker, trade/decision log (SQLite)
+├── risk_manager.py              # position sizing, daily-loss breaker, trade/decision log
 ├── credential_store.py          # Fernet-encrypted Delta Exchange API credential storage
 ├── delta_broker.py               # HMAC-signed Delta Exchange India REST client
 ├── news.py                      # free/keyless market-news ticker feed (CoinDesk RSS)
-├── app_logger.py                # centralized JSON application log (errors/info, filterable)
+├── app_logger.py                # centralized application log (app_logs table, filterable)
+├── db.py                        # database layer: MySQL (prod) / SQLite (local), full schema
+├── analysis_store.py            # saves/loads pipeline + backtest results in the database
+├── auth.py                      # login (OAuth2 password flow), JWT, roles, bcrypt
+├── manage_users.py              # CLI: create users, set passwords, enable/disable
+├── migrate_to_db.py             # one-time import of the old JSON/SQLite files
+├── db/schema.sql                # MySQL DDL generated from db.py
 ├── requirements.txt             # pinned Python dependencies
 │
 ├── fetch_data.py             # live candle fetcher (recent window)
@@ -182,10 +188,10 @@ trading-backend/
 ├── docs/images/               # architecture diagrams referenced by GCP_DEPLOYMENT.md
 ├── docs/samples/              # example generated PDF reports
 │
-├── data/                     # live pipeline's working data (CSVs, plans.json)
-├── data_backtest/            # one subfolder per backtest run (isolated, never overwritten)
-├── charts/                   # generated chart PNGs (also served statically for the dashboard)
-├── trading_data/             # SQLite trading state + encrypted API credentials (never commit)
+├── data/                     # live pipeline's candle CSV cache
+├── data_backtest/            # per-run candle CSVs + equity chart (results are in the database)
+├── charts/                   # generated chart PNGs (served to signed-in users)
+├── trading_data/             # local dev only: SQLite dev database + credentials key file (never commit)
 └── reports/
     ├── live/                 # generated live trade-plan PDFs
     └── backtest/             # generated backtest PDFs
@@ -219,8 +225,8 @@ India (live mode, which requires explicit confirmation to ever enable).
 |---|---|---|
 | Credential storage | `credential_store.py` | Fernet-encrypted-at-rest storage of your Delta API key/secret. Never logs or returns the secret — only a masked preview. |
 | Broker client | `delta_broker.py` | HMAC-signed REST client for Delta Exchange India (balances, positions, orders, bracket entries with mandatory SL). |
-| Risk manager | `risk_manager.py` | SQLite-backed state: risk config, paper/live mode, open positions, trade history, decision log, daily P&L / circuit breaker. |
-| Scheduler | `trading_scheduler.py` | APScheduler job (every 10 minutes) that scans all 5 symbols using the same MTF-TASR signal logic as the backtester, and opens/closes positions through the risk manager. State (running flag, timing, per-symbol snapshot) is mirrored to `trading_data/scheduler_status.json` and auto-resumes on backend restart. |
+| Risk manager | `risk_manager.py` | Database-backed state: risk config, paper/live mode, open positions, trade history, decision log, daily P&L / circuit breaker. |
+| Scheduler | `trading_scheduler.py` | APScheduler job (every 10 minutes) that scans all 5 symbols using the same MTF-TASR signal logic as the backtester, and opens/closes positions through the risk manager. State (running flag, timing, per-symbol snapshot) is mirrored to the `scheduler_state` table and auto-resumes on backend restart. |
 | API | `trading_api.py` (mounted into `api.py`) | REST endpoints for credentials, mode, config, scheduler control, decisions/trades/positions, and the kill switch. |
 | News feed | `news.py` | Free, keyless crypto market news (CoinDesk RSS) powering the dashboard's header ticker. |
 | Frontend | separate `trading-frontend` project (React + Vite + React Router) | Multi-page dashboard — see 6.3 below for the page layout. |
@@ -337,29 +343,47 @@ docstring for details).
 7. Use the **Kill Switch** page at any time to immediately stop the
    scheduler and flatten all open positions.
 
-### 6.5 Data location
+### 6.5 Data location (database)
 
-All trading state lives under `trading_data/` (created automatically):
-`trading_state.db` (SQLite: config, positions, trades, decisions, daily
-P&L), `scheduler_status.json` (scheduler running flag, interval, next/last
-run time, and a live per-symbol snapshot — bias, current price, last
-action/reason — refreshed every cycle), `app_logs.jsonl` (the centralized
-application log behind the Logs page — one JSON object per line), and
-`credentials.enc` + `.keyfile` (encrypted API credentials). This folder is
-local-only and should never be committed to source control or shared —
-it's single-user/local-deployment-appropriate; a production multi-user
-deployment should use a proper secrets manager instead.
+All state lives in one database (see `db.py`; MySQL DDL in `db/schema.sql`):
 
-The scheduler's running state is durable across backend restarts: if the
-API process stops while the scheduler was running, the next time it
-starts up it reads `scheduler_status.json` and automatically resumes the
-scheduler — you don't need to manually click Start again after a crash or
-redeploy. The dashboard's "Tracked Symbols" table reads this same file's
-per-symbol snapshot, so you always see each asset's current bias/price and
-the reasoning behind its most recent scan, whether or not a cycle has run
-since the last page load.
+| Area | Tables |
+|---|---|
+| Users / login | `users` (bcrypt password hash, role, lockout, token version) |
+| Trading | `risk_config`, `trading_mode`, `positions`, `trades`, `decisions`, `daily_pnl`, `scheduler_state`, `broker_credentials` |
+| Logging | `app_logs` (the Logs page) |
+| Live report pipeline | `market_tickers`, `trade_plans`, `options_plans`, `options_summaries`, `iron_condors`, `option_chain_snapshots` |
+| Backtests | `backtest_runs`, `backtest_trades`, `backtest_equity_points` |
 
----
+- **Production:** MySQL 8.4 on Amazon RDS (see `deploy/README.md`), set
+  through `DATABASE_URL`. Tables are created automatically on startup.
+- **Local development:** with no `DATABASE_URL`, a SQLite file
+  `trading_data/local_dev.db` is used - nothing to install.
+- Delta credentials are stored encrypted (Fernet) in `broker_credentials`;
+  the key comes from `CREDENTIALS_KEY` (server) or `trading_data/.keyfile`
+  (local), never from the database.
+- Candle CSVs (`data/`, `data_backtest/`), chart PNGs and PDFs stay on disk.
+
+The scheduler's running state is durable across restarts: if the API stops
+while the scheduler was running, the next start reads `scheduler_state` and
+resumes it. The dashboard's "Tracked Symbols" table reads the same row's
+per-symbol snapshot.
+
+### 6.6 Sign-in and users
+
+Every endpoint except `GET /health` and `POST /auth/login` needs a JWT
+(`Authorization: Bearer <token>`), obtained from `POST /auth/login`
+(OAuth2 password flow). `admin` users can change anything; `viewer` users
+can only read. Manage users with:
+
+```bash
+python manage_users.py create alice --role viewer   # prompts for the password
+python manage_users.py set-password admin           # signs out all its sessions
+python manage_users.py list
+```
+
+Locally, without `JWT_SECRET`, a random secret is used per process (you're
+signed out whenever the API restarts) - fine for development.
 
 ## 7. Troubleshooting
 

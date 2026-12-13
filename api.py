@@ -9,19 +9,19 @@ Interactive API docs (Swagger UI):  http://127.0.0.1:8000/docs
 Alternative docs (ReDoc):           http://127.0.0.1:8000/redoc
 OpenAPI schema (JSON):              http://127.0.0.1:8000/openapi.json
 """
-import hmac
 import json
 import os
 import time
 import traceback
 from datetime import datetime, timezone, date
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
-from fastapi.staticfiles import StaticFiles
 
 import app_logger
+import auth
+import db
 import fetch_data
 import analyze
 import chart_gen
@@ -61,45 +61,15 @@ app = FastAPI(
         "MTF-TASR strategy backtest over that period ($1,000 starting capital, 5% risk "
         "per trade) and returns a PDF report.\n\n"
         "Every call writes a uniquely-named PDF into its own dated/timestamped subfolder "
-        "under `reports/live/` or `reports/backtest/` - files are never overwritten."
+        "under `reports/live/` or `reports/backtest/` - files are never overwritten.\n\n"
+        "**Authentication:** every endpoint except `GET /health` and `POST /auth/login` needs "
+        "`Authorization: Bearer <JWT>`. Get a token from `POST /auth/login` (or use the "
+        "**Authorize** button above). Changing anything needs the `admin` role."
     ),
     version="1.0.0",
+    # Every route goes through auth.authorize (JWT; see auth.py for the rules).
+    dependencies=[Depends(auth.authorize)],
 )
-
-# --- Admin-token protection -------------------------------------------------
-# Reads (GET) are public so a frontend can display data without logging in.
-# Anything that changes state (every POST/PUT/PATCH/DELETE: credentials,
-# mode, risk config, scheduler, kill-switch, chart regeneration, clearing
-# logs) plus reading the logs requires:  Authorization: Bearer <ADMIN_TOKEN>
-# ADMIN_TOKEN comes from the environment (set via systemd on the server).
-# If it is unset, protection is disabled so local `uvicorn --reload` dev keeps
-# working - a warning is logged at startup in that case.
-ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
-_PUBLIC_METHODS = {"GET", "HEAD", "OPTIONS"}
-_PROTECTED_GET_PREFIXES = ("/logs",)
-
-
-def _requires_admin(request: Request) -> bool:
-    if request.method not in _PUBLIC_METHODS:
-        return True
-    return request.method == "GET" and request.url.path.startswith(_PROTECTED_GET_PREFIXES)
-
-
-# Registered before CORSMiddleware so CORS wraps it: a 401 still carries CORS
-# headers and reaches the browser as a readable 401, not an opaque CORS error.
-@app.middleware("http")
-async def _admin_token_guard(request: Request, call_next):
-    if ADMIN_TOKEN and _requires_admin(request):
-        auth = request.headers.get("authorization", "")
-        supplied = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
-        if not supplied or not hmac.compare_digest(supplied.encode(), ADMIN_TOKEN.encode()):
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Admin token required for this action. Unlock controls in the dashboard."},
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-    return await call_next(request)
-
 
 # Allows the React dashboard to call this API directly from the browser.
 # Defaults to the local Vite dev server origins; for a production
@@ -186,12 +156,21 @@ async def _log_failed_requests(request: Request, call_next):
                     media_type=response.media_type, background=response.background)
 
 
+app.include_router(auth.router)
 app.include_router(trading_router)
 
-# Serves the annotated candlestick PNGs written by chart_gen.py (e.g.
-# charts/BTCUSD_1h.png) directly to the frontend's Charts page - no need to
-# round-trip binary image data through a JSON API.
-app.mount("/static/charts", StaticFiles(directory=chart_gen.CHART_DIR), name="charts")
+
+# Annotated candlestick PNGs written by chart_gen.py (e.g. charts/BTCUSD_1h.png),
+# served through a normal route (not a static mount) so they need a JWT too.
+@app.get("/static/charts/{filename}", tags=["charts"], summary="One chart image (PNG)",
+         response_class=FileResponse)
+def chart_image(filename: str):
+    if "/" in filename or "\\" in filename or not filename.endswith(".png") or filename.startswith("."):
+        raise HTTPException(status_code=404, detail="Chart not found.")
+    path = os.path.join(chart_gen.CHART_DIR, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Chart not found.")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=60"})
 
 
 @app.exception_handler(Exception)
@@ -239,15 +218,18 @@ def delete_logs():
 
 @app.on_event("startup")
 def _resume_trading_scheduler():
-    """If the scheduler was running when the process last stopped (tracked
-    in trading_data/scheduler_status.json), restart it automatically so an
+    """Creates the schema if needed, then - if the scheduler was running when
+    the process last stopped (scheduler_state table) - restarts it so an
     unattended backend restart doesn't silently stop live/paper trading."""
-    if not ADMIN_TOKEN:
+    db.get_engine()
+    if auth.JWT_SECRET_IS_EPHEMERAL:
         app_logger.log_warning(
             "security",
-            "ADMIN_TOKEN is not set - write endpoints (credentials, mode, scheduler, kill-switch) are UNPROTECTED. "
+            "JWT_SECRET is not set - using a random per-process secret (sessions end on restart). "
             "Fine for local development, never for a public deployment.",
         )
+    if not db.DATABASE_URL:
+        app_logger.log_warning("database", "DATABASE_URL is not set - using local SQLite (development only).")
     trading_scheduler.restore_scheduler_if_needed()
 
 
@@ -257,7 +239,7 @@ def root():
     return RedirectResponse(url="/docs")
 
 
-@app.get("/health", tags=["meta"], summary="Health check")
+@app.get("/health", tags=["meta"], summary="Health check (public)")
 def health():
     return {"status": "ok", "time_utc": datetime.now(timezone.utc).isoformat()}
 

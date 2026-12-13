@@ -1,0 +1,437 @@
+"""
+Database layer (MySQL in production, SQLite for local development)
+===================================================================
+Single source of truth for the schema of every persisted table:
+
+  auth        users
+  trading     risk_config, trading_mode, positions, trades, decisions,
+              daily_pnl, scheduler_state, broker_credentials
+  logging     app_logs
+  analysis    market_tickers, trade_plans, options_plans, options_summaries,
+              iron_condors, option_chain_snapshots
+  backtests   backtest_runs, backtest_trades, backtest_equity_points
+
+Connection: DATABASE_URL, e.g.
+    mysql+pymysql://trading_app:<password>@<host>:3306/trading?charset=utf8mb4
+If DATABASE_URL is unset, a local SQLite file (trading_data/local_dev.db) is
+used so `uvicorn api:app --reload` and the CLI scripts work with zero setup.
+
+Tables are created on first use (CREATE TABLE IF NOT EXISTS semantics via
+metadata.create_all). The equivalent MySQL DDL is checked in as
+db/schema.sql - regenerate it with:  python db.py schema > db/schema.sql
+
+Column conventions:
+  - Timestamps are stored as UTC (DATETIME(6) in MySQL) and returned as
+    timezone-aware datetimes; API layers convert them to ISO-8601 strings.
+  - Nested analysis structures are kept verbatim in *_json LONGTEXT columns
+    (serialized exactly like the JSON files they replace, NaN included),
+    next to typed columns for the fields worth querying/filtering on.
+"""
+import json
+import math
+import os
+import sys
+import threading
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    BigInteger, Boolean, CheckConstraint, Column, Date, DateTime, Float, ForeignKey, Index, Integer,
+    LargeBinary, MetaData, SmallInteger, String, Table, Text, create_engine, event,
+)
+from sqlalchemy.dialects import mysql
+from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.types import TypeDecorator
+
+TRADING_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trading_data")
+
+
+# ---------------------------------------------------------------- types
+class UtcDateTime(TypeDecorator):
+    """Stores naive UTC, returns aware UTC datetimes."""
+    impl = DateTime
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "mysql":
+            return dialect.type_descriptor(mysql.DATETIME(fsp=6))
+        return dialect.type_descriptor(DateTime())
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return value.replace(tzinfo=timezone.utc)
+
+
+def dumps(value):
+    """Same serialization the old JSON files used (default=str keeps numpy /
+    pandas / datetime values readable; NaN is allowed)."""
+    return json.dumps(value, default=str)
+
+
+class JSONText(TypeDecorator):
+    """JSON document stored as text (LONGTEXT in MySQL).
+
+    Deliberately not MySQL's native JSON type: the analysis payloads can
+    contain NaN/Infinity, which MySQL JSON rejects but Python's json
+    round-trips - this keeps the data byte-for-byte what the scripts used
+    to write to disk."""
+    impl = Text
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "mysql":
+            return dialect.type_descriptor(mysql.LONGTEXT())
+        return dialect.type_descriptor(Text())
+
+    def process_bind_param(self, value, dialect):
+        return None if value is None else dumps(value)
+
+    def process_result_value(self, value, dialect):
+        return None if value is None else json.loads(value)
+
+
+# BIGINT ids in MySQL; SQLite only auto-increments INTEGER PRIMARY KEY.
+Id = BigInteger().with_variant(Integer(), "sqlite")
+Money = Float(precision=53)  # DOUBLE
+
+
+def num(value):
+    """Float for a typed numeric column, or None (MySQL DOUBLE has no NaN)."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def iso(value):
+    return value.isoformat() if value is not None else None
+
+
+metadata = MetaData()
+
+# ---------------------------------------------------------------- auth
+users = Table(
+    "users", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("username", String(64), nullable=False, unique=True),
+    Column("password_hash", String(255), nullable=False),
+    Column("role", String(20), nullable=False, server_default="viewer"),
+    Column("is_active", Boolean, nullable=False, server_default="1"),
+    # Bumped on password change / forced logout: every JWT carries the
+    # version it was issued with, older tokens stop being accepted.
+    Column("token_version", Integer, nullable=False, server_default="0"),
+    Column("failed_login_count", Integer, nullable=False, server_default="0"),
+    Column("locked_until", UtcDateTime, nullable=True),
+    Column("last_login_at", UtcDateTime, nullable=True),
+    Column("created_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc, onupdate=now_utc),
+    CheckConstraint("role IN ('admin', 'viewer')", name="ck_users_role"),
+)
+
+# ---------------------------------------------------------------- trading state
+risk_config = Table(
+    "risk_config", metadata,
+    Column("config_key", String(64), primary_key=True),
+    Column("config_value", JSONText, nullable=False),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc, onupdate=now_utc),
+)
+
+trading_mode = Table(
+    "trading_mode", metadata,
+    Column("id", SmallInteger, primary_key=True, autoincrement=False),
+    Column("mode", String(10), nullable=False, server_default="paper"),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc, onupdate=now_utc),
+    CheckConstraint("id = 1", name="ck_trading_mode_singleton"),
+    CheckConstraint("mode IN ('paper', 'live')", name="ck_trading_mode_mode"),
+)
+
+positions = Table(
+    "positions", metadata,
+    Column("symbol", String(20), primary_key=True),
+    Column("side", String(4), nullable=False),
+    Column("entry_price", Money, nullable=False),
+    Column("stop_loss", Money, nullable=False),
+    Column("take_profit", Money, nullable=False),
+    Column("size", Money, nullable=False),
+    Column("opened_at", UtcDateTime, nullable=False),
+    Column("order_ids", JSONText, nullable=True),
+)
+
+trades = Table(
+    "trades", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("symbol", String(20), nullable=False, index=True),
+    Column("side", String(4), nullable=False),
+    Column("entry_price", Money, nullable=False),
+    Column("stop_loss", Money, nullable=False),
+    Column("take_profit", Money, nullable=False),
+    Column("size", Money, nullable=False),
+    Column("exit_price", Money, nullable=True),
+    Column("exit_reason", String(32), nullable=True),
+    Column("pnl", Money, nullable=True),
+    Column("opened_at", UtcDateTime, nullable=False),
+    Column("closed_at", UtcDateTime, nullable=True, index=True),
+    Column("is_paper", Boolean, nullable=False),
+)
+
+decisions = Table(
+    "decisions", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("ts", UtcDateTime, nullable=False, index=True),
+    Column("symbol", String(20), nullable=False, index=True),
+    Column("action", String(32), nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("details", JSONText, nullable=True),
+)
+
+daily_pnl = Table(
+    "daily_pnl", metadata,
+    Column("trade_date", Date, primary_key=True),
+    Column("start_equity", Money, nullable=False),
+    Column("realized_pnl", Money, nullable=False, server_default="0"),
+    Column("breaker_tripped", Boolean, nullable=False, server_default="0"),
+)
+
+scheduler_state = Table(
+    "scheduler_state", metadata,
+    Column("id", SmallInteger, primary_key=True, autoincrement=False),
+    Column("running", Boolean, nullable=False, server_default="0"),
+    Column("interval_minutes", Integer, nullable=True),
+    Column("next_run", String(64), nullable=True),
+    Column("last_run", JSONText, nullable=True),
+    Column("symbols", JSONText, nullable=True),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc, onupdate=now_utc),
+    CheckConstraint("id = 1", name="ck_scheduler_state_singleton"),
+)
+
+broker_credentials = Table(
+    "broker_credentials", metadata,
+    Column("id", SmallInteger, primary_key=True, autoincrement=False),
+    Column("environment", String(16), nullable=False),
+    # Fernet token of {"api_key","api_secret","environment"}; the key lives
+    # outside the database (CREDENTIALS_KEY env var on the server).
+    Column("ciphertext", LargeBinary, nullable=False),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc, onupdate=now_utc),
+    CheckConstraint("id = 1", name="ck_broker_credentials_singleton"),
+    CheckConstraint("environment IN ('testnet', 'production')", name="ck_broker_credentials_env"),
+)
+
+# ---------------------------------------------------------------- logging
+app_logs = Table(
+    "app_logs", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("ts", UtcDateTime, nullable=False, index=True),
+    Column("level", String(10), nullable=False, index=True),
+    Column("source", String(50), nullable=False, index=True),
+    Column("message", Text, nullable=False),
+    Column("details", JSONText, nullable=True),
+)
+
+# ---------------------------------------------------------------- analysis
+# Each pipeline step saves one "batch" (all symbols at once, same batch_id);
+# the next step reads the newest batch. Old batches are pruned on save.
+def _batch_columns():
+    return [
+        Column("id", Id, primary_key=True, autoincrement=True),
+        Column("batch_id", String(32), nullable=False, index=True),
+        Column("created_at", UtcDateTime, nullable=False, default=now_utc),
+    ]
+
+
+market_tickers = Table(
+    "market_tickers", metadata, *_batch_columns(),
+    Column("symbol", String(20), nullable=False),
+    Column("mark_price", Money, nullable=True),
+    Column("ticker_json", JSONText, nullable=True),
+)
+
+trade_plans = Table(
+    "trade_plans", metadata, *_batch_columns(),
+    Column("symbol", String(20), nullable=False, index=True),
+    Column("bias", String(32), nullable=True),
+    Column("confluence", String(64), nullable=True),
+    Column("current_price", Money, nullable=True),
+    Column("buy_entry", Money, nullable=True), Column("buy_sl", Money, nullable=True),
+    Column("buy_t1", Money, nullable=True), Column("buy_t2", Money, nullable=True),
+    Column("sell_entry", Money, nullable=True), Column("sell_sl", Money, nullable=True),
+    Column("sell_t1", Money, nullable=True), Column("sell_t2", Money, nullable=True),
+    Column("h4_json", JSONText, nullable=True),
+    Column("h1_json", JSONText, nullable=True),
+    Column("m15_json", JSONText, nullable=True),
+    Column("plan_json", JSONText, nullable=True),
+)
+
+options_plans = Table(
+    "options_plans", metadata, *_batch_columns(),
+    Column("symbol", String(20), nullable=False),
+    Column("spot", Money, nullable=True),
+    Column("bias", String(32), nullable=True),
+    Column("chain_json", JSONText, nullable=True),
+)
+
+options_summaries = Table(
+    "options_summaries", metadata, *_batch_columns(),
+    Column("seq", Integer, nullable=False),
+    Column("symbol", String(20), nullable=False),
+    Column("horizon", String(10), nullable=True),
+    Column("expiry", String(40), nullable=True),
+    Column("spot", Money, nullable=True),
+    Column("call_strike", Money, nullable=True),
+    Column("put_strike", Money, nullable=True),
+    Column("row_json", JSONText, nullable=False),
+)
+
+iron_condors = Table(
+    "iron_condors", metadata, *_batch_columns(),
+    Column("symbol", String(20), nullable=False),
+    Column("underlying", String(20), nullable=True),
+    Column("expiry", String(40), nullable=True),
+    Column("net_credit", Money, nullable=True),
+    Column("max_profit", Money, nullable=True),
+    Column("max_loss", Money, nullable=True),
+    Column("condor_json", JSONText, nullable=True),
+)
+
+option_chain_snapshots = Table(
+    "option_chain_snapshots", metadata, *_batch_columns(),
+    Column("symbol", String(20), nullable=False),
+    Column("snapshot_json", JSONText, nullable=True),
+)
+
+# ---------------------------------------------------------------- backtests
+backtest_runs = Table(
+    "backtest_runs", metadata,
+    Column("run_id", String(80), primary_key=True),
+    Column("from_date", String(10), nullable=False),
+    Column("to_date", String(10), nullable=False),
+    Column("total_trades", Integer, nullable=True),
+    Column("win_rate_pct", Money, nullable=True),
+    Column("total_return_pct", Money, nullable=True),
+    Column("final_equity", Money, nullable=True),
+    Column("max_drawdown_pct", Money, nullable=True),
+    Column("summary_json", JSONText, nullable=False),
+    Column("created_at", UtcDateTime, nullable=False, default=now_utc, index=True),
+)
+
+backtest_trades = Table(
+    "backtest_trades", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("run_id", String(80), ForeignKey("backtest_runs.run_id", ondelete="CASCADE"), nullable=False),
+    Column("seq", Integer, nullable=False),
+    Column("symbol", String(20), nullable=True),
+    Column("side", String(8), nullable=True),
+    Column("entry_time", String(40), nullable=True),
+    Column("exit_time", String(40), nullable=True),
+    Column("exit_reason", String(16), nullable=True),
+    Column("pnl", Money, nullable=True),
+    Column("trade_json", JSONText, nullable=False),
+    Index("ix_backtest_trades_run_seq", "run_id", "seq"),
+)
+
+backtest_equity_points = Table(
+    "backtest_equity_points", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("run_id", String(80), ForeignKey("backtest_runs.run_id", ondelete="CASCADE"), nullable=False),
+    Column("seq", Integer, nullable=False),
+    Column("point_time", String(40), nullable=True),
+    Column("equity", Money, nullable=True),
+    Index("ix_backtest_equity_run_seq", "run_id", "seq"),
+)
+
+
+# ---------------------------------------------------------------- engine
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+_engine = None
+_lock = threading.Lock()
+
+
+def _make_engine():
+    if DATABASE_URL:
+        return create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=1800,
+                             pool_size=5, max_overflow=5)
+    os.makedirs(TRADING_DATA_DIR, exist_ok=True)
+    eng = create_engine(f"sqlite:///{os.path.join(TRADING_DATA_DIR, 'local_dev.db')}",
+                        connect_args={"check_same_thread": False})
+
+    @event.listens_for(eng, "connect")
+    def _sqlite_fk(dbapi_conn, _):
+        dbapi_conn.execute("PRAGMA foreign_keys=ON")
+    return eng
+
+
+def _seed(conn):
+    """Rows the app expects to exist (defaults only - never overwrites)."""
+    if conn.execute(trading_mode.select().where(trading_mode.c.id == 1)).first() is None:
+        conn.execute(trading_mode.insert().values(id=1, mode="paper"))
+
+
+def get_engine():
+    """Engine, creating the schema on first use (idempotent)."""
+    global _engine
+    if _engine is None:
+        with _lock:
+            if _engine is None:
+                eng = _make_engine()
+                metadata.create_all(eng)
+                with eng.begin() as conn:
+                    _seed(conn)
+                _engine = eng
+    return _engine
+
+
+def begin():
+    """Transaction context: `with db.begin() as conn: ...` commits on success."""
+    return get_engine().begin()
+
+
+def connect():
+    return get_engine().connect()
+
+
+def backend_name():
+    if not DATABASE_URL:
+        return "sqlite (local dev)"
+    return get_engine().dialect.name
+
+
+def mysql_schema_sql():
+    dialect = mysql.dialect()
+    parts = [
+        "-- Generated from db.py (python db.py schema). MySQL 8.x, utf8mb4.",
+        "-- The app also creates these tables itself on first start.",
+        "CREATE DATABASE IF NOT EXISTS trading CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;",
+        "USE trading;",
+        "",
+    ]
+    for table in metadata.sorted_tables:
+        ddl = str(CreateTable(table, if_not_exists=True).compile(dialect=dialect)).strip()
+        parts.append(ddl + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n")
+        for ix in sorted(table.indexes, key=lambda i: i.name):
+            parts.append(str(CreateIndex(ix).compile(dialect=dialect)).strip() + ";")
+        if table.indexes:
+            parts.append("")
+    return "\n".join(parts)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "schema":
+        print(mysql_schema_sql())
+    elif len(sys.argv) > 1 and sys.argv[1] == "init":
+        get_engine()
+        print(f"Schema ready ({backend_name()}).")
+    else:
+        print("usage: python db.py schema | init")

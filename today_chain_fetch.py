@@ -8,6 +8,7 @@ expiry, and analyze which strike is the best premium to SELL based on:
 import requests
 import json
 import os
+import analysis_store
 
 BASE = "https://api.india.delta.exchange/v2"
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -31,8 +32,7 @@ def main():
     today_expiry_btc = "2026-10-07T12:00:00Z"
     today_expiry_eth = "2026-10-07T12:00:00Z"
 
-    with open(os.path.join(DATA_DIR, "plans.json")) as f:
-        plans = json.load(f)
+    plans = analysis_store.load_plans()
 
     results = {}
     for sym, underlying, expiry in [("BTCUSD", "BTC", today_expiry_btc), ("ETHUSD", "ETH", today_expiry_eth)]:
@@ -64,8 +64,7 @@ def main():
                          "rows": sorted(rows, key=lambda x: x["strike"])}
         print(f"{sym}: {len(rows)} contracts fetched")
 
-    with open(os.path.join(DATA_DIR, "today_chain.json"), "w") as f:
-        json.dump(results, f, indent=2, default=str)
+    analysis_store.save_today_chain(results)
     return results
 
 

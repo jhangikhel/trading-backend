@@ -3,6 +3,7 @@ import json
 import os
 import numpy as np
 import matplotlib.pyplot as plt
+import analysis_store
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 CHART_DIR = os.path.join(os.path.dirname(__file__), "charts")
@@ -79,8 +80,7 @@ def plot_condor(symbol, condor):
 
 
 def run_condor_charts():
-    with open(os.path.join(DATA_DIR, "iron_condors.json")) as f:
-        condors = json.load(f)
+    condors = analysis_store.load_iron_condors()
     for symbol, condor in condors.items():
         if condor is None:
             continue

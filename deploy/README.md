@@ -13,6 +13,10 @@ Current production server:
 | Shell access | AWS console → EC2 → instance → Connect → **Session Manager** |
 | App folder | `/home/ubuntu/app` (systemd unit `trading-api`, nginx in front) |
 | Release bucket | `trading-backend-deploy-641127253711-aps1` (`releases/`, auto-deleted after 30 days) |
+| Database | Amazon RDS MySQL 8.4 `trading-db` (db.t4g.micro, encrypted, private, 7-day backups, deletion protection) |
+| DB endpoint | `trading-db.c7eo8eowwui7.ap-south-1.rds.amazonaws.com:3306`, database `trading` |
+| DB access | security group `trading-db-sg`: port 3306 only from `trading-api-sg` |
+| DB users | `trading_app` (app, privileges on `trading.*` only; password in `/etc/trading-api.env`) · `dbadmin` (master; password in Secrets Manager `trading/rds-master`) |
 
 ## Updating the code (normal case): push to `main`
 
@@ -40,9 +44,9 @@ Secrets and variables → Actions → Variables):
 
 You can also re-run it from the Actions tab ("Run workflow").
 
-A deploy never touches `trading_data/` (positions, trade history,
-encrypted Delta credentials), the HTTPS certificate, the admin token or the
-CORS list.
+A deploy never touches the database, the HTTPS certificate,
+`/etc/trading-api.env` (DB URL, JWT secret, credentials key, CORS list).
+New tables are created automatically when the API starts.
 
 ## Manual deploy from your PC
 
@@ -52,14 +56,20 @@ powershell -File deploy\deploy_backend.ps1
 
 Same steps as the workflow, using the AWS CLI profile `trading-mumbai`.
 
-## Admin token
+## Users and sign-in
 
-Generated once on the server; never printed in deploy logs. To read it,
-open a Session Manager shell on the instance and run:
+The dashboard and API use username/password sign-in with JWTs (see the
+backend README, section 6.6). Manage users from a Session Manager shell:
 
 ```bash
-sudo grep ADMIN_TOKEN /etc/trading-api.env
+cd ~/app && sudo bash -c 'set -a; . /etc/trading-api.env; set +a; sudo -E -u ubuntu ./venv/bin/python manage_users.py list'
+# same pattern for: create <name> --role admin|viewer, set-password <name>, disable <name>
 ```
+
+`/etc/trading-api.env` (root-only) holds `DATABASE_URL`, `JWT_SECRET`,
+`CREDENTIALS_KEY` and `CORS_ALLOWED_ORIGINS`. Changing `JWT_SECRET` signs
+everyone out; changing `CREDENTIALS_KEY` makes saved Delta credentials
+unreadable (re-enter them).
 
 ## Server scripts (`server/`)
 
@@ -71,9 +81,15 @@ SSM for the current one):
 2. `2_enable_https.sh [hostname]` - Let's Encrypt certificate + HTTP→HTTPS
    redirect. Default hostname is `15-206-50-15.sslip.io`; pass your own
    domain once its DNS A record points at the server.
-3. `3_enable_token_auth.sh [hostname]` - removes Basic Auth, generates the
-   admin token (stored in root-only `/etc/trading-api.env`), sets CORS and
-   rate-limits report/backtest generation.
+3. `3_enable_token_auth.sh [hostname]` - removes Basic Auth, sets CORS and
+   rate-limits report/backtest generation (the admin token it creates is
+   removed again by step 4).
+4. `4_enable_mysql_jwt.sh` - with `DB_HOST`, `DB_MASTER_USER`,
+   `DB_MASTER_PASSWORD` set: creates database `trading` and user
+   `trading_app`, generates `JWT_SECRET` and `CREDENTIALS_KEY`, adds the
+   nginx rate limit for `/auth/login` (10/min per IP).
+5. Deploy the code, then `migrate_to_db.py` (imports old files, if any) and
+   `manage_users.py create admin --role admin`.
 
 Other:
 - `set_cors.sh "<origin1>,<origin2>"` - replace the list of frontend
@@ -83,11 +99,16 @@ Other:
 
 ## Access model
 
-- `GET` endpoints are public (status, positions, trades, charts, reports,
-  backtests). Report/backtest generation is limited to 4 requests/minute
-  per IP by nginx.
-- Every `POST`/`DELETE` and `GET /logs` needs
-  `Authorization: Bearer <ADMIN_TOKEN>`. The dashboard sends it after you
-  use its "Unlock controls" button.
-- Locally (`uvicorn api:app --reload`) `ADMIN_TOKEN` is unset, so nothing is
-  protected and a warning is logged at startup.
+- Public: `GET /health` and `POST /auth/login` only.
+- Every other endpoint needs `Authorization: Bearer <JWT>` from
+  `POST /auth/login`. Tokens last 8 hours; changing a password revokes
+  that user's older tokens.
+- Role `viewer`: all reads. Role `admin`: also every `POST`/`DELETE`
+  (credentials, mode, risk config, scheduler, kill switch, chart
+  regeneration) and `GET /logs`.
+- Report/backtest generation is limited to 4 requests/minute per IP and
+  sign-in attempts to 10/minute per IP by nginx; 5 wrong passwords lock an
+  account for 15 minutes.
+- Locally (`uvicorn api:app --reload`) without `DATABASE_URL`/`JWT_SECRET`
+  the API uses SQLite and a per-process JWT secret; create a user with
+  `python manage_users.py create admin --role admin`.
