@@ -27,6 +27,7 @@ import fetch_data
 import risk_manager as rm
 import trading_scheduler as ts
 import price_triggers as pt
+import options_trading
 import app_logger
 from delta_broker import DeltaBroker, DeltaBrokerError
 
@@ -62,6 +63,8 @@ class ConfigIn(BaseModel):
     max_concurrent_positions: int | None = Field(None, ge=1, le=10)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=50)
     paper_starting_equity: float | None = Field(None, gt=0)
+    max_option_contracts: int | None = Field(None, ge=1, le=1000,
+                                             description="Max open contracts in any one option position")
 
 
 # ---------------- Credentials ----------------
@@ -210,6 +213,10 @@ def decisions(limit: int = 50):
 def kill_switch():
     ts.stop_scheduler()
     cancelled_triggers = pt.cancel_all_active()
+    try:
+        options_result = options_trading.kill_all()
+    except Exception as e:
+        options_result = {"option_errors": [{"error": str(e)}]}
     mode = rm.get_mode()
     closed = []
     errors = []
@@ -245,8 +252,10 @@ def kill_switch():
     rm.log_decision("SYSTEM", "KILL_SWITCH", f"Emergency stop triggered. Closed: {closed}. Errors: {errors}. "
                     f"Price triggers cancelled: {cancelled_triggers}")
     app_logger.log_warning("kill_switch", "Emergency stop triggered", {"closed": closed, "errors": errors})
+    if options_result.get("closed_options") or options_result.get("option_errors"):
+        rm.log_decision("SYSTEM", "KILL_SWITCH_OPTIONS", f"Options: {options_result}")
     return {"scheduler_stopped": True, "closed_positions": closed, "errors": errors,
-            "cancelled_triggers": cancelled_triggers}
+            "cancelled_triggers": cancelled_triggers, **options_result}
 
 
 # ---------------- Price triggers ----------------

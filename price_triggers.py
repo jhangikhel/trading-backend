@@ -67,6 +67,10 @@ _monitor = None
 _last_check = {"ts": None, "ok": None, "error": None}
 _exec_lock = threading.Lock()  # serializes firing so two triggers can't race the position gates
 
+# Extra jobs run on every monitor pass, each given mark_prices (e.g. the
+# options module registers its trigger/expiry checks here - see api.py).
+EXTRA_PASSES = []
+
 
 class TriggerError(ValueError):
     """Invalid trigger request - the API returns its message as a 400."""
@@ -338,6 +342,12 @@ def check_triggers():
     """One monitor pass: fetch prices for symbols with active triggers (and
     open trigger positions), fire any trigger whose condition is met."""
     global _last_check
+    for extra in EXTRA_PASSES:
+        try:
+            extra(mark_prices)
+        except Exception as e:
+            app_logger.log_error("price_triggers", f"Extra monitor pass failed: {e}",
+                                 {"traceback": traceback.format_exc()})
     try:
         active = _active_triggers()
         watched = {t["symbol"] for t in active}

@@ -103,6 +103,66 @@ CREATE TABLE IF NOT EXISTS option_chain_snapshots (
 
 CREATE INDEX ix_option_chain_snapshots_batch_id_id ON option_chain_snapshots (batch_id, id);
 
+CREATE TABLE IF NOT EXISTS option_positions (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	mode VARCHAR(10) NOT NULL, 
+	status VARCHAR(10) NOT NULL DEFAULT 'open', 
+	product_id INTEGER, 
+	product_symbol VARCHAR(40) NOT NULL, 
+	underlying VARCHAR(10) NOT NULL, 
+	option_type VARCHAR(4) NOT NULL, 
+	strike FLOAT(53) NOT NULL, 
+	expiry DATETIME(6) NOT NULL, 
+	side VARCHAR(5) NOT NULL, 
+	contracts INTEGER NOT NULL, 
+	contract_value FLOAT(53) NOT NULL, 
+	entry_price FLOAT(53) NOT NULL, 
+	realized_pnl FLOAT(53) NOT NULL DEFAULT '0', 
+	fees FLOAT(53) NOT NULL DEFAULT '0', 
+	exit_price FLOAT(53), 
+	opened_at DATETIME(6) NOT NULL, 
+	closed_at DATETIME(6), 
+	source VARCHAR(20) NOT NULL DEFAULT 'manual', 
+	note VARCHAR(200), 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_option_positions_type CHECK (option_type IN ('call', 'put')), 
+	CONSTRAINT ck_option_positions_side CHECK (side IN ('long', 'short')), 
+	CONSTRAINT ck_option_positions_status CHECK (status IN ('open', 'closed', 'expired'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_option_positions_status_mode ON option_positions (status, mode, product_symbol);
+
+CREATE TABLE IF NOT EXISTS option_triggers (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	underlying VARCHAR(10) NOT NULL, 
+	watch_symbol VARCHAR(20) NOT NULL, 
+	direction VARCHAR(5) NOT NULL, 
+	trigger_price FLOAT(53) NOT NULL, 
+	product_symbol VARCHAR(40) NOT NULL, 
+	option_type VARCHAR(4) NOT NULL, 
+	strike FLOAT(53) NOT NULL, 
+	expiry DATETIME(6) NOT NULL, 
+	side VARCHAR(4) NOT NULL, 
+	contracts INTEGER NOT NULL, 
+	max_slippage_pct FLOAT(53) NOT NULL, 
+	mode VARCHAR(10) NOT NULL, 
+	note VARCHAR(200), 
+	status VARCHAR(12) NOT NULL DEFAULT 'active', 
+	created_at DATETIME(6) NOT NULL, 
+	created_by VARCHAR(64), 
+	price_at_creation FLOAT(53), 
+	triggered_at DATETIME(6), 
+	fired_price FLOAT(53), 
+	position_id BIGINT, 
+	result TEXT, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_option_triggers_direction CHECK (direction IN ('above', 'below')), 
+	CONSTRAINT ck_option_triggers_side CHECK (side IN ('buy', 'sell')), 
+	CONSTRAINT ck_option_triggers_status CHECK (status IN ('active', 'executing', 'triggered', 'failed', 'cancelled', 'expired'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_option_triggers_status ON option_triggers (status, id);
+
 CREATE TABLE IF NOT EXISTS options_plans (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	batch_id VARCHAR(32) NOT NULL, 
@@ -290,4 +350,21 @@ CREATE TABLE IF NOT EXISTS backtest_trades (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE INDEX ix_backtest_trades_run_seq ON backtest_trades (run_id, seq);
+
+CREATE TABLE IF NOT EXISTS option_fills (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	position_id BIGINT NOT NULL, 
+	ts DATETIME(6) NOT NULL, 
+	action VARCHAR(8) NOT NULL, 
+	contracts INTEGER NOT NULL, 
+	price FLOAT(53) NOT NULL, 
+	realized_pnl FLOAT(53) NOT NULL DEFAULT '0', 
+	fee FLOAT(53) NOT NULL DEFAULT '0', 
+	mode VARCHAR(10) NOT NULL, 
+	order_json LONGTEXT, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(position_id) REFERENCES option_positions (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_option_fills_position ON option_fills (position_id, id);
 

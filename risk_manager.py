@@ -26,7 +26,7 @@ from sqlalchemy import func, select
 
 import contracts
 import db
-from db import daily_pnl, decisions, positions, risk_config, trades, trading_mode
+from db import daily_pnl, decisions, option_fills, positions, risk_config, trades, trading_mode
 
 DEFAULT_CONFIG = {
     "risk_per_trade_pct": 2.0,       # % of current equity risked per trade (deliberately
@@ -36,6 +36,7 @@ DEFAULT_CONFIG = {
     "max_concurrent_positions": 3,   # hard cap on simultaneously open positions
     "max_daily_loss_pct": 8.0,       # % of start-of-day equity; breaker trips past this
     "paper_starting_equity": 1000.0, # used only in paper mode (no real balance to query)
+    "max_option_contracts": 10,      # cap on the open contracts of any one option position
 }
 
 _defaults_done = False
@@ -207,10 +208,14 @@ def count_open_positions():
 
 
 def total_paper_pnl():
-    """All-time realized P&L of paper trades (paper equity = start + this)."""
+    """All-time realized P&L of paper trades, futures and options, after
+    option fees (paper equity = start + this)."""
     with _begin() as conn:
-        return conn.execute(select(func.coalesce(func.sum(trades.c.pnl), 0.0))
-                            .where(trades.c.is_paper.is_(True))).scalar_one() or 0.0
+        futures = conn.execute(select(func.coalesce(func.sum(trades.c.pnl), 0.0))
+                               .where(trades.c.is_paper.is_(True))).scalar_one() or 0.0
+        options = conn.execute(select(func.coalesce(func.sum(option_fills.c.realized_pnl - option_fills.c.fee), 0.0))
+                               .where(option_fills.c.mode == "paper")).scalar_one() or 0.0
+    return futures + options
 
 
 # ---------------- Decision log ----------------

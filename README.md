@@ -384,6 +384,27 @@ while the scheduler was running, the next start reads `scheduler_state` and
 resumes it. The dashboard's "Tracked Symbols" table reads the same row's
 per-symbol snapshot.
 
+### 6.5a Options (Price Triggers -> Options tab)
+
+`options_market.py` (public Delta data: chain, quotes, IV/greeks, candles),
+`options_trading.py` (orders, positions, triggers, expiry) and
+`options_api.py` (`/options/*`). BTC, ETH and XAUT options; prices are per
+1 coin, one contract = `contract_value` coins.
+
+- Buy or sell any call/put now, or when the underlying crosses a price
+  (option triggers, checked by the price-trigger monitor every 15 s).
+- Positions net per option and mode (`option_positions`); every fill,
+  realized P&L and fee is in `option_fills`. Realized P&L counts toward the
+  daily loss breaker and paper equity.
+- Paper fills at the live bid/ask (limit orders only if marketable). Live
+  orders are always immediate-or-cancel limit orders ("market" = ask/bid
+  plus max slippage), recording only what filled.
+- Safety: `max_option_contracts` per position (Risk Management), live orders
+  need confirmation, opening a short needs the phrase `SELL OPTIONS`,
+  triggers keep their mode, the kill switch closes option positions too,
+  expired positions are settled at intrinsic value (approximate settlement
+  price for the record; Delta settles live accounts itself).
+
 ### 6.6 Sign-in and users
 
 Every endpoint except `GET /health` and `POST /auth/login` needs a JWT

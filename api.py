@@ -23,6 +23,8 @@ import app_logger
 import auth
 import db
 import users_api
+import options_api
+import options_trading
 import fetch_data
 import analyze
 import chart_gen
@@ -160,6 +162,7 @@ async def _log_failed_requests(request: Request, call_next):
 
 app.include_router(auth.router)
 app.include_router(users_api.router)
+app.include_router(options_api.router)
 app.include_router(trading_router)
 
 
@@ -237,6 +240,9 @@ def _resume_trading_scheduler():
     # Price triggers ("if price goes above/below X, buy/sell") are watched
     # whenever the API is up, independent of the strategy scheduler.
     price_triggers.recover_interrupted()
+    options_trading.recover_interrupted()
+    if options_trading.monitor_pass not in price_triggers.EXTRA_PASSES:
+        price_triggers.EXTRA_PASSES.append(options_trading.monitor_pass)
     price_triggers.ensure_monitor_running()
 
 

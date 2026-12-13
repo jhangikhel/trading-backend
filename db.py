@@ -6,6 +6,7 @@ Single source of truth for the schema of every persisted table:
   auth        users
   trading     risk_config, trading_mode, positions, trades, decisions,
               daily_pnl, scheduler_state, broker_credentials, price_triggers
+  options     option_positions, option_fills, option_triggers, price_triggers
   logging     app_logs
   analysis    market_tickers, trade_plans, options_plans, options_summaries,
               iron_condors, option_chain_snapshots
@@ -264,6 +265,86 @@ price_triggers = Table(
     CheckConstraint("side IN ('buy', 'sell')", name="ck_price_triggers_side"),
     CheckConstraint("status IN ('active', 'executing', 'triggered', 'failed', 'cancelled')",
                     name="ck_price_triggers_status"),
+)
+
+# ---------------------------------------------------------------- options
+# One row per held option contract (symbol) per mode; buying/selling the same
+# option nets into it (options_trading.py). Prices are per 1 unit of the
+# underlying coin, as Delta quotes them; one contract = contract_value coins.
+option_positions = Table(
+    "option_positions", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("mode", String(10), nullable=False),
+    Column("status", String(10), nullable=False, server_default="open"),  # open / closed / expired
+    Column("product_id", Integer, nullable=True),
+    Column("product_symbol", String(40), nullable=False),
+    Column("underlying", String(10), nullable=False),
+    Column("option_type", String(4), nullable=False),   # call / put
+    Column("strike", Money, nullable=False),
+    Column("expiry", UtcDateTime, nullable=False),
+    Column("side", String(5), nullable=False),          # long / short
+    Column("contracts", Integer, nullable=False),       # currently open
+    Column("contract_value", Money, nullable=False),
+    Column("entry_price", Money, nullable=False),       # average, per coin
+    Column("realized_pnl", Money, nullable=False, server_default="0"),
+    Column("fees", Money, nullable=False, server_default="0"),
+    Column("exit_price", Money, nullable=True),          # last closing/settlement price
+    Column("opened_at", UtcDateTime, nullable=False),
+    Column("closed_at", UtcDateTime, nullable=True),
+    Column("source", String(20), nullable=False, server_default="manual"),  # manual / option_trigger
+    Column("note", String(200), nullable=True),
+    CheckConstraint("option_type IN ('call', 'put')", name="ck_option_positions_type"),
+    CheckConstraint("side IN ('long', 'short')", name="ck_option_positions_side"),
+    CheckConstraint("status IN ('open', 'closed', 'expired')", name="ck_option_positions_status"),
+    Index("ix_option_positions_status_mode", "status", "mode", "product_symbol"),
+)
+
+# Every fill (open, add, reduce, close, expiry settlement) - the audit trail.
+option_fills = Table(
+    "option_fills", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("position_id", Id, ForeignKey("option_positions.id", ondelete="CASCADE"), nullable=False),
+    Column("ts", UtcDateTime, nullable=False),
+    Column("action", String(8), nullable=False),        # buy / sell / settle
+    Column("contracts", Integer, nullable=False),
+    Column("price", Money, nullable=False),
+    Column("realized_pnl", Money, nullable=False, server_default="0"),
+    Column("fee", Money, nullable=False, server_default="0"),
+    Column("mode", String(10), nullable=False),
+    Column("order_json", JSONText, nullable=True),      # exchange order response (live)
+    Index("ix_option_fills_position", "position_id", "id"),
+)
+
+# "When <underlying perp> goes above/below X, buy/sell <option>".
+option_triggers = Table(
+    "option_triggers", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("underlying", String(10), nullable=False),     # BTC / ETH / XAUT
+    Column("watch_symbol", String(20), nullable=False),   # perp whose mark price is watched
+    Column("direction", String(5), nullable=False),       # above / below
+    Column("trigger_price", Money, nullable=False),
+    Column("product_symbol", String(40), nullable=False),
+    Column("option_type", String(4), nullable=False),
+    Column("strike", Money, nullable=False),
+    Column("expiry", UtcDateTime, nullable=False),
+    Column("side", String(4), nullable=False),            # buy / sell
+    Column("contracts", Integer, nullable=False),
+    Column("max_slippage_pct", Money, nullable=False),    # limit price = ask*(1+x) / bid*(1-x)
+    Column("mode", String(10), nullable=False),
+    Column("note", String(200), nullable=True),
+    Column("status", String(12), nullable=False, server_default="active"),
+    Column("created_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("created_by", String(64), nullable=True),
+    Column("price_at_creation", Money, nullable=True),
+    Column("triggered_at", UtcDateTime, nullable=True),
+    Column("fired_price", Money, nullable=True),
+    Column("position_id", Id, nullable=True),
+    Column("result", Text, nullable=True),
+    CheckConstraint("direction IN ('above', 'below')", name="ck_option_triggers_direction"),
+    CheckConstraint("side IN ('buy', 'sell')", name="ck_option_triggers_side"),
+    CheckConstraint("status IN ('active', 'executing', 'triggered', 'failed', 'cancelled', 'expired')",
+                    name="ck_option_triggers_status"),
+    Index("ix_option_triggers_status", "status", "id"),
 )
 
 # ---------------------------------------------------------------- logging
