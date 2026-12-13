@@ -19,7 +19,7 @@ Authorization (applied to every route by api.py):
   - public:          GET /health, POST /auth/login, API docs
   - any signed-in user (role viewer or admin): all GET endpoints,
                      GET /auth/me, POST /auth/change-password
-  - admin only:      every other POST/PUT/PATCH/DELETE, and GET /logs
+  - admin only:      every other POST/PUT/PATCH/DELETE, GET /logs and GET /users
 
 Brute-force protection: 5 wrong passwords lock the account for 15 minutes
 (nginx additionally rate-limits /auth/login per IP).
@@ -61,7 +61,7 @@ JWT_SECRET = _secret
 
 PUBLIC_PATHS = {"/health", "/auth/login", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json", "/"}
 SELF_SERVICE_PATHS = {"/auth/change-password"}   # non-GET, but allowed for any signed-in user
-ADMIN_GET_PREFIXES = ("/logs",)
+ADMIN_GET_PREFIXES = ("/logs", "/users")
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=False)

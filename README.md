@@ -380,7 +380,9 @@ per-symbol snapshot.
 Every endpoint except `GET /health` and `POST /auth/login` needs a JWT
 (`Authorization: Bearer <token>`), obtained from `POST /auth/login`
 (OAuth2 password flow). `admin` users can change anything; `viewer` users
-can only read. Manage users with:
+can only read. Admins manage users on the dashboard's **Users** page
+(backed by the admin-only `/users` API in `users_api.py`), or on the
+server with:
 
 ```bash
 python manage_users.py create alice --role viewer   # prompts for the password
