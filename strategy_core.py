@@ -177,23 +177,64 @@ def step_exits(trade, bar, i, now):
 
 
 # ---------------------------------------------------------------- simulation
+def decide(strategy, plan, bar):
+    """THE per-bar decision, shared by the backtest (simulate_symbol) and live
+    trading (trading_scheduler via live_signal), so both decide - and word the
+    decision - identically by construction.
+
+    Returns {"action": "ENTRY" | "NO_SIGNAL" | "NO_PLAN", "kind": "entry" |
+    "filtered" | "no_touch" | "no_plan", "bar_time", "bias", "setup",
+    "rejected", "reason"}. bar_time is the closed bar's OPEN time in UTC as
+    str(bar["datetime"]) - the live/backtest match key with symbol + strategy.
+    """
+    bar_time = str(bar["datetime"])
+    if plan is None:
+        return {"action": "NO_PLAN", "kind": "no_plan", "bar_time": bar_time, "bias": None, "setup": None,
+                "rejected": False, "reason": f"[{strategy.label}] {bar_time}: not enough history for a plan yet."}
+    setup, rejected = strategy.signal(plan, bar)
+    bias = plan.get("bias")
+    if setup:
+        return {"action": "ENTRY", "kind": "entry", "bar_time": bar_time, "bias": bias, "setup": setup,
+                "rejected": False,
+                "reason": (f"[{strategy.label}] {bar_time}: {setup['side']} signal @ {setup['entry_price']:g} "
+                           f"(SL {setup['sl']:g}, T1 {setup['t1']:g}) ({bias}).")}
+    why = ("touched the level but failed the confirmation filters" if rejected
+           else "no level touch on the closed bar")
+    return {"action": "NO_SIGNAL", "kind": "filtered" if rejected else "no_touch", "bar_time": bar_time,
+            "bias": bias, "setup": None, "rejected": bool(rejected),
+            "reason": f"[{strategy.label}] {bar_time}: {why} ({bias})."}
+
+
 def simulate_symbol(strategy, symbol, df_1h, df_4h):
-    """Walk-forward replay of one symbol. Returns (trades, rejected_by_filters)."""
+    """Walk-forward replay of one symbol. Returns (trades, rejected_by_filters,
+    decisions): decisions has one row per evaluated bar (decide()) plus one per
+    partial/final exit, worded like the live decision log."""
     win = _Windows(df_1h, df_4h)
     n = len(win.df_1h)
-    trades, rejected = [], 0
+    trades, rejected, decisions = [], 0, []
     open_trade, plan = None, None
     for i in range(min(TRAIL_WINDOW_1H, n - 1), n):
         prepared = win.h1(i)
         bar = prepared.iloc[-1]
         now = bar["datetime"]
         if open_trade is not None:
-            if step_exits(open_trade, bar, i, now):
+            before = len(open_trade["exits"])
+            closed = step_exits(open_trade, bar, i, now)
+            for ex in open_trade["exits"][before:]:
+                decisions.append({"bar_time": str(now), "symbol": symbol, "strategy": strategy.name,
+                                  "action": f"CLOSE_{ex['reason']}", "side": open_trade["side"], "price": ex["price"],
+                                  "reason": (f"[{strategy.label}] {now}: {ex['reason']} - closed "
+                                             f"{ex['fraction'] * 100:.0f}% @ {ex['price']:g}.")})
+            if closed:
                 trades.append(open_trade)
                 open_trade = None
         elif plan is not None:
-            setup, was_rejected = strategy.signal(plan, bar)
-            rejected += int(was_rejected)
+            d = decide(strategy, plan, bar)
+            rejected += int(d["rejected"])
+            setup = d["setup"]
+            decisions.append({"bar_time": d["bar_time"], "symbol": symbol, "strategy": strategy.name,
+                              "action": d["action"], "side": setup["side"] if setup else None,
+                              "price": setup["entry_price"] if setup else float(bar["close"]), "reason": d["reason"]})
             if setup:
                 open_trade = {
                     "symbol": symbol, "strategy": strategy.name, "entry_time": str(now), "entry_bar": i,
@@ -205,7 +246,7 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h):
         _exit_part(open_trade, "OPEN", float(last["close"]), open_trade["remaining"], last["datetime"])
         _finish(open_trade, last["datetime"], n - 1 - open_trade["entry_bar"], still_open=True)
         trades.append(open_trade)
-    return trades, rejected
+    return trades, rejected, decisions
 
 
 def _simulate_job(job):
@@ -213,7 +254,7 @@ def _simulate_job(job):
     df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
     df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
     if len(df_1h) < 50 or len(df_4h) < 20:
-        return [], 0
+        return [], 0, []
     return simulate_symbol(strategy, symbol, df_1h, df_4h)
 
 
@@ -237,10 +278,15 @@ def run_backtest(strategy, from_date, to_date, run_id=None):
             results = None  # e.g. no process support in this environment -> run serially
     if results is None:
         results = [_simulate_job(j) for j in jobs]
-    for trades, r in results:
+    all_decisions = []
+    to_unix_end = to_unix(to_date, end_of_day=True)
+    for trades, r, decisions in results:
         rejected += r
         # Only trades that ENTERED inside [from_date, to_date] (the rest is warm-up).
         all_trades += [t for t in trades if pd.Timestamp(t["entry_time"]).timestamp() >= from_unix]
+        all_decisions += [d for d in decisions
+                          if from_unix <= pd.Timestamp(d["bar_time"]).timestamp() <= to_unix_end]
+    all_decisions.sort(key=lambda d: (d["bar_time"], d["symbol"]))
     all_trades.sort(key=lambda t: t["entry_time"])
 
     equity, peak, max_dd = START_CAPITAL, START_CAPITAL, 0.0
@@ -265,7 +311,8 @@ def run_backtest(strategy, from_date, to_date, run_id=None):
     summary = summarize(strategy, all_trades, equity, max_dd)
     summary.update({"run_id": run_id, "from_date": from_date, "to_date": to_date,
                     "signals_rejected_by_filters": rejected})
-    analysis_store.save_backtest(summary, all_trades, curve)
+    summary["decisions_logged"] = len(all_decisions)
+    analysis_store.save_backtest(summary, all_trades, curve, decisions=all_decisions)
     return summary, all_trades, curve, os.path.join(DATA_BACKTEST_ROOT, run_id)
 
 
@@ -327,6 +374,6 @@ def live_signal(strategy, symbol, df_1h, df_4h, now=None):
     plan = plan_at(strategy, symbol, win, i - 1)
     prepared = win.h1(i)
     bar = prepared.iloc[-1]
-    setup, rejected = (strategy.signal(plan, bar) if plan is not None else (None, False))
-    return {"bar_time": str(bar["datetime"]), "bar": bar, "plan": plan, "setup": setup, "rejected": rejected,
-            "next_plan": plan_at(strategy, symbol, win, i, prepared_h1=prepared)}
+    d = decide(strategy, plan, bar)  # same function, same wording as the backtest loop
+    return {"bar_time": d["bar_time"], "bar": bar, "plan": plan, "setup": d["setup"], "rejected": d["rejected"],
+            "decision": d, "next_plan": plan_at(strategy, symbol, win, i, prepared_h1=prepared)}

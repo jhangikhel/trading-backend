@@ -281,10 +281,19 @@ def total_paper_pnl():
 
 
 # ---------------- Decision log ----------------
-def log_decision(symbol, action, reason, details=None):
+def log_decision(symbol, action, reason, details=None, strategy=None, bar_time=None):
+    """strategy: price_action / smc (defaults to details["strategy"]);
+    bar_time: the closed 1H bar decided on (str(bar["datetime"]), UTC) - with
+    symbol + strategy it matches a live decision to the backtest's."""
+    details = details or None
+    if strategy is None and isinstance(details, dict):
+        strategy = details.get("strategy")
+    if bar_time is None and isinstance(details, dict):
+        bar_time = details.get("bar_time")
     with _begin() as conn:
         conn.execute(decisions.insert().values(ts=db.now_utc(), symbol=symbol, action=action,
-                                               reason=reason, details=details or None))
+                                               reason=reason, details=details,
+                                               strategy=strategy, bar_time=None if bar_time is None else str(bar_time)[:40]))
 
 
 def get_recent_decisions(limit=50):

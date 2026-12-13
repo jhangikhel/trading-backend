@@ -147,7 +147,7 @@ def _mark_price(symbol):
     return float(fetch_data.fetch_ticker(symbol)["mark_price"])
 
 
-def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg):
+def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, bar_time=None):
     """Opens a position for a backtest-identical signal at the CURRENT price
     (the signal is confirmed on the closed 1H bar, so live/paper fills at
     market). Returns (action, text) or raises to be logged by the caller."""
@@ -167,7 +167,7 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg):
                          take_profit_2=t2, take_profit_3=t3, strategy=strategy.name)
         text = (f"[{strategy.label}] PAPER {side.upper()} {symbol} @ {price:.4f} {levels} size={size:.6f} "
                 f"(signal level {setup['entry_price']:.4f}; {setup.get('confluence')})")
-        rm.log_decision(symbol, "PAPER_ENTRY", text, {"equity": equity, "equity_source": equity_source,
+        rm.log_decision(symbol, "PAPER_ENTRY", text, {"bar_time": bar_time, "equity": equity, "equity_source": equity_source,
                                                       "risk_amount": risk_amount, "strategy": strategy.name})
         return "paper_entry", text
     creds = cs.load_credentials()
@@ -183,7 +183,7 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg):
     rm.open_position(symbol, side, price, sl, t1, lots, order_ids=order_resp, take_profit_2=t2, take_profit_3=t3,
                      strategy=strategy.name)
     text = f"[{strategy.label}] LIVE {side.upper()} {symbol} @ ~{price:.4f} {levels} lots={lots} split={split_contracts(lots)}"
-    rm.log_decision(symbol, "LIVE_ENTRY", text, {"equity": equity, "equity_source": equity_source,
+    rm.log_decision(symbol, "LIVE_ENTRY", text, {"bar_time": bar_time, "equity": equity, "equity_source": equity_source,
                                                  "risk_amount": risk_amount, "order_ids": order_resp,
                                                  "strategy": strategy.name})
     return "live_entry", text
@@ -238,7 +238,8 @@ def run_cycle():
                     text = (f"Position open ({still.get('strategy') or 'manual'}): stop {still['stop_loss']:g}"
                             f"{' (trailing)' if still.get('trailing_active') else ''}"
                             + (f", next target {nxt:g}" if nxt is not None else ""))
-                    rm.log_decision(symbol, "HOLD", text, {"current_price": price, "targets_hit": still.get("targets_hit")})
+                    rm.log_decision(symbol, "HOLD", text, {"current_price": price, "targets_hit": still.get("targets_hit")},
+                                    strategy=still.get("strategy"))
                     results.append({"symbol": symbol, "action": "hold"})
                     _snapshot(symbol, "HOLD", text, price)
                 continue
@@ -259,25 +260,27 @@ def run_cycle():
                 if not sig["setup"]:
                     why = ("touched the level but failed the confirmation filters" if sig["rejected"]
                            else "no level touch on the closed bar")
-                    rm.log_decision(symbol, "NO_SIGNAL", f"[{strategy.label}] {bar_time}: {why} ({bias}).",
-                                    {"strategy": strategy.name})
+                    rm.log_decision(symbol, "NO_SIGNAL", sig["decision"]["reason"], {"strategy": strategy.name},
+                                    strategy=strategy.name, bar_time=bar_time)
                     results.append({"symbol": symbol, "action": "no_signal", "strategy": strategy.name})
                     _snapshot(symbol, "NO_SIGNAL", f"[{strategy.label}] {why}", float(sig["bar"]["close"]), bias)
                     continue
                 allowed, deny_reason = rm.can_open_new_position(symbol)
                 if not allowed:
-                    rm.log_decision(symbol, "SKIP", f"[{strategy.label}] signal, but {deny_reason}")
+                    rm.log_decision(symbol, "SKIP", f"[{strategy.label}] {bar_time}: signal, but {deny_reason}",
+                                    strategy=strategy.name, bar_time=bar_time)
                     results.append({"symbol": symbol, "action": "skip", "reason": deny_reason})
                     _snapshot(symbol, "SKIP", deny_reason, None, bias)
                     decided = True
                     break
                 try:
-                    action, text = _open_from_setup(symbol, strategy, sig["setup"], mode, equity, equity_source, cfg)
+                    action, text = _open_from_setup(symbol, strategy, sig["setup"], mode, equity, equity_source, cfg,
+                                                    bar_time=bar_time)
                 except DeltaBrokerError as e:
                     action, text = "error", f"Live order failed: {e}"
                     app_logger.log_error("scheduler", f"Live order failed for {symbol}: {e}", {"symbol": symbol})
                 if action in ("skip", "error"):
-                    rm.log_decision(symbol, action.upper(), text, {"strategy": strategy.name})
+                    rm.log_decision(symbol, action.upper(), text, {"strategy": strategy.name}, bar_time=bar_time)
                 results.append({"symbol": symbol, "action": action, "strategy": strategy.name})
                 _snapshot(symbol, action.upper(), text, None, bias)
                 if action in ("paper_entry", "live_entry"):

@@ -84,8 +84,13 @@ def _stop_hit(side, price, stop):
     return price <= stop if side == "buy" else price >= stop
 
 
+# Strategy of the position manage_position() is working on (tags exit decisions).
+_current_strategy = None
+
+
 def _event(symbol, kind, reason, text, pnl, **extra):
-    rm.log_decision(symbol, f"{kind}_{reason}", text, {"pnl": pnl, **extra})
+    rm.log_decision(symbol, f"{kind}_{reason}", text, {"pnl": pnl, **extra},
+                    strategy=extra.get("strategy") or _current_strategy)
     app_logger.log_info("exits", f"{symbol}: {text}")
     return {"symbol": symbol, "action": f"{kind.lower()}_{reason.lower()}", "reason": reason, "pnl": pnl, "text": text}
 
@@ -235,6 +240,8 @@ def _manage_live(pos, broker):
 # ---------------------------------------------------------------- entry points
 def manage_position(pos, price, broker=None):
     """Applies the exit rules to one open position. Returns a list of events."""
+    global _current_strategy
+    _current_strategy = pos.get("strategy") if isinstance(pos, dict) else None
     with _lock:
         pos = rm.get_open_position(pos["symbol"])  # fresh row (other callers may have acted)
         if pos is None:

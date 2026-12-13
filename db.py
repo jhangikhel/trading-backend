@@ -217,6 +217,13 @@ decisions = Table(
     Column("action", String(32), nullable=False),
     Column("reason", Text, nullable=False),
     Column("details", JSONText, nullable=True),
+    # Which strategy decided (price_action / smc; NULL for system rows) and the
+    # closed 1H bar it decided on (bar OPEN time, UTC, as str(bar["datetime"]))
+    # - the key that matches a live decision to the backtest's (symbol,
+    # strategy, bar_time).
+    Column("strategy", String(32), nullable=True),
+    Column("bar_time", String(40), nullable=True),
+    Index("ix_decisions_symbol_bar", "symbol", "bar_time"),
 )
 
 daily_pnl = Table(
@@ -475,6 +482,27 @@ backtest_trades = Table(
     Column("trade_json", JSONText, nullable=False),
     Index("ix_backtest_trades_run_seq", "run_id", "seq"),
 )
+
+# Per-bar decisions of one backtest run (same wording as the live decision
+# log, built by strategy_core.decide), for the Backtest page's decision log
+# and the live-vs-backtest comparison.
+backtest_decisions = Table(
+    "backtest_decisions", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("run_id", String(80), ForeignKey("backtest_runs.run_id", ondelete="CASCADE"), nullable=False),
+    Column("seq", Integer, nullable=False),
+    Column("ts", UtcDateTime, nullable=False),          # the bar's open time
+    Column("bar_time", String(40), nullable=False),     # same, as the live key string
+    Column("symbol", String(20), nullable=False),
+    Column("strategy", String(32), nullable=False),
+    Column("action", String(32), nullable=False),
+    Column("side", String(8), nullable=True),
+    Column("price", Money, nullable=True),
+    Column("reason", Text, nullable=False),
+    Index("ix_backtest_decisions_run_ts", "run_id", "ts"),
+    Index("ix_backtest_decisions_run_key", "run_id", "symbol", "bar_time"),
+)
+
 
 backtest_equity_points = Table(
     "backtest_equity_points", metadata,

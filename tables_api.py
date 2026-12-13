@@ -22,6 +22,7 @@ the only ones accepted.
 All times are stored in UTC and returned as ISO-8601 with an offset; the
 frontend shows them in IST. Date filters without an offset are read as IST.
 """
+import re
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -33,7 +34,7 @@ import listing
 import price_triggers as pt
 import risk_manager as rm
 import trading_scheduler as ts
-from db import app_logs, backtest_runs, backtest_trades, decisions, price_triggers, trades
+from db import app_logs, backtest_decisions, backtest_runs, backtest_trades, decisions, price_triggers, trades
 from listing import IST, Col, GridParams, grid_params, query_list, query_table, time_range_bar
 
 router = APIRouter(tags=["tables"])
@@ -105,16 +106,45 @@ DECISION_COLUMNS = {
     "id": Col(decisions.c.id, "number"),
     "ts": Col(decisions.c.ts, "time"),
     "symbol": Col(decisions.c.symbol),
+    "strategy": Col(decisions.c.strategy),
     "action": Col(decisions.c.action),
+    "bar_time": Col(decisions.c.bar_time),
     "reason": Col(decisions.c.reason),
 }
+
+# Legacy rows (before decisions.strategy existed) only carry the strategy as a
+# "[label] ..." prefix of the reason; the strategy filter matches those too.
+STRATEGY_LABELS = {"price_action": "Price Action (MTF-TASR)", "smc": "Smart Money Concepts (OB + FVG)"}
+
+
+def _strategy_filter(column, reason_column):
+    def cond(v):
+        label = STRATEGY_LABELS.get(v)
+        legacy = (column.is_(None) & reason_column.like(f"[{label}]%")) if label else None
+        return or_(column == v, legacy) if legacy is not None else column == v
+    return cond
 
 
 @router.get("/trading/decisions/page", summary="Decision log (paged, sorted, filtered on the server)")
 def decisions_page(p: GridParams = Depends(grid_params)):
-    bar = {"symbol": _eq(decisions.c.symbol), "action": _eq(decisions.c.action), **time_range_bar(decisions.c.ts)}
+    bar = {"symbol": _eq(decisions.c.symbol), "action": _eq(decisions.c.action),
+           "strategy": _strategy_filter(decisions.c.strategy, decisions.c.reason), **time_range_bar(decisions.c.ts)}
     return query_table(decisions, p, DECISION_COLUMNS, search=("reason", "symbol", "action"), bar=bar,
-                       default_sort="id", row=_iso_row("ts"))
+                       default_sort="id", row=_decision_row)
+
+
+def _decision_row(r):
+    d = dict(r._mapping)
+    d["ts"] = db.iso(d["ts"])
+    d["strategy"] = d.get("strategy") or _legacy_strategy(d.get("reason"))
+    return d
+
+
+def _legacy_strategy(reason):
+    for name, label in STRATEGY_LABELS.items():
+        if reason and reason.startswith(f"[{label}]"):
+            return name
+    return None
 
 
 @router.get("/trading/decisions/facets", summary="Distinct symbols and actions in the decision log (for filters)")
@@ -122,7 +152,8 @@ def decisions_facets():
     with db.begin() as conn:
         symbols = conn.execute(select(decisions.c.symbol).distinct().order_by(decisions.c.symbol)).scalars().all()
         actions = conn.execute(select(decisions.c.action).distinct().order_by(decisions.c.action)).scalars().all()
-    return {"symbol": symbols, "action": actions}
+    return {"symbol": symbols, "action": actions,
+            "strategy": [{"value": k, "label": v} for k, v in STRATEGY_LABELS.items()]}
 
 
 # ---------------------------------------------------------------- open positions
@@ -399,3 +430,176 @@ def pnl_periods(period: str = Query("week", pattern="^(week|month)$"),
             b["wins"] += 1 if (r.pnl or 0) > 0 else 0
     return {"period": period, "mode": mode, "buckets": buckets,
             "total": sum(b["pnl"] for b in buckets), "trades": sum(b["trades"] for b in buckets)}
+
+
+# ---------------------------------------------------------------- backtest decision log
+BT_DECISION_COLUMNS = {
+    "seq": Col(backtest_decisions.c.seq, "number"),
+    "ts": Col(backtest_decisions.c.ts, "time"),
+    "symbol": Col(backtest_decisions.c.symbol),
+    "strategy": Col(backtest_decisions.c.strategy),
+    "action": Col(backtest_decisions.c.action),
+    "side": Col(backtest_decisions.c.side),
+    "price": Col(backtest_decisions.c.price, "number"),
+    "bar_time": Col(backtest_decisions.c.bar_time),
+    "reason": Col(backtest_decisions.c.reason),
+}
+
+
+@router.get("/backtest/runs/{run_id}/decisions", summary="Per-bar decision log of one backtest run (paged)")
+def backtest_decisions_page(run_id: str, p: GridParams = Depends(grid_params)):
+    _run_summary(run_id)
+    t = backtest_decisions
+    bar = {"symbol": _eq(t.c.symbol), "action": _eq(t.c.action), "strategy": _eq(t.c.strategy),
+           **time_range_bar(t.c.ts)}
+    return query_table(t, p, BT_DECISION_COLUMNS, search=("reason", "symbol", "action"), bar=bar, default_sort="seq",
+                       base_where=t.c.run_id == run_id, row=_iso_row("ts"))
+
+
+@router.get("/backtest/runs/{run_id}/decisions/facets", summary="Distinct symbols/actions/strategies of a run's decisions")
+def backtest_decisions_facets(run_id: str):
+    t = backtest_decisions
+    with db.begin() as conn:
+        out = {f: conn.execute(select(getattr(t.c, f)).where(t.c.run_id == run_id).distinct()
+                               .order_by(getattr(t.c, f))).scalars().all() for f in ("symbol", "action", "strategy")}
+    out["strategy"] = [{"value": v, "label": STRATEGY_LABELS.get(v, v)} for v in out["strategy"]]
+    return out
+
+
+# ---------------------------------------------------------------- live vs backtest
+_BAR_RE = re.compile(r"^\[[^\]]+\] (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}):")
+_PRICE_RE = re.compile(r"@ ~?([\d.]+)")
+
+COMPARE_KINDS = {"symbol": "text", "strategy": "text", "bar_time": "time", "status": "text",
+                 "backtest_kind": "text", "live_kind": "text", "backtest_price": "number", "live_price": "number"}
+
+STATUS_TEXT = {
+    "match": "Same decision",
+    "mismatch": "Different decision",
+    "explained": "Different, explained",
+    "backtest_only": "Not evaluated live",
+    "live_only": "Live only",
+}
+
+
+def _bt_kind(action, reason):
+    if action == "ENTRY":
+        return "entry"
+    if action == "NO_SIGNAL":
+        return "filtered" if "failed the confirmation filters" in (reason or "") else "no_touch"
+    return None
+
+
+def _live_kind(action, reason):
+    if action in ("PAPER_ENTRY", "LIVE_ENTRY"):
+        return "entry"
+    if action == "NO_SIGNAL":
+        return "filtered" if "failed the confirmation filters" in (reason or "") else "no_touch"
+    if action in ("SKIP", "ERROR"):
+        return "skip"
+    return None
+
+
+def _compare_rows(run_id):
+    """Backtest vs live decisions of one run's window, keyed by (symbol,
+    strategy, bar_time) - the closed 1H bar's open time, UTC."""
+    summary = _run_summary(run_id)
+    t = backtest_decisions
+    with db.begin() as conn:
+        bt = conn.execute(select(t.c.symbol, t.c.strategy, t.c.bar_time, t.c.action, t.c.side, t.c.price, t.c.reason)
+                          .where(t.c.run_id == run_id, t.c.action.in_(("ENTRY", "NO_SIGNAL")))).all()
+        trade_rows = conn.execute(select(backtest_trades.c.symbol, backtest_trades.c.entry_time, backtest_trades.c.exit_time)
+                                  .where(backtest_trades.c.run_id == run_id)).all()
+    strategies = {r.strategy for r in bt} or {summary.get("strategy") or "price_action"}
+    start = listing.parse_time(summary["from_date"])
+    end = listing.parse_time(summary["to_date"]) + timedelta(days=1, hours=2)  # decisions land up to ~10 min after a bar
+    with db.begin() as conn:
+        live = conn.execute(select(decisions.c.ts, decisions.c.symbol, decisions.c.strategy, decisions.c.bar_time,
+                                   decisions.c.action, decisions.c.reason)
+                            .where(decisions.c.ts >= start, decisions.c.ts <= end,
+                                   decisions.c.action.in_(("NO_SIGNAL", "PAPER_ENTRY", "LIVE_ENTRY", "SKIP", "ERROR")))).all()
+
+    rows = {}
+    for r in bt:
+        key = (r.symbol, r.strategy, r.bar_time)
+        rows[key] = {"symbol": r.symbol, "strategy": r.strategy, "bar_time": r.bar_time,
+                     "backtest_kind": _bt_kind(r.action, r.reason), "backtest_side": r.side, "backtest_price": r.price,
+                     "backtest_reason": r.reason, "live_kind": None, "live_price": None, "live_reason": None,
+                     "live_action": None, "live_ts": None}
+    for r in live:
+        strategy = r.strategy or _legacy_strategy(r.reason)
+        if strategy not in strategies:
+            continue
+        bar_time = r.bar_time
+        if not bar_time:
+            m = _BAR_RE.match(r.reason or "")
+            bar_time = m.group(1) if m else None
+        if not bar_time:
+            continue
+        kind = _live_kind(r.action, r.reason)
+        if kind is None:
+            continue
+        key = (r.symbol, strategy, bar_time)
+        row = rows.setdefault(key, {"symbol": r.symbol, "strategy": strategy, "bar_time": bar_time,
+                                    "backtest_kind": None, "backtest_side": None, "backtest_price": None,
+                                    "backtest_reason": None})
+        m = _PRICE_RE.search(r.reason or "") if kind == "entry" else None
+        row.update(live_kind=kind, live_action=r.action, live_reason=r.reason, live_ts=db.iso(r.ts),
+                   live_price=float(m.group(1)) if m else None)
+
+    # Bars the backtest spent inside a trade (it doesn't evaluate entries then).
+    in_trade = {}
+    for tr in trade_rows:
+        if tr.entry_time:
+            in_trade.setdefault(tr.symbol, []).append((tr.entry_time, tr.exit_time or "9999"))
+
+    out = []
+    for row in rows.values():
+        b, l = row["backtest_kind"], row.get("live_kind")
+        note = None
+        if b and l:
+            if b == l:
+                status = "match"
+                if b == "entry":
+                    note = "Both entered; live fills at market, so its price can differ from the entry level."
+            elif l == "skip" and b == "entry":
+                status, note = "explained", "Live had the same signal but skipped it (risk gate or price already past SL/T1)."
+            else:
+                status = "mismatch"
+                note = "Different outcome on the same closed bar - check the candle data both used."
+        elif b:
+            status = "backtest_only"
+            note = ("Live didn't evaluate this bar: scheduler stopped, a position was already open on the symbol, "
+                    "or the other strategy entered first.")
+        else:
+            busy = any(e <= row["bar_time"] < x for e, x in in_trade.get(row["symbol"], []))
+            if busy:
+                status, note = "explained", "The backtest was in a trade on this bar, so it didn't look for entries."
+            else:
+                status, note = "live_only", "Live decided on a bar the backtest didn't evaluate."
+        row.update(status=status, status_text=STATUS_TEXT[status], note=note,
+                   id=f"{row['symbol']}|{row['strategy']}|{row['bar_time']}")
+        out.append(row)
+    return out
+
+
+@router.get("/backtest/runs/{run_id}/compare", summary="Live vs backtest decisions for a run's window (paged)")
+def backtest_compare(run_id: str, p: GridParams = Depends(grid_params)):
+    rows = _compare_rows(run_id)
+    bar = {
+        "status": lambda i, v: i["status"] == v,
+        "symbol": lambda i, v: i["symbol"] == v,
+        "strategy": lambda i, v: i["strategy"] == v,
+        "kind": lambda i, v: v in (i.get("backtest_kind"), i.get("live_kind")),
+        "from": lambda i, v: listing.parse_time(i["bar_time"]) >= listing.parse_time(v),
+        "to": lambda i, v: listing.parse_time(i["bar_time"]) <= listing.parse_time(v),
+    }
+    page = query_list(rows, p, COMPARE_KINDS, search=("symbol", "backtest_reason", "live_reason"), bar=bar,
+                      default_sort="bar_time")
+    counts = {k: 0 for k in STATUS_TEXT}
+    for r in rows:
+        counts[r["status"]] += 1
+    page["counts"] = counts
+    page["live_evaluated"] = sum(1 for r in rows if r.get("live_kind"))
+    page["backtest_evaluated"] = sum(1 for r in rows if r["backtest_kind"])
+    return page

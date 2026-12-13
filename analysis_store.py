@@ -27,7 +27,7 @@ from sqlalchemy import func, select
 
 import db
 from db import (
-    backtest_equity_points, backtest_runs, backtest_trades, iron_condors, market_tickers,
+    backtest_decisions, backtest_equity_points, backtest_runs, backtest_trades, iron_condors, market_tickers,
     option_chain_snapshots, options_plans, options_summaries, trade_plans,
 )
 
@@ -209,7 +209,7 @@ def load_today_chain():
 
 
 # ---------------------------------------------------------------- backtests
-def save_backtest(summary, trades, equity_curve):
+def save_backtest(summary, trades, equity_curve, decisions=None):
     summary_n = _normalize(summary)
     trades_n = _normalize(trades)
     curve_n = _normalize(equity_curve)
@@ -218,6 +218,7 @@ def save_backtest(summary, trades, equity_curve):
         conn.execute(backtest_runs.delete().where(backtest_runs.c.run_id == run_id))
         conn.execute(backtest_trades.delete().where(backtest_trades.c.run_id == run_id))
         conn.execute(backtest_equity_points.delete().where(backtest_equity_points.c.run_id == run_id))
+        conn.execute(backtest_decisions.delete().where(backtest_decisions.c.run_id == run_id))
         conn.execute(backtest_runs.insert().values(
             run_id=run_id, from_date=str(summary_n.get("from_date")), to_date=str(summary_n.get("to_date")),
             total_trades=summary_n.get("total_trades"), win_rate_pct=db.num(summary_n.get("win_rate_pct")),
@@ -232,6 +233,13 @@ def save_backtest(summary, trades, equity_curve):
                 "exit_reason": None if t.get("exit_reason") is None else str(t["exit_reason"])[:16],
                 "pnl": db.num(t.get("pnl")), "trade_json": t,
             } for i, t in enumerate(trades_n)])
+        if decisions:
+            # Per-bar decision log of the run (strategy_core.decide wording).
+            conn.execute(backtest_decisions.insert(), [{
+                "run_id": run_id, "seq": i, "ts": d["bar_time"], "bar_time": str(d["bar_time"])[:40],
+                "symbol": d["symbol"], "strategy": d["strategy"], "action": str(d["action"])[:32],
+                "side": d.get("side"), "price": db.num(d.get("price")), "reason": d["reason"],
+            } for i, d in enumerate(decisions)])
         if curve_n:
             conn.execute(backtest_equity_points.insert(), [{
                 "run_id": run_id, "seq": i, "point_time": None if p.get("time") is None else str(p["time"])[:40],
@@ -242,6 +250,7 @@ def save_backtest(summary, trades, equity_curve):
         if old:
             conn.execute(backtest_trades.delete().where(backtest_trades.c.run_id.in_(old)))
             conn.execute(backtest_equity_points.delete().where(backtest_equity_points.c.run_id.in_(old)))
+            conn.execute(backtest_decisions.delete().where(backtest_decisions.c.run_id.in_(old)))
             conn.execute(backtest_runs.delete().where(backtest_runs.c.run_id.in_(old)))
     return run_id
 

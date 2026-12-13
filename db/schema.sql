@@ -58,10 +58,13 @@ CREATE TABLE IF NOT EXISTS decisions (
 	action VARCHAR(32) NOT NULL, 
 	reason TEXT NOT NULL, 
 	details LONGTEXT, 
+	strategy VARCHAR(32), 
+	bar_time VARCHAR(40), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE INDEX ix_decisions_symbol ON decisions (symbol);
+CREATE INDEX ix_decisions_symbol_bar ON decisions (symbol, bar_time);
 CREATE INDEX ix_decisions_ts ON decisions (ts);
 
 CREATE TABLE IF NOT EXISTS iron_condors (
@@ -330,6 +333,25 @@ CREATE TABLE IF NOT EXISTS users (
 	CONSTRAINT ck_users_role CHECK (role IN ('admin', 'viewer')), 
 	UNIQUE (username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS backtest_decisions (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	run_id VARCHAR(80) NOT NULL, 
+	seq INTEGER NOT NULL, 
+	ts DATETIME(6) NOT NULL, 
+	bar_time VARCHAR(40) NOT NULL, 
+	symbol VARCHAR(20) NOT NULL, 
+	strategy VARCHAR(32) NOT NULL, 
+	action VARCHAR(32) NOT NULL, 
+	side VARCHAR(8), 
+	price FLOAT(53), 
+	reason TEXT NOT NULL, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(run_id) REFERENCES backtest_runs (run_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_backtest_decisions_run_key ON backtest_decisions (run_id, symbol, bar_time);
+CREATE INDEX ix_backtest_decisions_run_ts ON backtest_decisions (run_id, ts);
 
 CREATE TABLE IF NOT EXISTS backtest_equity_points (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
