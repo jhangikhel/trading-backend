@@ -145,6 +145,31 @@ CREATE TABLE IF NOT EXISTS positions (
 	PRIMARY KEY (symbol)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS price_triggers (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	symbol VARCHAR(20) NOT NULL, 
+	direction VARCHAR(5) NOT NULL, 
+	trigger_price FLOAT(53) NOT NULL, 
+	side VARCHAR(4) NOT NULL, 
+	stop_loss FLOAT(53) NOT NULL, 
+	take_profit FLOAT(53) NOT NULL, 
+	mode VARCHAR(10) NOT NULL, 
+	note VARCHAR(200), 
+	status VARCHAR(12) NOT NULL DEFAULT 'active', 
+	created_at DATETIME(6) NOT NULL, 
+	created_by VARCHAR(64), 
+	price_at_creation FLOAT(53), 
+	triggered_at DATETIME(6), 
+	fired_price FLOAT(53), 
+	result TEXT, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_price_triggers_direction CHECK (direction IN ('above', 'below')), 
+	CONSTRAINT ck_price_triggers_side CHECK (side IN ('buy', 'sell')), 
+	CONSTRAINT ck_price_triggers_status CHECK (status IN ('active', 'executing', 'triggered', 'failed', 'cancelled'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_price_triggers_status ON price_triggers (status);
+
 CREATE TABLE IF NOT EXISTS risk_config (
 	config_key VARCHAR(64) NOT NULL, 
 	config_value LONGTEXT NOT NULL, 

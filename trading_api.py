@@ -17,13 +17,14 @@ SAFETY NOTES:
 """
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 import credential_store as cs
 import fetch_data
 import risk_manager as rm
 import trading_scheduler as ts
+import price_triggers as pt
 import app_logger
 from delta_broker import DeltaBroker, DeltaBrokerError
 
@@ -42,6 +43,16 @@ class CredentialsIn(BaseModel):
 class ModeIn(BaseModel):
     mode: str = Field(..., description="'paper' or 'live'")
     confirmation_phrase: str = Field("", description=f"Required exact phrase to switch to live: \"{LIVE_CONFIRMATION_PHRASE}\"")
+
+
+class TriggerIn(BaseModel):
+    symbol: str = Field(..., description="One of the traded symbols, e.g. BTCUSD")
+    condition: str = Field(..., description="'above' or 'below'")
+    trigger_price: float = Field(..., gt=0)
+    side: str = Field(..., description="'buy' or 'sell' - executed as a market order when the condition is met")
+    stop_loss: float = Field(..., gt=0)
+    take_profit: float = Field(..., gt=0)
+    note: str | None = Field(None, max_length=200)
 
 
 class ConfigIn(BaseModel):
@@ -196,6 +207,7 @@ def decisions(limit: int = 50):
 @router.post("/kill-switch", summary="EMERGENCY STOP: halts the scheduler and flattens every open position immediately")
 def kill_switch():
     ts.stop_scheduler()
+    cancelled_triggers = pt.cancel_all_active()
     mode = rm.get_mode()
     closed = []
     errors = []
@@ -228,6 +240,40 @@ def kill_switch():
         except Exception as e:
             errors.append({"symbol": symbol, "error": str(e)})
 
-    rm.log_decision("SYSTEM", "KILL_SWITCH", f"Emergency stop triggered. Closed: {closed}. Errors: {errors}")
+    rm.log_decision("SYSTEM", "KILL_SWITCH", f"Emergency stop triggered. Closed: {closed}. Errors: {errors}. "
+                    f"Price triggers cancelled: {cancelled_triggers}")
     app_logger.log_warning("kill_switch", "Emergency stop triggered", {"closed": closed, "errors": errors})
-    return {"scheduler_stopped": True, "closed_positions": closed, "errors": errors}
+    return {"scheduler_stopped": True, "closed_positions": closed, "errors": errors,
+            "cancelled_triggers": cancelled_triggers}
+
+
+# ---------------- Price triggers ----------------
+@router.get("/prices", summary="Current mark price of every traded symbol")
+def prices():
+    return {"prices": pt.cached_mark_prices(), "ts": datetime.now(timezone.utc).isoformat()}
+
+
+@router.get("/triggers", summary="Price triggers (active first) plus the trigger monitor's status")
+def list_triggers(limit: int = 200):
+    return {"items": pt.list_triggers(limit), "monitor": pt.monitor_status(), "mode": rm.get_mode()}
+
+
+@router.post("/triggers", summary="Create a price trigger: when SYMBOL goes above/below PRICE, buy/sell at market")
+def create_trigger(body: TriggerIn, request: Request):
+    try:
+        return pt.create_trigger(body.symbol, body.condition, body.trigger_price, body.side,
+                                 body.stop_loss, body.take_profit, body.note,
+                                 created_by=(getattr(request.state, "user", None) or {}).get("username"))
+    except pt.TriggerError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.delete("/triggers/{trigger_id}", summary="Cancel an active price trigger")
+def cancel_trigger(trigger_id: int):
+    try:
+        t = pt.cancel_trigger(trigger_id)
+    except pt.TriggerError as e:
+        raise HTTPException(409, str(e)) from e
+    if t is None:
+        raise HTTPException(404, f"Trigger #{trigger_id} not found")
+    return t

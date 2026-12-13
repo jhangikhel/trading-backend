@@ -34,6 +34,7 @@ import backtest
 import build_backtest_pdf
 import news
 import trading_scheduler
+import price_triggers
 from trading_api import router as trading_router
 
 MAX_BACKTEST_DAYS = 180  # guard rail against accidentally huge/slow requests
@@ -231,6 +232,10 @@ def _resume_trading_scheduler():
     if not db.DATABASE_URL:
         app_logger.log_warning("database", "DATABASE_URL is not set - using local SQLite (development only).")
     trading_scheduler.restore_scheduler_if_needed()
+    # Price triggers ("if price goes above/below X, buy/sell") are watched
+    # whenever the API is up, independent of the strategy scheduler.
+    price_triggers.recover_interrupted()
+    price_triggers.ensure_monitor_running()
 
 
 @app.get("/", include_in_schema=False)

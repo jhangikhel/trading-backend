@@ -5,7 +5,7 @@ Single source of truth for the schema of every persisted table:
 
   auth        users
   trading     risk_config, trading_mode, positions, trades, decisions,
-              daily_pnl, scheduler_state, broker_credentials
+              daily_pnl, scheduler_state, broker_credentials, price_triggers
   logging     app_logs
   analysis    market_tickers, trade_plans, options_plans, options_summaries,
               iron_condors, option_chain_snapshots
@@ -228,6 +228,31 @@ broker_credentials = Table(
     Column("updated_at", UtcDateTime, nullable=False, default=now_utc, onupdate=now_utc),
     CheckConstraint("id = 1", name="ck_broker_credentials_singleton"),
     CheckConstraint("environment IN ('testnet', 'production')", name="ck_broker_credentials_env"),
+)
+
+# "When SYMBOL goes above/below PRICE, buy/sell" rules (price_triggers.py).
+price_triggers = Table(
+    "price_triggers", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("symbol", String(20), nullable=False),
+    Column("direction", String(5), nullable=False),  # API field "condition" (a MySQL reserved word)
+    Column("trigger_price", Money, nullable=False),
+    Column("side", String(4), nullable=False),
+    Column("stop_loss", Money, nullable=False),
+    Column("take_profit", Money, nullable=False),
+    Column("mode", String(10), nullable=False),  # paper/live at creation; only fires in that mode
+    Column("note", String(200), nullable=True),
+    Column("status", String(12), nullable=False, server_default="active", index=True),
+    Column("created_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("created_by", String(64), nullable=True),
+    Column("price_at_creation", Money, nullable=True),
+    Column("triggered_at", UtcDateTime, nullable=True),
+    Column("fired_price", Money, nullable=True),
+    Column("result", Text, nullable=True),
+    CheckConstraint("direction IN ('above', 'below')", name="ck_price_triggers_direction"),
+    CheckConstraint("side IN ('buy', 'sell')", name="ck_price_triggers_side"),
+    CheckConstraint("status IN ('active', 'executing', 'triggered', 'failed', 'cancelled')",
+                    name="ck_price_triggers_status"),
 )
 
 # ---------------------------------------------------------------- logging

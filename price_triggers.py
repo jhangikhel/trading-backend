@@ -1,0 +1,398 @@
+"""
+Price Triggers ("if price goes above/below X, then buy/sell")
+================================================================
+User-defined conditional market orders, managed from the dashboard's
+Price Triggers page:
+
+    When <SYMBOL> price goes <above|below> <trigger_price>
+    -> <BUY|SELL> at market, with a mandatory stop-loss and take-profit.
+
+A background monitor (its own APScheduler job, independent of the 10-minute
+strategy scheduler) checks the Delta Exchange mark price of every symbol
+that has an active trigger every CHECK_SECONDS. When a condition is met the
+trigger fires exactly once.
+
+SAFETY - a trigger goes through the SAME gates as the automated strategy:
+  - risk_manager.can_open_new_position(): one position per symbol, the max
+    concurrent positions cap, and the daily loss circuit breaker.
+  - Position size is risk-based (risk_per_trade_pct of current equity over
+    the stop distance), exactly like the strategy - never an arbitrary size.
+  - Live entries use DeltaBroker.place_bracket_entry(), so the stop-loss is
+    placed on the exchange immediately (and the entry is unwound if that
+    fails).
+  - Each trigger remembers the mode (paper/live) it was created in. If the
+    mode has changed by the time it fires, it does NOT execute - a trigger
+    made while paper trading can never place a real-money order.
+  - A trigger whose condition is already true at creation is rejected, so a
+    typo can't fire an instant market order.
+  - A trigger that cannot execute when it fires (blocked by a gate, price
+    already past its stop-loss/take-profit, broker error) is marked FAILED,
+    never retried later at a different price.
+  - The kill switch cancels every active trigger (cancel_all_active()).
+
+Positions opened by a trigger are tagged order_ids.source = "price_trigger".
+While the strategy scheduler is stopped nothing else watches paper SL/TP, so
+the monitor also closes those positions when their SL/TP is crossed (the
+same local bookkeeping run_cycle() does; live positions are additionally
+protected by their bracket orders resting on the exchange).
+"""
+import json
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+
+from sqlalchemy import case, select
+
+import app_logger
+import db
+from db import price_triggers as pt_table
+import credential_store as cs
+import fetch_data
+import risk_manager as rm
+import trading_scheduler as ts
+from delta_broker import DeltaBroker, DeltaBrokerError
+
+CHECK_SECONDS = 15
+SYMBOLS = list(fetch_data.ASSETS.keys())
+CONDITIONS = ("above", "below")
+SIDES = ("buy", "sell")
+SOURCE_TAG = "price_trigger"
+
+_monitor = None
+_last_check = {"ts": None, "ok": None, "error": None}
+_exec_lock = threading.Lock()  # serializes firing so two triggers can't race the position gates
+
+
+class TriggerError(ValueError):
+    """Invalid trigger request - the API returns its message as a 400."""
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def recover_interrupted():
+    """A crash mid-execution would leave a row in 'executing' forever;
+    surface it instead of silently dropping it (the positions table is the
+    truth about what actually opened). Called once at API startup."""
+    with db.begin() as conn:
+        conn.execute(pt_table.update().where(pt_table.c.status == "executing").values(
+            status="failed", result="Interrupted by a server restart while executing - check open positions."))
+
+
+# ---------------- Prices ----------------
+def mark_price(symbol):
+    return float(fetch_data.fetch_ticker(symbol)["mark_price"])
+
+
+def mark_prices(symbols=None):
+    """{symbol: price or None} fetched in parallel (one public ticker call each)."""
+    symbols = list(symbols or SYMBOLS)
+
+    def one(sym):
+        try:
+            return sym, mark_price(sym)
+        except Exception:
+            return sym, None
+
+    with ThreadPoolExecutor(max_workers=max(1, len(symbols))) as pool:
+        return dict(pool.map(one, symbols))
+
+
+_price_cache = {"at": 0.0, "prices": {}}
+_price_cache_lock = threading.Lock()
+PRICE_CACHE_SECONDS = 3
+
+
+def cached_mark_prices():
+    """All symbols' prices for the dashboard, reused for a few seconds so
+    several open dashboards don't each hit the exchange on every poll. The
+    monitor itself always uses fresh prices (mark_prices)."""
+    with _price_cache_lock:
+        if time.monotonic() - _price_cache["at"] < PRICE_CACHE_SECONDS:
+            return dict(_price_cache["prices"])
+        prices = mark_prices()
+        _price_cache.update(at=time.monotonic(), prices=prices)
+        return dict(prices)
+
+
+# ---------------- CRUD ----------------
+def _row(r):
+    """DB row -> API dict ("direction" column is exposed as "condition")."""
+    if r is None:
+        return None
+    d = dict(r._mapping)
+    d["condition"] = d.pop("direction")
+    for k in ("created_at", "triggered_at"):
+        d[k] = db.iso(d[k])
+    return d
+
+
+def get_trigger(trigger_id):
+    with db.begin() as conn:
+        return _row(conn.execute(select(pt_table).where(pt_table.c.id == trigger_id)).first())
+
+
+def list_triggers(limit=200):
+    """Active triggers first, then the most recent finished ones."""
+    order = case((pt_table.c.status == "active", 0), (pt_table.c.status == "executing", 1), else_=2)
+    with db.begin() as conn:
+        rows = conn.execute(select(pt_table).order_by(order, pt_table.c.id.desc()).limit(limit)).all()
+    return [_row(r) for r in rows]
+
+
+def _active_triggers():
+    with db.begin() as conn:
+        rows = conn.execute(select(pt_table).where(pt_table.c.status == "active").order_by(pt_table.c.id)).all()
+    return [_row(r) for r in rows]
+
+
+def validate_levels(side, entry, stop_loss, take_profit):
+    """Returns an error message, or None if SL/TP are on the correct sides."""
+    if side == "buy" and not (stop_loss < entry < take_profit):
+        return f"For a BUY, stop-loss must be below {entry:g} and take-profit above it."
+    if side == "sell" and not (take_profit < entry < stop_loss):
+        return f"For a SELL, stop-loss must be above {entry:g} and take-profit below it."
+    return None
+
+
+def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profit, note=None, created_by=None):
+    symbol = (symbol or "").upper()
+    if symbol not in SYMBOLS:
+        raise TriggerError(f"symbol must be one of {SYMBOLS}")
+    if condition not in CONDITIONS:
+        raise TriggerError("condition must be 'above' or 'below'")
+    if side not in SIDES:
+        raise TriggerError("side must be 'buy' or 'sell'")
+    for name, v in (("trigger_price", trigger_price), ("stop_loss", stop_loss), ("take_profit", take_profit)):
+        if v is None or v <= 0:
+            raise TriggerError(f"{name} must be a positive number")
+    err = validate_levels(side, trigger_price, stop_loss, take_profit)
+    if err:
+        raise TriggerError(err)
+
+    try:
+        current = mark_price(symbol)
+    except Exception as e:
+        raise TriggerError(f"Could not read the current {symbol} price to validate the trigger: {e}") from e
+    if condition == "above" and current >= trigger_price:
+        raise TriggerError(f"{symbol} is already above {trigger_price:g} (now {current:g}) - it would fire immediately.")
+    if condition == "below" and current <= trigger_price:
+        raise TriggerError(f"{symbol} is already below {trigger_price:g} (now {current:g}) - it would fire immediately.")
+
+    mode = rm.get_mode()
+    with db.begin() as conn:
+        trigger_id = conn.execute(pt_table.insert().values(
+            symbol=symbol, direction=condition, trigger_price=trigger_price, side=side,
+            stop_loss=stop_loss, take_profit=take_profit, mode=mode,
+            note=(note or "").strip()[:200] or None, status="active", created_at=db.now_utc(),
+            created_by=created_by, price_at_creation=current,
+        )).inserted_primary_key[0]
+
+    desc = _describe(get_trigger(trigger_id))
+    rm.log_decision(symbol, "TRIGGER_CREATED", desc, {"trigger_id": trigger_id, "mode": mode})
+    app_logger.log_info("price_triggers", f"Trigger #{trigger_id} created: {desc}")
+    ensure_monitor_running()
+    return get_trigger(trigger_id)
+
+
+def cancel_trigger(trigger_id):
+    """Cancels an active trigger. Returns the row, or None if it doesn't exist.
+    Raises TriggerError if it is no longer active."""
+    t = get_trigger(trigger_id)
+    if not t:
+        return None
+    with db.begin() as conn:
+        done = conn.execute(pt_table.update()
+                            .where(pt_table.c.id == trigger_id, pt_table.c.status == "active")
+                            .values(status="cancelled", result=f"Cancelled at {_now()}")).rowcount
+    if not done:
+        raise TriggerError(f"Trigger #{trigger_id} is already {t['status']} and can't be cancelled.")
+    rm.log_decision(t["symbol"], "TRIGGER_CANCELLED", f"Trigger #{trigger_id} cancelled", {"trigger_id": trigger_id})
+    return get_trigger(trigger_id)
+
+
+def cancel_all_active(reason="Cancelled by kill switch"):
+    with db.begin() as conn:
+        return conn.execute(pt_table.update().where(pt_table.c.status == "active")
+                            .values(status="cancelled", result=reason)).rowcount
+
+
+def _describe(t):
+    return (f"#{t['id']} when {t['symbol']} goes {t['condition']} {t['trigger_price']:g} -> "
+            f"{t['side'].upper()} (SL {t['stop_loss']:g}, TP {t['take_profit']:g}, {t['mode']} mode)")
+
+
+def _finish(trigger_id, status, result, fired_price):
+    with db.begin() as conn:
+        conn.execute(pt_table.update().where(pt_table.c.id == trigger_id).values(
+            status=status, result=result, triggered_at=db.now_utc(), fired_price=fired_price))
+
+
+def _claim(trigger_id):
+    """active -> executing, atomically; False if something else got there first."""
+    with db.begin() as conn:
+        done = conn.execute(pt_table.update()
+                            .where(pt_table.c.id == trigger_id, pt_table.c.status == "active")
+                            .values(status="executing")).rowcount
+    return done == 1
+
+
+# ---------------- Execution ----------------
+def _execute(t, price):
+    """Opens the position for a fired trigger. Returns (status, result_text)."""
+    symbol, side = t["symbol"], t["side"]
+    sl, tp = t["stop_loss"], t["take_profit"]
+
+    mode = rm.get_mode()
+    if mode != t["mode"]:
+        return "failed", (f"Not executed: trigger was created in {t['mode']} mode but the system is now in "
+                          f"{mode} mode. Create a new trigger if you still want this trade.")
+
+    allowed, deny_reason = rm.can_open_new_position(symbol)
+    if not allowed:
+        return "failed", f"Not executed: {deny_reason}"
+
+    # The market can move past the trigger between checks; the order fills at
+    # market, so the SL/TP must still be on the right side of the actual price.
+    level_err = validate_levels(side, price, sl, tp)
+    if level_err:
+        return "failed", f"Not executed: price {price:g} is already past the stop-loss/take-profit. {level_err}"
+
+    cfg = rm.get_config()
+    rm.ensure_today_row(cfg["paper_starting_equity"])
+    equity, equity_source = ts._current_equity()
+    size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], price, sl)
+    tags = {"source": SOURCE_TAG, "trigger_id": t["id"]}
+
+    if mode == "paper":
+        rm.open_position(symbol, side, price, sl, tp, size, order_ids={"paper": True, **tags})
+        text = (f"PAPER {side.upper()} {symbol} @ {price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
+                f"SL={sl:g} TP={tp:g} size={size:.6f} risk=${risk_amount:.2f}")
+        rm.log_decision(symbol, "TRIGGER_ENTRY", text,
+                        {"trigger_id": t["id"], "equity": equity, "equity_source": equity_source,
+                         "risk_amount": risk_amount, "mode": mode})
+        return "triggered", text
+
+    creds = cs.load_credentials()
+    if not creds:
+        return "failed", "Not executed: mode is 'live' but no credentials are configured."
+    try:
+        broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+        product = broker.get_product(symbol)
+        contract_value = float(product.get("contract_value", 1) or 1)
+        lots = max(1, round(size / contract_value))
+        order_resp = broker.place_bracket_entry(
+            product_id=product["id"], size=lots, side=side,
+            entry_type="market_order", stop_loss_price=sl, take_profit_price=tp,
+        )
+    except DeltaBrokerError as e:
+        app_logger.log_error("price_triggers", f"Live order failed for trigger #{t['id']}: {e}", {"symbol": symbol})
+        return "failed", f"Live order failed: {e}"
+    rm.open_position(symbol, side, price, sl, tp, lots, order_ids={**order_resp, **tags})
+    text = (f"LIVE {side.upper()} {symbol} @ ~{price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
+            f"SL={sl:g} TP={tp:g} lots={lots} risk=${risk_amount:.2f}")
+    rm.log_decision(symbol, "TRIGGER_ENTRY", text,
+                    {"trigger_id": t["id"], "equity": equity, "equity_source": equity_source,
+                     "risk_amount": risk_amount, "order_ids": order_resp, "mode": mode})
+    return "triggered", text
+
+
+def _is_trigger_position(pos):
+    ids = pos.get("order_ids")
+    if isinstance(ids, str):
+        try:
+            ids = json.loads(ids)
+        except ValueError:
+            return False
+    return isinstance(ids, dict) and ids.get("source") == SOURCE_TAG
+
+
+def _check_trigger_position_exits(prices):
+    """SL/TP bookkeeping for trigger-opened positions while the strategy
+    scheduler (which normally does this in run_cycle) is stopped."""
+    if ts.is_running():
+        return
+    for pos in rm.get_all_open_positions():
+        if not _is_trigger_position(pos):
+            continue
+        price = prices.get(pos["symbol"])
+        if price is None:
+            continue
+        reason, exit_price = ts._check_exit(pos["symbol"], pos, price)
+        if not reason:
+            continue
+        pnl = rm.close_position(pos["symbol"], exit_price, reason, is_paper=(rm.get_mode() == "paper"))
+        if pnl is None:
+            continue  # closed elsewhere in the meantime
+        rm.log_decision(pos["symbol"], f"CLOSE_{reason}",
+                        f"Trigger position closed at {exit_price:g}, PnL={pnl:.2f}", {"pnl": pnl})
+
+
+def check_triggers():
+    """One monitor pass: fetch prices for symbols with active triggers (and
+    open trigger positions), fire any trigger whose condition is met."""
+    global _last_check
+    try:
+        active = _active_triggers()
+        watched = {t["symbol"] for t in active}
+        if not ts.is_running():
+            watched |= {p["symbol"] for p in rm.get_all_open_positions() if _is_trigger_position(p)}
+        if not watched:
+            _last_check = {"ts": _now(), "ok": True, "error": None}
+            return
+        prices = mark_prices(watched)
+
+        for t in active:
+            price = prices.get(t["symbol"])
+            if price is None:
+                continue
+            hit = price >= t["trigger_price"] if t["condition"] == "above" else price <= t["trigger_price"]
+            if not hit:
+                continue
+            with _exec_lock:
+                if not _claim(t["id"]):
+                    continue
+                try:
+                    status, text = _execute(t, price)
+                except Exception as e:
+                    status, text = "failed", f"Error while executing: {e}"
+                    app_logger.log_error("price_triggers", f"Trigger #{t['id']} crashed: {e}",
+                                         {"traceback": traceback.format_exc()})
+                _finish(t["id"], status, text, price)
+                if status == "failed":
+                    rm.log_decision(t["symbol"], "TRIGGER_FAILED", f"#{t['id']}: {text}", {"trigger_id": t["id"]})
+                    app_logger.log_warning("price_triggers", f"Trigger #{t['id']} fired but failed: {text}")
+                else:
+                    app_logger.log_info("price_triggers", f"Trigger #{t['id']} executed: {text}")
+
+        _check_trigger_position_exits(prices)
+        _last_check = {"ts": _now(), "ok": True, "error": None}
+    except Exception as e:
+        _last_check = {"ts": _now(), "ok": False, "error": str(e)}
+        app_logger.log_error("price_triggers", f"Trigger monitor pass failed: {e}",
+                             {"traceback": traceback.format_exc()})
+
+
+# ---------------- Monitor lifecycle ----------------
+def ensure_monitor_running():
+    global _monitor
+    if _monitor and _monitor.running:
+        return
+    _monitor = BackgroundScheduler(timezone="UTC")
+    _monitor.add_job(check_triggers, IntervalTrigger(seconds=CHECK_SECONDS), id="price_trigger_monitor",
+                     max_instances=1, coalesce=True, next_run_time=datetime.now(timezone.utc))
+    _monitor.start()
+
+
+def monitor_status():
+    return {
+        "running": bool(_monitor and _monitor.running),
+        "interval_seconds": CHECK_SECONDS,
+        "last_check": _last_check,
+    }
