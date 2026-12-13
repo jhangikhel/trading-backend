@@ -8,6 +8,8 @@
 # - generates JWT_SECRET and CREDENTIALS_KEY once (kept on re-runs); an
 #   existing trading_data/.keyfile becomes CREDENTIALS_KEY so already-saved
 #   Delta credentials stay decryptable
+# - installs the RDS CA bundle and sets DB_SSL_CA, so the app connects over
+#   verified TLS (the RDS parameter group trading-mysql84 refuses plain TCP)
 # - removes the old ADMIN_TOKEN, adds an nginx rate limit for /auth/login
 # The master password is only used for the CREATE USER/GRANT statements.
 set -euo pipefail
@@ -17,6 +19,9 @@ PY="$APP_DIR/venv/bin/python"
 : "${DB_HOST:?set DB_HOST}" "${DB_MASTER_USER:?set DB_MASTER_USER}" "${DB_MASTER_PASSWORD:?set DB_MASTER_PASSWORD}"
 
 "$APP_DIR/venv/bin/pip" install -q "PyMySQL==1.1.3" "cryptography"
+CA=/etc/ssl/certs/rds-global-bundle.pem
+sudo curl -fsSL -o "$CA" https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+sudo chmod 644 "$CA"
 
 sudo touch "$ENV_FILE"
 getv() { sudo sed -n "s/^$1=//p" "$ENV_FILE" | head -1; }
@@ -32,7 +37,8 @@ fi
 DB_HOST="$DB_HOST" APP_PW="$APP_PW" "$PY" - <<'EOF'
 import os, pymysql
 c = pymysql.connect(host=os.environ["DB_HOST"], user=os.environ["DB_MASTER_USER"],
-                    password=os.environ["DB_MASTER_PASSWORD"], connect_timeout=15, autocommit=True)
+                    password=os.environ["DB_MASTER_PASSWORD"], connect_timeout=15, autocommit=True,
+                    ssl={"ca": "/etc/ssl/certs/rds-global-bundle.pem", "check_hostname": True})
 pw = os.environ["APP_PW"]
 with c.cursor() as cur:
     cur.execute("CREATE DATABASE IF NOT EXISTS trading CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
@@ -43,6 +49,7 @@ with c.cursor() as cur:
     print("MySQL", cur.fetchone()[0], "- database `trading` and user `trading_app` ready")
 EOF
 setv DATABASE_URL "mysql+pymysql://trading_app:${APP_PW}@${DB_HOST}:3306/trading?charset=utf8mb4"
+setv DB_SSL_CA "$CA"
 
 # 2. Secrets generated once
 [ -n "$(getv JWT_SECRET)" ] || setv JWT_SECRET "$(openssl rand -base64 48 | tr -d '\n')"

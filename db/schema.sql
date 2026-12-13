@@ -13,8 +13,8 @@ CREATE TABLE IF NOT EXISTS app_logs (
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX ix_app_logs_level ON app_logs (level);
-CREATE INDEX ix_app_logs_source ON app_logs (source);
+CREATE INDEX ix_app_logs_level_id ON app_logs (level, id);
+CREATE INDEX ix_app_logs_source_id ON app_logs (source, id);
 CREATE INDEX ix_app_logs_ts ON app_logs (ts);
 
 CREATE TABLE IF NOT EXISTS backtest_runs (
@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS iron_condors (
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX ix_iron_condors_batch_id ON iron_condors (batch_id);
+CREATE INDEX ix_iron_condors_batch_id_id ON iron_condors (batch_id, id);
 
 CREATE TABLE IF NOT EXISTS market_tickers (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS market_tickers (
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX ix_market_tickers_batch_id ON market_tickers (batch_id);
+CREATE INDEX ix_market_tickers_batch_id_id ON market_tickers (batch_id, id);
 
 CREATE TABLE IF NOT EXISTS option_chain_snapshots (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS option_chain_snapshots (
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX ix_option_chain_snapshots_batch_id ON option_chain_snapshots (batch_id);
+CREATE INDEX ix_option_chain_snapshots_batch_id_id ON option_chain_snapshots (batch_id, id);
 
 CREATE TABLE IF NOT EXISTS options_plans (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS options_plans (
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX ix_options_plans_batch_id ON options_plans (batch_id);
+CREATE INDEX ix_options_plans_batch_id_id ON options_plans (batch_id, id);
 
 CREATE TABLE IF NOT EXISTS options_summaries (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
@@ -131,7 +131,7 @@ CREATE TABLE IF NOT EXISTS options_summaries (
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX ix_options_summaries_batch_id ON options_summaries (batch_id);
+CREATE INDEX ix_options_summaries_batch_id_id ON options_summaries (batch_id, id);
 
 CREATE TABLE IF NOT EXISTS positions (
 	symbol VARCHAR(20) NOT NULL, 
@@ -212,7 +212,7 @@ CREATE TABLE IF NOT EXISTS trade_plans (
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX ix_trade_plans_batch_id ON trade_plans (batch_id);
+CREATE INDEX ix_trade_plans_batch_id_id ON trade_plans (batch_id, id);
 CREATE INDEX ix_trade_plans_symbol ON trade_plans (symbol);
 
 CREATE TABLE IF NOT EXISTS trades (
@@ -233,6 +233,7 @@ CREATE TABLE IF NOT EXISTS trades (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE INDEX ix_trades_closed_at ON trades (closed_at);
+CREATE INDEX ix_trades_paper_pnl ON trades (is_paper, pnl);
 CREATE INDEX ix_trades_symbol ON trades (symbol);
 
 CREATE TABLE IF NOT EXISTS trading_mode (

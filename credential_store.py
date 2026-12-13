@@ -15,11 +15,19 @@ are:
     the server). A database dump alone therefore can't reveal the secret.
     Without CREDENTIALS_KEY (local development) a key file
     trading_data/.keyfile is generated and used instead.
+  - Key rotation: CREDENTIALS_KEY may hold several comma-separated keys,
+    newest first ("new,old"). Encryption always uses the first; any of them
+    can decrypt. `python credential_store.py rotate` re-encrypts the stored
+    credentials with the first key, after which the old key can be removed.
+  - Fernet = AES-128-CBC + HMAC-SHA256 (authenticated: any tampering with
+    the stored ciphertext makes decryption fail instead of returning junk).
 """
 import json
 import os
 
-from cryptography.fernet import Fernet, InvalidToken
+import sys
+
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from sqlalchemy import select
 
 import db
@@ -28,10 +36,14 @@ from db import broker_credentials
 KEY_FILE = os.path.join(db.TRADING_DATA_DIR, ".keyfile")
 
 
+def _get_keys():
+    env_keys = [k.strip() for k in os.environ.get("CREDENTIALS_KEY", "").split(",") if k.strip()]
+    if env_keys:
+        return [k.encode() for k in env_keys]
+    return [_get_or_create_key()]
+
+
 def _get_or_create_key():
-    env_key = os.environ.get("CREDENTIALS_KEY", "").strip()
-    if env_key:
-        return env_key.encode()
     os.makedirs(db.TRADING_DATA_DIR, exist_ok=True)
     if os.path.exists(KEY_FILE):
         with open(KEY_FILE, "rb") as f:
@@ -47,7 +59,7 @@ def _get_or_create_key():
 
 
 def _fernet():
-    return Fernet(_get_or_create_key())
+    return MultiFernet([Fernet(k) for k in _get_keys()])
 
 
 def save_credentials(api_key, api_secret, environment="testnet"):
@@ -101,3 +113,26 @@ def credentials_status():
     key = creds["api_key"]
     preview = f"{key[:4]}...{key[-4:]}" if len(key) > 8 else "****"
     return {"configured": True, "environment": creds["environment"], "api_key_preview": preview}
+
+
+def rotate():
+    """Re-encrypts the stored credentials with the newest key. Returns True
+    if there was something to rotate."""
+    with db.begin() as conn:
+        token = conn.execute(select(broker_credentials.c.ciphertext).where(broker_credentials.c.id == 1)
+                             .with_for_update()).scalar()
+        if not token:
+            return False
+        new_token = _fernet().rotate(bytes(token))
+        conn.execute(broker_credentials.update().where(broker_credentials.c.id == 1)
+                     .values(ciphertext=new_token, updated_at=db.now_utc()))
+    return True
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["rotate"]:
+        print("Re-encrypted with the newest key." if rotate() else "No stored credentials.")
+    elif sys.argv[1:] == ["newkey"]:
+        print(Fernet.generate_key().decode())
+    else:
+        print("usage: python credential_store.py rotate | newkey")

@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     BigInteger, Boolean, CheckConstraint, Column, Date, DateTime, Float, ForeignKey, Index, Integer,
-    LargeBinary, MetaData, SmallInteger, String, Table, Text, create_engine, event,
+    LargeBinary, MetaData, SmallInteger, String, Table, Text, create_engine, event, inspect,
 )
 from sqlalchemy.dialects import mysql
 from sqlalchemy.schema import CreateIndex, CreateTable
@@ -186,6 +186,8 @@ trades = Table(
     Column("opened_at", UtcDateTime, nullable=False),
     Column("closed_at", UtcDateTime, nullable=True, index=True),
     Column("is_paper", Boolean, nullable=False),
+    # paper equity = start + SUM(pnl) WHERE is_paper (index-only scan)
+    Index("ix_trades_paper_pnl", "is_paper", "pnl"),
 )
 
 decisions = Table(
@@ -259,33 +261,39 @@ price_triggers = Table(
 app_logs = Table(
     "app_logs", metadata,
     Column("id", Id, primary_key=True, autoincrement=True),
-    Column("ts", UtcDateTime, nullable=False, index=True),
-    Column("level", String(10), nullable=False, index=True),
-    Column("source", String(50), nullable=False, index=True),
+    Column("ts", UtcDateTime, nullable=False),
+    Column("level", String(10), nullable=False),
+    Column("source", String(50), nullable=False),
     Column("message", Text, nullable=False),
     Column("details", JSONText, nullable=True),
+    # Logs page: WHERE level=? / source=? ORDER BY id DESC LIMIT n
+    Index("ix_app_logs_level_id", "level", "id"),
+    Index("ix_app_logs_source_id", "source", "id"),
+    Index("ix_app_logs_ts", "ts"),
 )
 
 # ---------------------------------------------------------------- analysis
 # Each pipeline step saves one "batch" (all symbols at once, same batch_id);
 # the next step reads the newest batch. Old batches are pruned on save.
-def _batch_columns():
+def _batch_columns(table_name):
     return [
         Column("id", Id, primary_key=True, autoincrement=True),
-        Column("batch_id", String(32), nullable=False, index=True),
+        Column("batch_id", String(32), nullable=False),
         Column("created_at", UtcDateTime, nullable=False, default=now_utc),
+        # newest batch: WHERE batch_id=? ORDER BY id; pruning: GROUP BY batch_id
+        Index(f"ix_{table_name}_batch_id_id", "batch_id", "id"),
     ]
 
 
 market_tickers = Table(
-    "market_tickers", metadata, *_batch_columns(),
+    "market_tickers", metadata, *_batch_columns("market_tickers"),
     Column("symbol", String(20), nullable=False),
     Column("mark_price", Money, nullable=True),
     Column("ticker_json", JSONText, nullable=True),
 )
 
 trade_plans = Table(
-    "trade_plans", metadata, *_batch_columns(),
+    "trade_plans", metadata, *_batch_columns("trade_plans"),
     Column("symbol", String(20), nullable=False, index=True),
     Column("bias", String(32), nullable=True),
     Column("confluence", String(64), nullable=True),
@@ -301,7 +309,7 @@ trade_plans = Table(
 )
 
 options_plans = Table(
-    "options_plans", metadata, *_batch_columns(),
+    "options_plans", metadata, *_batch_columns("options_plans"),
     Column("symbol", String(20), nullable=False),
     Column("spot", Money, nullable=True),
     Column("bias", String(32), nullable=True),
@@ -309,7 +317,7 @@ options_plans = Table(
 )
 
 options_summaries = Table(
-    "options_summaries", metadata, *_batch_columns(),
+    "options_summaries", metadata, *_batch_columns("options_summaries"),
     Column("seq", Integer, nullable=False),
     Column("symbol", String(20), nullable=False),
     Column("horizon", String(10), nullable=True),
@@ -321,7 +329,7 @@ options_summaries = Table(
 )
 
 iron_condors = Table(
-    "iron_condors", metadata, *_batch_columns(),
+    "iron_condors", metadata, *_batch_columns("iron_condors"),
     Column("symbol", String(20), nullable=False),
     Column("underlying", String(20), nullable=True),
     Column("expiry", String(40), nullable=True),
@@ -332,7 +340,7 @@ iron_condors = Table(
 )
 
 option_chain_snapshots = Table(
-    "option_chain_snapshots", metadata, *_batch_columns(),
+    "option_chain_snapshots", metadata, *_batch_columns("option_chain_snapshots"),
     Column("symbol", String(20), nullable=False),
     Column("snapshot_json", JSONText, nullable=True),
 )
@@ -384,10 +392,20 @@ _engine = None
 _lock = threading.Lock()
 
 
+# Path to the CA bundle that signed the database server's certificate (RDS:
+# https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem). When
+# set, the connection is TLS-encrypted and the server certificate + hostname
+# are verified; the RDS parameter group additionally refuses non-TLS clients.
+DB_SSL_CA = os.environ.get("DB_SSL_CA", "").strip()
+
+
 def _make_engine():
     if DATABASE_URL:
+        connect_args = {}
+        if DB_SSL_CA and DATABASE_URL.startswith("mysql"):
+            connect_args["ssl"] = {"ca": DB_SSL_CA, "check_hostname": True}
         return create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=1800,
-                             pool_size=5, max_overflow=5)
+                             pool_size=5, max_overflow=5, connect_args=connect_args)
     os.makedirs(TRADING_DATA_DIR, exist_ok=True)
     eng = create_engine(f"sqlite:///{os.path.join(TRADING_DATA_DIR, 'local_dev.db')}",
                         connect_args={"check_same_thread": False})
@@ -404,6 +422,30 @@ def _seed(conn):
         conn.execute(trading_mode.insert().values(id=1, mode="paper"))
 
 
+# Indexes replaced by better ones; dropped on startup if still present.
+OBSOLETE_INDEXES = {
+    "app_logs": ["ix_app_logs_level", "ix_app_logs_source"],
+    **{t: [f"ix_{t}_batch_id"] for t in ("market_tickers", "trade_plans", "options_plans",
+                                         "options_summaries", "iron_condors", "option_chain_snapshots")},
+}
+
+
+def _migrate_indexes(eng):
+    """create_all() only creates missing TABLES - add indexes defined later to
+    tables that already exist, and drop the ones they replace."""
+    insp = inspect(eng)
+    for table in metadata.sorted_tables:
+        existing = {ix["name"] for ix in insp.get_indexes(table.name)}
+        for ix in table.indexes:
+            if ix.name not in existing:
+                ix.create(eng)
+        for name in OBSOLETE_INDEXES.get(table.name, []):
+            if name in existing:
+                with eng.begin() as conn:
+                    conn.exec_driver_sql(f"DROP INDEX {name} ON {table.name}" if eng.dialect.name == "mysql"
+                                         else f"DROP INDEX {name}")
+
+
 def get_engine():
     """Engine, creating the schema on first use (idempotent)."""
     global _engine
@@ -412,10 +454,21 @@ def get_engine():
             if _engine is None:
                 eng = _make_engine()
                 metadata.create_all(eng)
+                _migrate_indexes(eng)
                 with eng.begin() as conn:
                     _seed(conn)
                 _engine = eng
     return _engine
+
+
+def connection_security():
+    """(dialect, TLS cipher or None) of a live connection - for health checks."""
+    eng = get_engine()
+    if eng.dialect.name != "mysql":
+        return eng.dialect.name, None
+    with eng.connect() as conn:
+        row = conn.exec_driver_sql("SHOW SESSION STATUS LIKE 'Ssl_cipher'").first()
+    return "mysql", (row[1] or None) if row else None
 
 
 def begin():

@@ -360,8 +360,14 @@ All state lives in one database (see `db.py`; MySQL DDL in `db/schema.sql`):
 - **Local development:** with no `DATABASE_URL`, a SQLite file
   `trading_data/local_dev.db` is used - nothing to install.
 - Delta credentials are stored encrypted (Fernet) in `broker_credentials`;
-  the key comes from `CREDENTIALS_KEY` (server) or `trading_data/.keyfile`
-  (local), never from the database.
+  the key comes from `CREDENTIALS_KEY` (server; several comma-separated
+  keys allow rotation, see `deploy/README.md`) or `trading_data/.keyfile`
+  (local), never from the database. Passwords are bcrypt hashes. In
+  production the database connection is TLS-only and the storage is
+  KMS-encrypted.
+- Indexes match the app's queries (e.g. Logs page filters, newest analysis
+  batch, paper P&L sum); indexes added later are created on startup for
+  existing tables.
 - Candle CSVs (`data/`, `data_backtest/`), chart PNGs and PDFs stay on disk.
 
 The scheduler's running state is durable across restarts: if the API stops

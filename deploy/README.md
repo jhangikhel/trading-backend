@@ -15,7 +15,8 @@ Current production server:
 | Release bucket | `trading-backend-deploy-641127253711-aps1` (`releases/`, auto-deleted after 30 days) |
 | Database | Amazon RDS MySQL 8.4 `trading-db` (db.t4g.micro, encrypted, private, 7-day backups, deletion protection) |
 | DB endpoint | `trading-db.c7eo8eowwui7.ap-south-1.rds.amazonaws.com:3306`, database `trading` |
-| DB access | security group `trading-db-sg`: port 3306 only from `trading-api-sg` |
+| DB access | security group `trading-db-sg`: port 3306 only from `trading-api-sg`; TLS required (parameter group `trading-mysql84`: `require_secure_transport=1`), the app verifies the server certificate (`DB_SSL_CA`) |
+| DB logs | slow queries (> 1 s) and errors → CloudWatch Logs `/aws/rds/instance/trading-db/{slowquery,error}` |
 | DB users | `trading_app` (app, privileges on `trading.*` only; password in `/etc/trading-api.env`) · `dbadmin` (master; password in Secrets Manager `trading/rds-master`) |
 
 ## Updating the code (normal case): push to `main`
@@ -66,10 +67,29 @@ cd ~/app && sudo bash -c 'set -a; . /etc/trading-api.env; set +a; sudo -E -u ubu
 # same pattern for: create <name> --role admin|viewer, set-password <name>, disable <name>
 ```
 
-`/etc/trading-api.env` (root-only) holds `DATABASE_URL`, `JWT_SECRET`,
-`CREDENTIALS_KEY` and `CORS_ALLOWED_ORIGINS`. Changing `JWT_SECRET` signs
-everyone out; changing `CREDENTIALS_KEY` makes saved Delta credentials
-unreadable (re-enter them).
+`/etc/trading-api.env` (root-only, on the encrypted EBS volume) holds
+`DATABASE_URL`, `DB_SSL_CA`, `JWT_SECRET`, `CREDENTIALS_KEY` and
+`CORS_ALLOWED_ORIGINS`. Changing `JWT_SECRET` signs everyone out.
+
+## Sensitive data
+
+| What | How it is protected |
+|---|---|
+| Delta API key + secret | encrypted in the app (Fernet: AES-128-CBC + HMAC-SHA256) before it reaches the database; the key (`CREDENTIALS_KEY`) is not in the database |
+| Login passwords | bcrypt hashes (cost 12) - one-way, never decryptable |
+| Database at rest, backups, snapshots | RDS storage encryption (AWS KMS) |
+| Database in transit | TLS 1.2+ required by the server, certificate verified by the app |
+| Server disk (env file, charts, PDFs) | encrypted EBS volume |
+| DB master password | AWS Secrets Manager `trading/rds-master` (rotated after setup) |
+
+**Rotating the credentials key** (no need to re-enter the Delta keys):
+
+```bash
+cd ~/app && sudo -u ubuntu ./venv/bin/python credential_store.py newkey   # prints NEW
+# edit /etc/trading-api.env:  CREDENTIALS_KEY=NEW,OLD   then: sudo systemctl restart trading-api
+sudo bash -c 'set -a; . /etc/trading-api.env; set +a; sudo -E -u ubuntu ./venv/bin/python credential_store.py rotate'
+# edit /etc/trading-api.env:  CREDENTIALS_KEY=NEW   then: sudo systemctl restart trading-api
+```
 
 ## Server scripts (`server/`)
 
