@@ -142,6 +142,12 @@ def _current_equity():
 STRATEGIES = [PriceAction(), SMC()]   # checked in this order; the first signal on a symbol trades
 
 
+def refresh_strategies():
+    """Rebuild the strategies in place (same list object, so importers see it):
+    PriceAction() re-reads the configured entry window."""
+    STRATEGIES[:] = [PriceAction(), SMC()]
+
+
 def _load_candles(symbol):
     """The candles fetch_data.main() just saved (1H + 4H, UTC)."""
     df_1h = pd.read_csv(os.path.join(DATA_DIR, f"{symbol}_1h.csv"), parse_dates=["datetime"])
@@ -207,6 +213,7 @@ def run_cycle():
     exactly the backtest's rules (strategy_core.live_signal)."""
     global _last_run
     results = []
+    refresh_strategies()  # picks up the entry-window setting (header button)
     rm.ensure_today_row(rm.get_config()["paper_starting_equity"])
     try:
         fetch_data.main()

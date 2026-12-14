@@ -70,6 +70,11 @@ class ConfigIn(BaseModel):
                                                "set it on Delta first")
     max_option_contracts: int | None = Field(None, ge=1, le=1000,
                                              description="Max open contracts in any one option position")
+    pa_entry_window_enabled: bool | None = Field(None, description="Price Action: no entries inside the window")
+    pa_entry_window_start_ist: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):30$",
+                                                  description="Window start, IST 1H bar open (HH:30)")
+    pa_entry_window_end_ist: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):30$",
+                                                description="Window end, IST 1H bar open (HH:30), exclusive")
 
 
 # ---------------- Credentials ----------------
@@ -203,7 +208,14 @@ def set_config(body: ConfigIn):
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     if not updates:
         raise HTTPException(400, "No fields provided to update.")
+    cur = rm.get_config()
+    start = updates.get("pa_entry_window_start_ist", cur.get("pa_entry_window_start_ist"))
+    end = updates.get("pa_entry_window_end_ist", cur.get("pa_entry_window_end_ist"))
+    if start and start == end:
+        raise HTTPException(400, "The entry window's start and end must differ.")
     rm.set_config(updates)
+    if any(k.startswith("pa_entry_window") for k in updates):
+        ts.refresh_strategies()  # Next signal / run-once use the new window at once
     rm.log_decision("SYSTEM", "CONFIG_CHANGE", f"Config updated: {updates}")
     app_logger.log_info("config", f"Config updated: {updates}")
     return rm.get_config()

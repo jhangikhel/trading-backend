@@ -72,16 +72,54 @@ def confluence_tier(confluence_str):
     return "OTHER"
 
 
+def ist_to_utc_hour(hhmm):
+    """'12:30' (IST, a 1H bar open) -> 7 (UTC hour of that bar)."""
+    h, m = (int(x) for x in str(hhmm).split(":"))
+    return ((h * 60 + m - 330) // 60) % 24
+
+
+def configured_entry_window():
+    """(enabled, (start_utc_hour, end_utc_hour)) from the Risk config (header
+    "Entry window" button); the research defaults if the DB can't be read."""
+    try:
+        import risk_manager as rm
+        cfg = rm.get_config()
+        enabled = bool(cfg.get("pa_entry_window_enabled", True))
+        window = (ist_to_utc_hour(cfg.get("pa_entry_window_start_ist", "12:30")),
+                  ist_to_utc_hour(cfg.get("pa_entry_window_end_ist", "18:30")))
+        return enabled, window
+    except Exception:
+        return True, SESSION_SKIP_UTC
+
+
+def in_window(hour, window):
+    """hour inside [start, end) - wraps past midnight when start > end."""
+    start, end = window
+    if start == end:
+        return False
+    return start <= hour < end if start < end else (hour >= start or hour < end)
+
+
 class PriceAction:
     name = "price_action"
     label = "Price Action (MTF-TASR)"
     run_prefix = ""
     tiers = ("HIGH", "MEDIUM", "LOW/RANGE")
 
-    def __init__(self, use_filters=USE_PRICE_ACTION_FILTERS, use_volume_filter=USE_VOLUME_FILTER, options=None):
+    def __init__(self, use_filters=USE_PRICE_ACTION_FILTERS, use_volume_filter=USE_VOLUME_FILTER, options=None,
+                 session_utc=None):
+        """options=None: DEFAULT_OPTIONS with the entry window ("session") as
+        configured (Risk config / header button) - used by the scheduler and the
+        app's backtests, so both apply the same window. Explicit options (research)
+        use session_utc or the default 07:00-13:00 UTC window."""
         self.use_filters = use_filters
         self.use_volume_filter = use_volume_filter
-        self.options = frozenset(DEFAULT_OPTIONS if options is None else options)
+        if options is None:
+            enabled, window = configured_entry_window()
+            options = [o for o in DEFAULT_OPTIONS if o != "session" or enabled]
+            session_utc = session_utc or window
+        self.options = frozenset(options)
+        self.session_utc = tuple(session_utc or SESSION_SKIP_UTC)
         unknown = self.options - set(OPTIONS)
         if unknown:
             raise ValueError(f"unknown price-action options: {sorted(unknown)}")
@@ -91,7 +129,8 @@ class PriceAction:
 
     def summary_flags(self):
         return {"price_action_filters_applied": self.use_filters, "volume_filter_applied": self.use_volume_filter,
-                "price_action_options": [o for o in OPTIONS if o in self.options]}
+                "price_action_options": [o for o in OPTIONS if o in self.options],
+                "price_action_entry_window_utc": list(self.session_utc)}
 
     def plan(self, symbol, w1h, w4h):
         slow = "ema200" in self.options
@@ -121,8 +160,8 @@ class PriceAction:
             return None, False
         if "session" in self.options:
             hour = pd.Timestamp(bar["datetime"]).hour
-            if SESSION_SKIP_UTC[0] <= hour < SESSION_SKIP_UTC[1]:
-                return None, True  # no entries in the 07:00-13:00 UTC window
+            if in_window(hour, self.session_utc):
+                return None, True  # no entries in the configured window (default 07:00-13:00 UTC)
         trend_setup = "BUY-ON-DIPS" in bias or "SELL-ON-RISE" in bias
         if "adx" in self.options and trend_setup and not plan.get("adx_ok"):
             return None, True  # trend too weak (4H ADX) - skip

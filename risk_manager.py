@@ -39,6 +39,11 @@ DEFAULT_CONFIG = {
     "max_option_contracts": 10,      # cap on the open contracts of any one option position
     "leverage": 10,                  # futures leverage: margin = position value / leverage. Live
                                       # entries set it on Delta first; size is still risk-based.
+    # Price Action entry time window (strategy_pa "session" option): no new
+    # entries on signal bars whose 1H bar OPENS inside [start, end) India time.
+    "pa_entry_window_enabled": True,
+    "pa_entry_window_start_ist": "12:30",
+    "pa_entry_window_end_ist": "18:30",
 }
 
 MAX_LEVERAGE = 100
@@ -71,6 +76,15 @@ def init_db():
             for k, v in DEFAULT_CONFIG.items():
                 if k not in existing:
                     conn.execute(risk_config.insert().values(config_key=k, config_value=v))
+            # One-time (user request 2026-12-15): with 14 symbols, raise the old
+            # default of 3 concurrent positions to 6 - runs only on the first
+            # start that adds the entry-window keys, so a later manual 3 sticks.
+            if existing and "pa_entry_window_enabled" not in existing:
+                cur = conn.execute(select(risk_config.c.config_value)
+                                   .where(risk_config.c.config_key == "max_concurrent_positions")).scalar()
+                if cur == 3:
+                    conn.execute(risk_config.update().where(risk_config.c.config_key == "max_concurrent_positions")
+                                 .values(config_value=6, updated_at=db.now_utc()))
         _defaults_done = True
 
 
