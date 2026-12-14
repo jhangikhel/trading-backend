@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse
 
 import app_logger
 import portfolio_backtest
+from listing import IST
 
 router = APIRouter(prefix="/portfolio", tags=["portfolio backtest"])
 MAX_BACKTEST_DAYS = 180
@@ -27,7 +28,9 @@ _RUN_ID = re.compile(r"^portfolio_[0-9A-Za-z_\-]{1,80}$")
 def _check_dates(from_date, to_date):
     if to_date <= from_date:
         raise HTTPException(400, "to_date must be after from_date.")
-    if to_date > datetime.now(timezone.utc).date():
+    # Dates are India days (IST): "today" is today in India, which is a day
+    # ahead of UTC between 00:00 and 05:30 IST.
+    if to_date > datetime.now(IST).date():
         raise HTTPException(400, "to_date cannot be in the future.")
     if (to_date - from_date).days > MAX_BACKTEST_DAYS:
         raise HTTPException(400, f"Date range too large - max {MAX_BACKTEST_DAYS} days per request.")
