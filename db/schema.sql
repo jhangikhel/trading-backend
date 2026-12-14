@@ -240,6 +240,7 @@ CREATE TABLE IF NOT EXISTS positions (
 	initial_stop_loss FLOAT(53), 
 	targets_hit INTEGER, 
 	strategy VARCHAR(20), 
+	leverage FLOAT(53), 
 	PRIMARY KEY (symbol)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

@@ -65,6 +65,9 @@ class ConfigIn(BaseModel):
     max_concurrent_positions: int | None = Field(None, ge=1, le=10)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=50)
     paper_starting_equity: float | None = Field(None, gt=0)
+    leverage: float | None = Field(None, ge=1, le=rm.MAX_LEVERAGE,
+                                   description="Futures leverage (margin = position value / leverage); live entries "
+                                               "set it on Delta first")
     max_option_contracts: int | None = Field(None, ge=1, le=1000,
                                              description="Max open contracts in any one option position")
 
@@ -261,6 +264,36 @@ def decisions(limit: int = 50):
 
 
 # ---------------- Kill switch ----------------
+class CloseIn(BaseModel):
+    confirm: bool = Field(False, description="Required (true) to close a LIVE position - sends a real market order")
+
+
+@router.post("/positions/{symbol}/close", summary="Close one open futures position now (market)")
+def close_position(symbol: str, body: CloseIn):
+    import exit_manager
+    symbol = symbol.upper()
+    pos = rm.get_open_position(symbol)
+    if pos is None:
+        raise HTTPException(404, f"No open position in {symbol}.")
+    live = contracts.is_paper_position(pos.get("order_ids"), default=False) is False
+    if live and not body.confirm:
+        raise HTTPException(400, f"{symbol} is a LIVE position - resend with confirm=true to send a real market order.")
+    try:
+        price = float(fetch_data.fetch_ticker(symbol)["mark_price"])
+    except Exception as e:
+        if not live:
+            raise HTTPException(502, f"Couldn't get the {symbol} price to close at: {e}") from e
+        price = pos["entry_price"]   # live books Delta's fill price when it reports one
+    try:
+        event = exit_manager.close_manual(symbol, price)
+    except DeltaBrokerError as e:
+        app_logger.log_error("exits", f"Manual close of {symbol} failed: {e}")
+        raise HTTPException(502, f"Close failed - the position is still open: {e}") from e
+    if event is None:
+        raise HTTPException(409, f"{symbol} was already closed.")
+    return {"closed": True, "symbol": symbol, "pnl": event["pnl"], "message": event["text"]}
+
+
 @router.post("/kill-switch", summary="EMERGENCY STOP: halts the scheduler and flattens every open position immediately")
 def kill_switch():
     ts.stop_scheduler()

@@ -187,6 +187,9 @@ positions = Table(
     Column("initial_stop_loss", Money, nullable=True),
     Column("targets_hit", Integer, nullable=True),
     Column("strategy", String(20), nullable=True),   # price_action / smc / price_trigger
+    # Leverage the position was opened with (risk config at entry; live entries
+    # set it on Delta first). Capital invested = entry value / leverage.
+    Column("leverage", Money, nullable=True),
 )
 
 trades = Table(

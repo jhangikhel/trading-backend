@@ -37,7 +37,21 @@ DEFAULT_CONFIG = {
     "max_daily_loss_pct": 8.0,       # % of start-of-day equity; breaker trips past this
     "paper_starting_equity": 1000.0, # used only in paper mode (no real balance to query)
     "max_option_contracts": 10,      # cap on the open contracts of any one option position
+    "leverage": 10,                  # futures leverage: margin = position value / leverage. Live
+                                      # entries set it on Delta first; size is still risk-based.
 }
+
+MAX_LEVERAGE = 100
+
+
+def get_leverage(cfg=None):
+    """The configured futures leverage (1..MAX_LEVERAGE)."""
+    cfg = cfg or get_config()
+    try:
+        lev = float(cfg.get("leverage", DEFAULT_CONFIG["leverage"]))
+    except (TypeError, ValueError):
+        lev = DEFAULT_CONFIG["leverage"]
+    return min(max(lev, 1.0), MAX_LEVERAGE)
 
 _defaults_done = False
 _defaults_lock = threading.Lock()
@@ -174,7 +188,7 @@ def get_all_open_positions():
 
 
 def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order_ids=None,
-                  take_profit_2=None, take_profit_3=None, strategy=None):
+                  take_profit_2=None, take_profit_3=None, strategy=None, leverage=None):
     """take_profit is T1; with T2/T3 the position exits in three parts
     (exit_manager.py / trade_rules.py). Without them it's a single target."""
     with _begin() as conn:
@@ -182,7 +196,8 @@ def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order
             symbol=symbol, side=side, entry_price=entry_price, stop_loss=stop_loss,
             take_profit=take_profit, size=size, opened_at=db.now_utc(), order_ids=order_ids or {},
             take_profit_2=take_profit_2, take_profit_3=take_profit_3, initial_size=size,
-            initial_stop_loss=stop_loss, targets_hit=0, strategy=strategy))
+            initial_stop_loss=stop_loss, targets_hit=0, strategy=strategy,
+            leverage=leverage if leverage is not None else get_leverage()))
 
 
 def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expected_targets_hit,

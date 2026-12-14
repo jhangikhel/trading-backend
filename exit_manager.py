@@ -299,3 +299,51 @@ def manage_all(prices, broker=None):
             app_logger.log_error("exits", f"Exit management failed for {pos['symbol']}: {e}",
                                  {"traceback": traceback.format_exc()})
     return events
+
+
+def close_manual(symbol, price, broker=None, reason="MANUAL"):
+    """Closes an open futures position now (the Open Positions 'Close'
+    button). Paper: at `price` (the current mark). Live: cancels the
+    position's stop-loss and target orders, then a reduce-only market order
+    for what's left; the trade is booked at Delta's average fill price when
+    it reports one, else at `price`. Returns the close event, or None if
+    there was no position. Raises DeltaBrokerError if the live order fails
+    (the position is then left as it is)."""
+    with _lock:
+        pos = rm.get_open_position(symbol)
+        if pos is None:
+            return None
+        paper = _paper(pos)
+        exit_price = price
+        if not paper:
+            if broker is None:
+                creds = cs.load_credentials()
+                if not creds:
+                    raise DeltaBrokerError("No Delta Exchange credentials are saved - can't close a live position.")
+                broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+            ids = _ids(pos)
+            product_id = ids.get("product_id") or broker.get_product(symbol)["id"]
+            if ids.get("multi_target"):
+                try:
+                    broker.cancel_order(product_id, (ids.get("stop_loss") or {}).get("id"))
+                except (DeltaBrokerError, TypeError):
+                    pass
+                _cancel_targets(broker, product_id, ids, 0)
+            else:
+                for order in broker.get_open_orders(product_id):
+                    try:
+                        broker.cancel_order(product_id, order["id"])
+                    except DeltaBrokerError:
+                        pass
+            resp = broker.place_order(product_id=product_id, size=int(pos["size"]),
+                                      side="sell" if pos["side"] == "buy" else "buy",
+                                      order_type="market_order", reduce_only=True)
+            try:
+                exit_price = float((resp or {}).get("average_fill_price") or price)
+            except (TypeError, ValueError):
+                exit_price = price
+        pnl = rm.close_position(symbol, exit_price, reason, is_paper=paper)
+        if pnl is None:
+            return None
+        return _event(symbol, "CLOSE", reason, f"Closed manually at {exit_price:g}, P&L {pnl:.2f}", pnl,
+                      exit_price=exit_price, mode="paper" if paper else "live", strategy=pos.get("strategy"))

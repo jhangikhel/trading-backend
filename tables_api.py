@@ -164,6 +164,7 @@ def open_positions_with_pnl():
     from contracts to coin units)."""
     positions = rm.get_all_open_positions()
     prices = pt.cached_mark_prices() if positions else {}
+    cfg = rm.get_config() if positions else {}
     out = []
     for p in positions:
         symbol, entry = p["symbol"], p["entry_price"]
@@ -175,6 +176,9 @@ def open_positions_with_pnl():
         direction = 1 if p["side"] == "buy" else -1
         mark = prices.get(symbol)
         pnl = units * (mark - entry) * direction if units is not None and mark is not None else None
+        # Leverage stored at entry (older positions: the current setting).
+        leverage = p.get("leverage") or rm.get_leverage(cfg)
+        margin = units * entry / leverage if units is not None and entry else None
         out.append({
             "symbol": symbol, "side": p["side"], "mode": "paper" if paper else "live", "is_paper": paper,
             "entry_price": entry, "mark_price": mark, "stop_loss": p["stop_loss"], "take_profit": p["take_profit"],
@@ -185,6 +189,11 @@ def open_positions_with_pnl():
             "initial_size": p.get("initial_size"), "strategy": p.get("strategy"),
             "size": p["size"], "units": units,
             "notional": units * mark if units is not None and mark is not None else None,
+            "entry_value": units * entry if units is not None and entry else None,
+            "leverage": leverage, "leverage_assumed": p.get("leverage") is None,
+            # Capital invested = margin locked: entry value / leverage.
+            "margin": margin,
+            "roe_pct": pnl / margin * 100 if pnl is not None and margin else None,
             "pnl": pnl,
             "pnl_pct": (mark - entry) / entry * 100 * direction if mark is not None and entry else None,
             # Money lost (or locked in, once trailing) if the current stop is hit /
@@ -198,7 +207,8 @@ def open_positions_with_pnl():
 
 
 POSITION_KINDS = {k: "number" for k in ("entry_price", "mark_price", "stop_loss", "take_profit", "size", "units",
-                                          "notional", "pnl", "pnl_pct", "sl_amount", "tp_amount")}
+                                          "notional", "pnl", "pnl_pct", "sl_amount", "tp_amount", "leverage",
+                                          "margin", "roe_pct", "entry_value")}
 POSITION_KINDS.update(symbol="text", side="text", mode="text", opened_at="time")
 
 
@@ -208,8 +218,9 @@ def positions_page(p: GridParams = Depends(grid_params)):
     bar = {"symbol": lambda i, v: i["symbol"] == v, "side": lambda i, v: i["side"] == v,
            "mode": lambda i, v: i["mode"] == v}
     page = query_list(items, p, POSITION_KINDS, search=("symbol",), bar=bar, default_sort="opened_at",
-                      sums=("pnl", "sl_amount", "tp_amount", "notional"))
+                      sums=("pnl", "sl_amount", "tp_amount", "notional", "margin"))
     page["total_pnl"] = page["totals"]["pnl"]
+    page["total_margin"] = page["totals"]["margin"]
     page["total_sl_amount"] = page["totals"]["sl_amount"]
     return page
 

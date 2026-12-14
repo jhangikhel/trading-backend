@@ -230,6 +230,12 @@ class DeltaBroker:
             body["time_in_force"] = time_in_force
         return self._request("POST", "/v2/orders", json_body=body)
 
+    def set_leverage(self, product_id, leverage):
+        """Sets the order leverage for a product (Delta: POST
+        /v2/products/{id}/orders/leverage). Applies to new orders."""
+        lev = int(leverage) if float(leverage).is_integer() else float(leverage)
+        return self._request("POST", f"/v2/products/{product_id}/orders/leverage", json_body={"leverage": str(lev)})
+
     def place_stop_order(self, product_id, size, side, stop_price, order_type="market_order",
                           limit_price=None, reduce_only=True):
         """Places a stop order (used here exclusively as the mandatory
