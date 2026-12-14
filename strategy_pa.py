@@ -12,6 +12,8 @@ Signal (on the next closed 1H bar): the bar trades through the entry level
 AND closes as a confirmation candle (bullish for buys / bearish for sells)
 with RSI on the right side of 50 and volume at least its 20-bar average.
 """
+import pandas as pd
+
 from analyze import (
     analyze_df, build_trade_plan, compute_adx, ema, is_bearish_confirmation, is_bullish_confirmation,
     is_volume_confirmed, last_atr,
@@ -28,11 +30,22 @@ USE_VOLUME_FILTER = True
 #   ema200    trend read from EMA50/EMA200 instead of EMA20/EMA50 (both TFs)
 #   atr_stop  stop = structure low/high -/+ ATR_STOP_MULT x 1H ATR(14)
 #             instead of the fixed 0.3% minimum gap
-OPTIONS = ("adx", "ema200", "atr_stop")
+#   session   no entries on signals whose 1H bar opens 07:00-12:59 UTC (12:30-18:30
+#             IST) - the worst window in both research periods (research/pa_winrate.py)
+#   profit_lock  once a trade has been LOCK_TRIGGER_R in profit (before T1), the
+#             stop moves to entry + LOCK_R (initial risk units): reversals end as
+#             small wins instead of full losses. T1 >= 1.5R is unchanged.
+OPTIONS = ("adx", "ema200", "atr_stop", "session", "profit_lock")
 # Chosen by research/pa_indicators.py: adx kept the profit factor (6.52 vs
 # 6.51) while cutting the max drawdown 22.6% -> 14.3% when tuning, and raised
 # the PF 7.46 -> 9.60 on the unseen month. ema200 and atr_stop were worse.
-DEFAULT_OPTIONS = ("adx",)
+# session + profit_lock (user choice 2026-12-15, paper trading first): on Jan-Oct
+# 2026 (live-style fills, fees) win 41.7% -> 56.7%, PF 0.86 -> 1.17; Nov-Dec
+# (13 trades) 61.5% win, PF 2.07.
+DEFAULT_OPTIONS = ("adx", "session", "profit_lock")
+SESSION_SKIP_UTC = (7, 13)     # [start, end) hour of the signal bar's open
+LOCK_TRIGGER_R = 1.0
+LOCK_R = 0.3
 ADX_MIN = 20.0
 ATR_STOP_MULT = 0.5
 
@@ -103,6 +116,10 @@ class PriceAction:
             side, key = "SELL", "sell"
         else:
             return None, False
+        if "session" in self.options:
+            hour = pd.Timestamp(bar["datetime"]).hour
+            if SESSION_SKIP_UTC[0] <= hour < SESSION_SKIP_UTC[1]:
+                return None, True  # no entries in the 07:00-13:00 UTC window
         trend_setup = "BUY-ON-DIPS" in bias or "SELL-ON-RISE" in bias
         if "adx" in self.options and trend_setup and not plan.get("adx_ok"):
             return None, True  # trend too weak (4H ADX) - skip
@@ -121,4 +138,5 @@ class PriceAction:
             "t1": plan[f"{key}_t1"], "t2": plan[f"{key}_t2"], "t3": plan[f"{key}_t3"],
             "bias": bias, "confluence": plan["confluence"], "confluence_tier": confluence_tier(plan["confluence"]),
             "setup": key,
+            **({"profit_lock": {"trigger_r": LOCK_TRIGGER_R, "lock_r": LOCK_R}} if "profit_lock" in self.options else {}),
         }, False

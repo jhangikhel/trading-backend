@@ -96,6 +96,25 @@ def _event(symbol, kind, reason, text, pnl, **extra):
 
 
 # ---------------------------------------------------------------- paper
+def _lock_of(pos):
+    if pos.get("lock_trigger_r") is None or pos.get("lock_r") is None:
+        return None
+    return {"trigger_r": float(pos["lock_trigger_r"]), "lock_r": float(pos["lock_r"])}
+
+
+def _profit_lock(pos, price):
+    """New stop if the position's profit lock applies at `price` (before T1),
+    else None. Same rule as the backtest (strategy_core.lock_stop)."""
+    lock = _lock_of(pos)
+    if not lock or int(pos.get("targets_hit") or 0) > 0 or price is None:
+        return None
+    from strategy_core import lock_stop
+    buy = pos["side"] == "buy"
+    new = lock_stop(buy, pos["entry_price"], pos.get("initial_stop_loss") or pos["stop_loss"], lock,
+                    pos["stop_loss"], price)
+    return new if new != pos["stop_loss"] else None
+
+
 def _manage_by_price(pos, price, paper):
     """Price-driven exits (all paper positions; legacy live bookkeeping)."""
     events = []
@@ -108,12 +127,22 @@ def _manage_by_price(pos, price, paper):
         tps = targets_of(pos)
 
         if _stop_hit(side, price, stop):
-            reason = stop_reason(hit)
+            reason = "LOCK_STOP" if hit == 0 and _lock_of(pos) and stop != (pos.get("initial_stop_loss") or stop) \
+                else stop_reason(hit)
             pnl = rm.close_position(symbol, stop, reason, is_paper=paper)
             if pnl is not None:
                 events.append(_event(symbol, "CLOSE", reason, f"Stop {stop:g} hit ({reason}) - closed the rest, "
                                      f"P&L {pnl:.2f}", pnl, price=price))
             break
+
+        locked = _profit_lock(pos, price)
+        if locked is not None:
+            rm.update_position(symbol, stop_loss=locked)
+            events.append(_event(symbol, "LOCK", "PROFIT_LOCK", f"Profit lock: {price:g} is "
+                                 f"{_lock_of(pos)['trigger_r']:g}R in profit - stop moved {stop:g} -> {locked:g} "
+                                 f"(entry + {_lock_of(pos)['lock_r']:g}R)", None, new_stop=locked))
+            pos = rm.get_open_position(symbol)
+            continue
 
         if not is_multi_target(pos):
             if hit == 0 and tps[0] is not None and _reached(side, price, tps[0]):
@@ -168,8 +197,9 @@ def _cancel_targets(broker, product_id, ids, from_index):
                 pass
 
 
-def _manage_live(pos, broker):
-    """Books fills of the exchange's stop/target orders and trails the stop."""
+def _manage_live(pos, broker, price=None):
+    """Books fills of the exchange's stop/target orders, trails the stop and
+    applies the profit lock (moves the exchange stop order)."""
     events = []
     symbol, side, entry = pos["symbol"], pos["side"], pos["entry_price"]
     ids = _ids(pos)
@@ -186,6 +216,19 @@ def _manage_live(pos, broker):
         if pnl is not None:
             events.append(_event(symbol, "CLOSE", reason, f"LIVE stop filled @ {price:g} ({reason}), P&L {pnl:.2f}", pnl))
         return events
+
+    locked = _profit_lock(pos, price)
+    if locked is not None:
+        try:
+            new_order = broker.replace_stop(product_id, (ids.get("stop_loss") or {}).get("id"), int(pos["size"]),
+                                            side, locked)
+            ids["stop_loss"] = new_order
+            rm.update_position(symbol, stop_loss=locked, order_ids=ids)
+            events.append(_event(symbol, "LOCK", "PROFIT_LOCK", f"LIVE profit lock: stop order moved "
+                                 f"{pos['stop_loss']:g} -> {locked:g}", None, new_stop=locked))
+            pos = rm.get_open_position(symbol) or pos
+        except DeltaBrokerError as e:
+            app_logger.log_error("exits", f"{symbol}: profit-lock stop move failed: {e}")
 
     targets = ids.get("targets") or []
     for k in range(hit, 3):
@@ -254,7 +297,7 @@ def manage_position(pos, price, broker=None):
                 if not creds:
                     return []
                 broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
-            events = _manage_live(pos, broker)
+            events = _manage_live(pos, broker, price)
         elif price is None:
             return []
         else:

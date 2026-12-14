@@ -281,6 +281,8 @@ CREATE TABLE IF NOT EXISTS positions (
 	targets_hit INTEGER, 
 	strategy VARCHAR(20), 
 	leverage FLOAT(53), 
+	lock_trigger_r FLOAT(53), 
+	lock_r FLOAT(53), 
 	PRIMARY KEY (symbol)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

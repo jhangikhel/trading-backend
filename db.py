@@ -191,6 +191,10 @@ positions = Table(
     # Leverage the position was opened with (risk config at entry; live entries
     # set it on Delta first). Capital invested = entry value / leverage.
     Column("leverage", Money, nullable=True),
+    # Profit lock (strategy option, e.g. Price Action): stop to entry + lock_r x
+    # initial risk once the trade has been lock_trigger_r in profit (before T1).
+    Column("lock_trigger_r", Money, nullable=True),
+    Column("lock_r", Money, nullable=True),
 )
 
 trades = Table(

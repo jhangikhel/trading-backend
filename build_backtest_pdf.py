@@ -483,6 +483,11 @@ def main(run_id):
         "stop distance) at that price. No slippage or fees modeled.",
         filters_line,
         volume_line,
+        *([("<b>Session filter (ACTIVE):</b> no entries on signals whose 1-Hour bar opens 07:00-13:00 UTC "
+             "(12:30-18:30 IST).")] if "session" in (summary.get("price_action_options") or []) else []),
+        *([("<b>Profit lock (ACTIVE):</b> once a trade has been +1.0R in profit before T1, the stop moves to "
+             "entry +0.3R, so a reversal ends as a small win (LOCK_STOP) instead of a full loss.")]
+          if "profit_lock" in (summary.get("price_action_options") or []) else []),
         EXIT_TEXT.format(bars=summary["max_hold_bars"]),
         "<b>Not modeled:</b> the 15-Minute entry trigger (the 1-Hour level is used directly), Breakout/"
         "Breakdown setups, the Iron Condor options overlay, exchange fees, funding rates, and slippage. Real "

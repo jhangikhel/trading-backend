@@ -188,7 +188,7 @@ def get_all_open_positions():
 
 
 def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order_ids=None,
-                  take_profit_2=None, take_profit_3=None, strategy=None, leverage=None):
+                  take_profit_2=None, take_profit_3=None, strategy=None, leverage=None, profit_lock=None):
     """take_profit is T1; with T2/T3 the position exits in three parts
     (exit_manager.py / trade_rules.py). Without them it's a single target."""
     with _begin() as conn:
@@ -197,7 +197,8 @@ def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order
             take_profit=take_profit, size=size, opened_at=db.now_utc(), order_ids=order_ids or {},
             take_profit_2=take_profit_2, take_profit_3=take_profit_3, initial_size=size,
             initial_stop_loss=stop_loss, targets_hit=0, strategy=strategy,
-            leverage=leverage if leverage is not None else get_leverage()))
+            leverage=leverage if leverage is not None else get_leverage(),
+            lock_trigger_r=(profit_lock or {}).get("trigger_r"), lock_r=(profit_lock or {}).get("lock_r")))
 
 
 def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expected_targets_hit,

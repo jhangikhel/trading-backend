@@ -170,7 +170,8 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
     tags = {"strategy": strategy.name, "setup": setup.get("setup"), "confluence": setup.get("confluence")}
     if mode == "paper":
         rm.open_position(symbol, side, price, sl, t1, size, order_ids={"paper": True, **tags},
-                         take_profit_2=t2, take_profit_3=t3, strategy=strategy.name, leverage=rm.get_leverage(cfg))
+                         take_profit_2=t2, take_profit_3=t3, strategy=strategy.name, leverage=rm.get_leverage(cfg),
+                         profit_lock=filled.get("profit_lock"))
         text = (f"[{strategy.label}] PAPER {side.upper()} {symbol} @ {price:.4f} {levels} size={size:.6f} "
                 f"(signal level {setup['entry_price']:.4f}; {setup.get('confluence')})")
         rm.log_decision(symbol, "PAPER_ENTRY", text, {"bar_time": bar_time, "equity": equity, "equity_source": equity_source,
@@ -189,7 +190,7 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
         targets=list(zip((t1, t2, t3), split_contracts(lots))))
     order_resp.update(product_id=product["id"], **tags)
     rm.open_position(symbol, side, price, sl, t1, lots, order_ids=order_resp, take_profit_2=t2, take_profit_3=t3,
-                     strategy=strategy.name, leverage=leverage)
+                     strategy=strategy.name, leverage=leverage, profit_lock=filled.get("profit_lock"))
     text = f"[{strategy.label}] LIVE {side.upper()} {symbol} @ ~{price:.4f} {levels} lots={lots} split={split_contracts(lots)}"
     rm.log_decision(symbol, "LIVE_ENTRY", text, {"bar_time": bar_time, "equity": equity, "equity_source": equity_source,
                                                  "risk_amount": risk_amount, "order_ids": order_resp,

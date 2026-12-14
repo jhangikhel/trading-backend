@@ -242,13 +242,31 @@ def _finish(trade, when, bars_held, still_open=False):
     trade.pop("remaining", None)
 
 
+def lock_stop(side_buy, entry, initial_sl, lock, current_stop, best_price):
+    """Profit lock (strategy option): once the best price since entry is
+    lock["trigger_r"] x the initial risk in profit, the stop moves to entry +
+    lock["lock_r"] x risk (never loosens). Shared by the backtest and the exit
+    manager. Returns the (possibly unchanged) stop."""
+    if not lock:
+        return current_stop
+    risk = abs(entry - initial_sl)
+    gained = (best_price - entry) / risk if side_buy else (entry - best_price) / risk
+    if risk <= 0 or gained < lock["trigger_r"]:
+        return current_stop
+    new = entry + lock["lock_r"] * risk if side_buy else entry - lock["lock_r"] * risk
+    return max(current_stop, new) if side_buy else min(current_stop, new)
+
+
 def step_exits(trade, bar, i, now):
-    """Applies one 1H bar to an open backtest trade. True when it's done."""
+    """Applies one 1H bar to an open backtest trade. True when it's done.
+    The stop is checked first (conservative); a profit lock reached in this bar
+    takes effect from the next bar."""
     up = trade["side"] == "BUY"
     bars_held = i - trade["entry_bar"]
     stop = trade["current_sl"]
     if (bar["low"] <= stop) if up else (bar["high"] >= stop):
-        _exit_part(trade, stop_reason(trade["targets_hit"]), stop, trade["remaining"], now)
+        locked = trade["targets_hit"] == 0 and trade.get("profit_lock") and stop != trade["sl"]
+        _exit_part(trade, "LOCK_STOP" if locked else stop_reason(trade["targets_hit"]), stop, trade["remaining"], now)
     else:
         levels = (trade["t1"], trade["t2"], trade["t3"])
         while trade["remaining"] > 1e-12 and trade["targets_hit"] < 3:
@@ -260,6 +278,9 @@ def step_exits(trade, bar, i, now):
             trade["targets_hit"] = k + 1
             trade["current_sl"] = trailing_stop("buy" if up else "sell", k + 1, trade["entry_price"], levels[0],
                                                 trade["current_sl"])
+        if trade.get("profit_lock") and trade["targets_hit"] == 0 and trade["remaining"] > 1e-12:
+            trade["current_sl"] = lock_stop(up, trade["entry_price"], trade["sl"], trade["profit_lock"],
+                                            trade["current_sl"], bar["high"] if up else bar["low"])
     if trade["remaining"] > 1e-12 and bars_held >= MAX_HOLD_BARS:
         _exit_part(trade, "TIME", bar["close"], trade["remaining"], now)
     if trade["remaining"] <= 1e-12:
@@ -458,7 +479,8 @@ def run_backtest(strategy, from_date, to_date, run_id=None):
 
 
 def _stats(trades):
-    wins = [t for t in trades if t["exit_reason"] in EXIT_REASONS]   # reached at least T1
+    # reached at least T1, or stopped out in profit by a profit lock
+    wins = [t for t in trades if t["exit_reason"] in EXIT_REASONS or t["exit_reason"] == "LOCK_STOP"]
     losses = [t for t in trades if t["exit_reason"] == "SL"]
     decisive = len(wins) + len(losses)
     return wins, losses, (len(wins) / decisive * 100) if decisive else 0.0
