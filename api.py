@@ -44,6 +44,8 @@ import trading_scheduler
 import listing
 import tables_api
 import trade_logs_api
+import condor_trade_api
+import chart_analysis_api
 import price_triggers
 from trading_api import router as trading_router
 
@@ -283,10 +285,12 @@ app.include_router(users_api.router)
 app.include_router(condor_manager_api.router)  # /options/condors - before options_api's /options/{...}
 app.include_router(options_tables_api.router)  # paged option grids, before /options/{...} routes
 app.include_router(options_dashboard_api.router)  # Dashboard option grids (SL/T1-T3), before /options/{...} routes
+app.include_router(condor_trade_api.router)  # /options/condor/... (Charts page condor button)
 app.include_router(options_api.router)
 app.include_router(smc_api.router)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
+app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Charts page text)
 app.include_router(trading_router)
 
 

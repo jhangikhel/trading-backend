@@ -39,7 +39,7 @@ _SKIPPED = a == "SKIP"
 _INFO = a.in_(("TRIGGER_CREATED", "TRIGGER_CANCELLED", "OPTION_TRIGGER_CREATED"))
 _EXECUTED = or_(
     a.in_(("PAPER_ENTRY", "LIVE_ENTRY", "TRIGGER_ENTRY", "OPTION_BUY", "OPTION_SELL", "OPTION_TRIGGER_FIRED",
-           "OPTION_EXPIRED", "KILL_SWITCH", "KILL_SWITCH_OPTIONS")),
+           "OPTION_EXPIRED", "KILL_SWITCH", "KILL_SWITCH_OPTIONS", "OPTION_CONDOR_OPENED")),
     a.like("CLOSE\\_%", escape="\\"), a.like("PARTIAL\\_%", escape="\\"), a.like("OPTION\\_EXIT\\_%", escape="\\"),
 )
 
@@ -54,7 +54,7 @@ KIND = case(
     (a.like("%TRIGGER%"), literal("trigger")),
     (or_(a.like("CLOSE\\_%", escape="\\"), a.like("PARTIAL\\_%", escape="\\"),
          a.like("OPTION\\_EXIT\\_%", escape="\\"), a == "OPTION_EXPIRED"), literal("exit")),
-    (a.in_(("OPTION_BUY", "OPTION_SELL")), literal("option")),
+    (a.in_(("OPTION_BUY", "OPTION_SELL", "OPTION_CONDOR_OPENED", "OPTION_CONDOR_FAILED")), literal("option")),
     else_=literal("entry"),
 )
 
@@ -91,6 +91,8 @@ _TITLES = {
     "OPTION_TRIGGER_FIRED": "Option trigger filled",
     "OPTION_TRIGGER_FAILED": "Option trigger failed",
     "OPTION_EXPIRED": "Option expired",
+    "OPTION_CONDOR_OPENED": "Iron condor opened",
+    "OPTION_CONDOR_FAILED": "Iron condor not opened",
     "KILL_SWITCH": "Kill switch - everything closed",
     "KILL_SWITCH_OPTIONS": "Kill switch - options closed",
     "CLOSE_STOP_MOVE_FAILED": "Stop could not be moved",
