@@ -33,7 +33,7 @@ DEFAULT_CONFIG = {
                                       # more conservative than the 5% used in backtests,
                                       # since live capital preservation matters more than
                                       # matching the backtest's headline return)
-    "max_concurrent_positions": 3,   # hard cap on simultaneously open positions
+    "max_concurrent_positions": 6,   # hard cap on simultaneously open positions
     "max_daily_loss_pct": 8.0,       # % of start-of-day equity; breaker trips past this
     "paper_starting_equity": 1000.0, # used only in paper mode (no real balance to query)
     "max_option_contracts": 10,      # cap on the open contracts of any one option position
