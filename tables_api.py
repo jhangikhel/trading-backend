@@ -607,11 +607,11 @@ def backtest_compare(run_id: str, p: GridParams = Depends(grid_params)):
 
 
 # ---------------------------------------------------------------- next signal per symbol
-# When the scheduler will next decide on each symbol (Price Action) and at
+# When the scheduler will next decide on each symbol (Price Action and SMC) and at
 # which prices that decision would be an entry - from the same
 # strategy_core.live_signal() the scheduler trades with, so the levels shown
 # are exactly the ones it will test against the next closed 1H bar.
-_next_cache = {}          # symbol -> (last_closed_bar, computed dict)
+_next_cache = {}          # (symbol, strategy name) -> (last_closed_bar, computed dict)
 _NEXT_STALE_SECONDS = 15 * 60
 
 
@@ -643,11 +643,40 @@ def _pct(price, level):
     return (level - price) / price * 100 if price and level is not None else None
 
 
+_LEVEL_KEYS = ("buy_entry", "buy_sl", "buy_t1", "sell_entry", "sell_sl", "sell_t1")
+
+
+def _num_or_none(v):
+    return float(v) if v is not None else None
+
+
+def _next_base(strategy, symbol, df_1h, df_4h):
+    """Strategy-independent view of live_signal()'s next plan: bias, confluence,
+    which sides it would take and their entry/SL/T1."""
+    sig = strategy_core.live_signal(strategy, symbol, df_1h, df_4h)
+    plan = sig["next_plan"] or {}
+    bias = plan.get("bias") or ""
+    base = {"last_closed_bar": sig["bar_time"], "bias": bias or None, "confluence": plan.get("confluence")}
+    if strategy.name == "smc":
+        # SMC nests one setup per side: plan["buy"] / plan["sell"] = {entry, sl, t1, ...}
+        for side in ("buy", "sell"):
+            setup = plan.get(side) or {}
+            base[f"take_{side}"] = bool(setup)
+            for k in ("entry", "sl", "t1"):
+                base[f"{side}_{k}"] = _num_or_none(setup.get(k))
+    else:
+        base["take_buy"] = "BUY-ON-DIPS" in bias or "RANGE" in bias
+        base["take_sell"] = "SELL-ON-RISE" in bias or "RANGE" in bias
+        base.update({k: _num_or_none(plan.get(k)) for k in _LEVEL_KEYS})
+    return base
+
+
 def _next_signal_rows():
     import smc_api
+    from smc import SMC
     from strategy_pa import PriceAction
     _ensure_fresh_candles()
-    strategy = PriceAction()
+    strategies = [PriceAction(), SMC()]          # the same two the scheduler trades
     scheduler = ts.get_schedule_status()
     prices = pt.cached_mark_prices()
     rows = []
@@ -655,62 +684,68 @@ def _next_signal_rows():
         try:
             df_1h, df_4h = smc_api._candles(symbol)
             last_bar = str(strategy_core.closed_only(df_1h, strategy_core.H1)["datetime"].iloc[-1])
-            cached = _next_cache.get(symbol)
-            if cached and cached[0] == last_bar:
-                base = cached[1]
-            else:
-                sig = strategy_core.live_signal(strategy, symbol, df_1h, df_4h)
-                plan = sig["next_plan"] or {}
-                bias = plan.get("bias") or ""
-                base = {
-                    "last_closed_bar": sig["bar_time"], "bias": bias or None, "confluence": plan.get("confluence"),
-                    "take_buy": "BUY-ON-DIPS" in bias or "RANGE" in bias,
-                    "take_sell": "SELL-ON-RISE" in bias or "RANGE" in bias,
-                    **{k: (float(plan[k]) if plan.get(k) is not None else None)
-                       for k in ("buy_entry", "buy_sl", "buy_t1", "sell_entry", "sell_sl", "sell_t1")},
-                }
-                _next_cache[symbol] = (last_bar, base)
-            bar_open = listing.parse_time(base["last_closed_bar"]) + timedelta(hours=1)   # the forming bar
-            bar_close = bar_open + timedelta(hours=1)
-            check = _next_check_time(bar_close, scheduler)
-            price = prices.get(symbol)
             position = rm.get_open_position(symbol)
-            if position:
-                status, note = "position_open", "A position is open - entries aren't checked until it closes."
-            elif not scheduler.get("running"):
-                status, note = "scheduler_stopped", "The scheduler is stopped - nothing is checked until it starts."
-            elif not (base["take_buy"] or base["take_sell"]):
-                status, note = "no_setup", f"No buy or sell setup for this bias ({base['bias'] or 'none'})."
-            else:
-                status, note = "waiting", "Checked when the 1H candle closes."
-            buy = base["take_buy"] and base["buy_entry"] is not None
-            sell = base["take_sell"] and base["sell_entry"] is not None
-            rows.append({
-                "symbol": symbol, "strategy": strategy.name, "status": status, "note": note,
-                "bias": base["bias"], "confluence": base["confluence"], "price": price,
-                "last_closed_bar": base["last_closed_bar"], "bar_open": bar_open.isoformat(),
-                "bar_close": bar_close.isoformat(), "next_check": check.isoformat() if check else None,
-                "buy_entry": base["buy_entry"] if buy else None, "buy_sl": base["buy_sl"] if buy else None,
-                "buy_t1": base["buy_t1"] if buy else None, "buy_distance_pct": _pct(price, base["buy_entry"]) if buy else None,
-                "sell_entry": base["sell_entry"] if sell else None, "sell_sl": base["sell_sl"] if sell else None,
-                "sell_t1": base["sell_t1"] if sell else None,
-                "sell_distance_pct": _pct(price, base["sell_entry"]) if sell else None,
-            })
         except Exception as e:
-            rows.append({"symbol": symbol, "strategy": strategy.name, "status": "error", "note": f"Couldn't compute: {e}"})
+            for strategy in strategies:
+                rows.append({"symbol": symbol, "strategy": strategy.name, "strategy_label": strategy.label,
+                             "status": "error", "note": f"Couldn't compute: {e}"})
+            continue
+        price = prices.get(symbol)
+        for strategy in strategies:
+            try:
+                key = (symbol, strategy.name)
+                cached = _next_cache.get(key)
+                if cached and cached[0] == last_bar:
+                    base = cached[1]
+                else:
+                    base = _next_base(strategy, symbol, df_1h, df_4h)
+                    _next_cache[key] = (last_bar, base)
+                bar_open = listing.parse_time(base["last_closed_bar"]) + timedelta(hours=1)   # the forming bar
+                bar_close = bar_open + timedelta(hours=1)
+                check = _next_check_time(bar_close, scheduler)
+                if position:
+                    status, note = "position_open", "A position is open on this symbol - entries aren't checked until it closes."
+                elif not scheduler.get("running"):
+                    status, note = "scheduler_stopped", "The scheduler is stopped - nothing is checked until it starts."
+                elif not (base["take_buy"] or base["take_sell"]):
+                    why = base["confluence"] if strategy.name == "smc" and base["confluence"] else f"bias {base['bias'] or 'none'}"
+                    status, note = "no_setup", f"No buy or sell setup ({why})."
+                else:
+                    status, note = "waiting", "Checked when the 1H candle closes."
+                buy = base["take_buy"] and base["buy_entry"] is not None
+                sell = base["take_sell"] and base["sell_entry"] is not None
+                rows.append({
+                    "symbol": symbol, "strategy": strategy.name, "strategy_label": strategy.label,
+                    "status": status, "note": note,
+                    "bias": base["bias"], "confluence": base["confluence"], "price": price,
+                    "last_closed_bar": base["last_closed_bar"], "bar_open": bar_open.isoformat(),
+                    "bar_close": bar_close.isoformat(), "next_check": check.isoformat() if check else None,
+                    "buy_entry": base["buy_entry"] if buy else None, "buy_sl": base["buy_sl"] if buy else None,
+                    "buy_t1": base["buy_t1"] if buy else None,
+                    "buy_distance_pct": _pct(price, base["buy_entry"]) if buy else None,
+                    "sell_entry": base["sell_entry"] if sell else None, "sell_sl": base["sell_sl"] if sell else None,
+                    "sell_t1": base["sell_t1"] if sell else None,
+                    "sell_distance_pct": _pct(price, base["sell_entry"]) if sell else None,
+                })
+            except Exception as e:
+                rows.append({"symbol": symbol, "strategy": strategy.name, "strategy_label": strategy.label,
+                             "status": "error", "note": f"Couldn't compute: {e}"})
     return rows, scheduler
 
 
-NEXT_KINDS = {"symbol": "text", "status": "text", "bias": "text", "price": "number", "bar_close": "time",
-              "next_check": "time", "buy_entry": "number", "buy_distance_pct": "number", "sell_entry": "number",
-              "sell_distance_pct": "number"}
+NEXT_KINDS = {"symbol": "text", "strategy": "text", "status": "text", "bias": "text", "price": "number",
+              "bar_close": "time", "next_check": "time", "buy_entry": "number", "buy_distance_pct": "number",
+              "sell_entry": "number", "sell_distance_pct": "number"}
 
 
-@router.get("/trading/next-signals/page", summary="When each symbol is next checked (Price Action) and its entry levels")
+@router.get("/trading/next-signals/page",
+            summary="When each symbol is next checked, per strategy (Price Action and SMC), and its entry levels")
 def next_signals_page(p: GridParams = Depends(grid_params)):
     rows, scheduler = _next_signal_rows()
-    bar = {"symbol": lambda i, v: i["symbol"] == v, "status": lambda i, v: i["status"] == v}
-    page = query_list(rows, p, NEXT_KINDS, search=("symbol", "bias", "note"), bar=bar, default_sort="symbol")
+    bar = {"symbol": lambda i, v: i["symbol"] == v, "status": lambda i, v: i["status"] == v,
+           "strategy": lambda i, v: i["strategy"] == v}
+    page = query_list(rows, p, NEXT_KINDS, search=("symbol", "bias", "note", "confluence"), bar=bar,
+                      default_sort="symbol")
     page.update(scheduler_running=bool(scheduler.get("running")), interval_minutes=scheduler.get("interval_minutes"),
                 server_time=datetime.now(timezone.utc).isoformat())
     return page
