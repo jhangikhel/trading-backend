@@ -6,7 +6,8 @@ Single source of truth for the schema of every persisted table:
   auth        users
   trading     risk_config, trading_mode, positions, trades, decisions,
               daily_pnl, scheduler_state, broker_credentials, price_triggers
-  options     option_positions, option_fills, option_triggers, option_exit_plans, price_triggers
+  options     option_positions, option_fills, option_triggers, option_exit_plans, option_condors,
+              option_condor_events, price_triggers
   logging     app_logs
   analysis    market_tickers, trade_plans, options_plans, options_summaries,
               iron_condors, option_chain_snapshots
@@ -366,6 +367,49 @@ option_triggers = Table(
     CheckConstraint("status IN ('active', 'executing', 'triggered', 'failed', 'cancelled', 'expired')",
                     name="ck_option_triggers_status"),
     Index("ix_option_triggers_status", "status", "id"),
+)
+
+# Iron condors opened as one trade (condor_trade_api -> condor_manager.register):
+# the 4 legs are ordinary option_positions rows, linked here so the condor can be
+# managed as a whole. legs = {long_put|short_put|short_call|long_call:
+# {symbol, strike, position_id}}; credit_per_coin = net credit of the open
+# structure (updated by rolls); adjustments are suggested in option_condor_events.
+option_condors = Table(
+    "option_condors", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("mode", String(10), nullable=False),
+    Column("underlying", String(10), nullable=False),        # BTC / ETH / XAUT
+    Column("watch_symbol", String(20), nullable=False),      # perp watched for the price
+    Column("expiry", UtcDateTime, nullable=False),
+    Column("lots", Integer, nullable=False),
+    Column("contract_value", Money, nullable=False),
+    Column("legs", JSONText, nullable=False),
+    Column("position_ids", JSONText, nullable=False),        # every leg position ever (incl. rolled ones)
+    Column("credit_per_coin", Money, nullable=False),        # current structure's net credit
+    Column("credit_usd_total", Money, nullable=False),       # all credit collected (opening + rolls), USD
+    Column("spot_at_open", Money, nullable=False),
+    Column("rolled", JSONText, nullable=True),               # {"put": n, "call": n}
+    Column("status", String(10), nullable=False, server_default="open"),   # open / closed
+    Column("note", Text, nullable=True),
+    Column("created_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("closed_at", UtcDateTime, nullable=True),
+    Index("ix_option_condors_status", "status", "id"),
+)
+
+option_condor_events = Table(
+    "option_condor_events", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("condor_id", Id, nullable=False),
+    Column("ts", UtcDateTime, nullable=False, default=now_utc),
+    Column("action", String(20), nullable=False),            # take_profit / stop_loss / time_exit / close_tested / roll_untested
+    Column("side", String(4), nullable=True),                # put / call (tested or rolled side)
+    Column("status", String(10), nullable=False, server_default="pending"),  # pending / applied / dismissed / expired / failed
+    Column("reason", Text, nullable=False),
+    Column("plan", JSONText, nullable=True),                 # legs to close / open, P&L effect
+    Column("result", Text, nullable=True),
+    Column("decided_at", UtcDateTime, nullable=True),
+    Column("decided_by", String(64), nullable=True),
+    Index("ix_option_condor_events_condor", "condor_id", "status"),
 )
 
 # Automatic exits for a LONG option bought by an option trigger, managed on the

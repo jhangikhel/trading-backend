@@ -663,7 +663,11 @@ def manage_exits(prices_for):
 
 def monitor_pass(prices_for):
     """Called by the price-trigger monitor every few seconds."""
-    for step in (settle_expired, lambda: check_triggers(prices_for), lambda: manage_exits(prices_for)):
+    def condors():
+        import condor_manager   # local: condor_manager imports this module
+        condor_manager.check(prices_for)
+
+    for step in (settle_expired, lambda: check_triggers(prices_for), lambda: manage_exits(prices_for), condors):
         try:
             step()
         except Exception as e:

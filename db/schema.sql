@@ -106,6 +106,46 @@ CREATE TABLE IF NOT EXISTS option_chain_snapshots (
 
 CREATE INDEX ix_option_chain_snapshots_batch_id_id ON option_chain_snapshots (batch_id, id);
 
+CREATE TABLE IF NOT EXISTS option_condor_events (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	condor_id BIGINT NOT NULL, 
+	ts DATETIME(6) NOT NULL, 
+	action VARCHAR(20) NOT NULL, 
+	side VARCHAR(4), 
+	status VARCHAR(10) NOT NULL DEFAULT 'pending', 
+	reason TEXT NOT NULL, 
+	plan LONGTEXT, 
+	result TEXT, 
+	decided_at DATETIME(6), 
+	decided_by VARCHAR(64), 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_option_condor_events_condor ON option_condor_events (condor_id, status);
+
+CREATE TABLE IF NOT EXISTS option_condors (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	mode VARCHAR(10) NOT NULL, 
+	underlying VARCHAR(10) NOT NULL, 
+	watch_symbol VARCHAR(20) NOT NULL, 
+	expiry DATETIME(6) NOT NULL, 
+	lots INTEGER NOT NULL, 
+	contract_value FLOAT(53) NOT NULL, 
+	legs LONGTEXT NOT NULL, 
+	position_ids LONGTEXT NOT NULL, 
+	credit_per_coin FLOAT(53) NOT NULL, 
+	credit_usd_total FLOAT(53) NOT NULL, 
+	spot_at_open FLOAT(53) NOT NULL, 
+	rolled LONGTEXT, 
+	status VARCHAR(10) NOT NULL DEFAULT 'open', 
+	note TEXT, 
+	created_at DATETIME(6) NOT NULL, 
+	closed_at DATETIME(6), 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_option_condors_status ON option_condors (status, id);
+
 CREATE TABLE IF NOT EXISTS option_exit_plans (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	trigger_id BIGINT, 
