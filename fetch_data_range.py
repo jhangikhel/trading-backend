@@ -71,7 +71,7 @@ def fetch_candles_range(symbol, resolution, start_unix, end_unix):
     return df
 
 
-def fetch_range_for_backtest(from_date, to_date, run_id):
+def fetch_range_for_backtest(from_date, to_date, run_id, with_15m=False):
     """Fetch 1H and 4H candles for [from_date - WARMUP_DAYS, to_date] for all
     5 symbols, writing CSVs into data_backtest/<run_id>/. Returns the output
     directory path."""
@@ -83,7 +83,9 @@ def fetch_range_for_backtest(from_date, to_date, run_id):
     warm_start_4h = to_unix(from_date) - WARMUP_DAYS_4H * 86400
 
     for symbol in SYMBOLS:
-        for res in ["4h", "1h"]:
+        # 15m only for strategies that confirm entries on it (e.g. SMC "ltf"):
+        # same warm-up as 1H (a 15m bar is only ever read for its own hour).
+        for res in ["4h", "1h"] + (["15m"] if with_15m else []):
             df = fetch_candles_range(symbol, res, warm_start_4h if res == "4h" else warm_start_unix, end_unix)
             fname = os.path.join(out_dir, f"{symbol}_{res}.csv")
             df.to_csv(fname, index=False)

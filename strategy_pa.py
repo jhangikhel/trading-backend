@@ -13,13 +13,37 @@ AND closes as a confirmation candle (bullish for buys / bearish for sells)
 with RSI on the right side of 50 and volume at least its 20-bar average.
 """
 from analyze import (
-    analyze_df, build_trade_plan, is_bearish_confirmation, is_bullish_confirmation, is_volume_confirmed,
+    analyze_df, build_trade_plan, compute_adx, ema, is_bearish_confirmation, is_bullish_confirmation,
+    is_volume_confirmed, last_atr,
 )
 
 RSI_NEUTRAL = 50.0
 VOLUME_MULT = 1.0
 USE_PRICE_ACTION_FILTERS = True
 USE_VOLUME_FILTER = True
+
+# Optional indicator changes (chosen by backtest - research/pa_indicators.py):
+#   adx       trend-following setups (BUY-ON-DIPS / SELL-ON-RISE) only when the
+#             4H ADX(14) is above ADX_MIN (skip weak, choppy trends)
+#   ema200    trend read from EMA50/EMA200 instead of EMA20/EMA50 (both TFs)
+#   atr_stop  stop = structure low/high -/+ ATR_STOP_MULT x 1H ATR(14)
+#             instead of the fixed 0.3% minimum gap
+OPTIONS = ("adx", "ema200", "atr_stop")
+# Chosen by research/pa_indicators.py: adx kept the profit factor (6.52 vs
+# 6.51) while cutting the max drawdown 22.6% -> 14.3% when tuning, and raised
+# the PF 7.46 -> 9.60 on the unseen month. ema200 and atr_stop were worse.
+DEFAULT_OPTIONS = ("adx",)
+ADX_MIN = 20.0
+ATR_STOP_MULT = 0.5
+
+
+def _slow_emas(w):
+    """Same window with the trend EMAs swapped to 50/200 (analyze_df reads the
+    ema20/ema50 columns as its fast/slow pair)."""
+    w = w.copy()
+    w["ema20"] = ema(w["close"], 50)
+    w["ema50"] = ema(w["close"], 200)
+    return w
 
 
 def confluence_tier(confluence_str):
@@ -38,19 +62,34 @@ class PriceAction:
     run_prefix = ""
     tiers = ("HIGH", "MEDIUM", "LOW/RANGE")
 
-    def __init__(self, use_filters=USE_PRICE_ACTION_FILTERS, use_volume_filter=USE_VOLUME_FILTER):
+    def __init__(self, use_filters=USE_PRICE_ACTION_FILTERS, use_volume_filter=USE_VOLUME_FILTER, options=None):
         self.use_filters = use_filters
         self.use_volume_filter = use_volume_filter
-        self._h4_src, self._h4 = None, None  # the 4H window only changes every 4th bar
+        self.options = frozenset(DEFAULT_OPTIONS if options is None else options)
+        unknown = self.options - set(OPTIONS)
+        if unknown:
+            raise ValueError(f"unknown price-action options: {sorted(unknown)}")
+        if self.options:
+            self.label = f"{PriceAction.label} + {', '.join(o for o in OPTIONS if o in self.options)}"
+        self._h4_src, self._h4, self._adx = None, None, None  # the 4H window only changes every 4th bar
 
     def summary_flags(self):
-        return {"price_action_filters_applied": self.use_filters, "volume_filter_applied": self.use_volume_filter}
+        return {"price_action_filters_applied": self.use_filters, "volume_filter_applied": self.use_volume_filter,
+                "price_action_options": [o for o in OPTIONS if o in self.options]}
 
     def plan(self, symbol, w1h, w4h):
-        h1 = analyze_df(w1h, symbol=symbol, res="1h", compute_trendlines=False)
+        slow = "ema200" in self.options
+        h1 = analyze_df(_slow_emas(w1h) if slow else w1h, symbol=symbol, res="1h", compute_trendlines=False)
         if self._h4_src is not w4h:
-            self._h4_src, self._h4 = w4h, analyze_df(w4h, symbol=symbol, res="4h", compute_trendlines=False)
-        return build_trade_plan(self._h4, h1, h1)
+            self._h4_src = w4h
+            self._h4 = analyze_df(_slow_emas(w4h) if slow else w4h, symbol=symbol, res="4h", compute_trendlines=False)
+            self._adx = compute_adx(w4h) if "adx" in self.options else None
+        buffer = ATR_STOP_MULT * last_atr(w1h) if "atr_stop" in self.options else None
+        plan = build_trade_plan(self._h4, h1, h1, stop_buffer=buffer)
+        if "adx" in self.options:
+            plan["adx_4h"] = self._adx
+            plan["adx_ok"] = bool(self._adx == self._adx and self._adx > ADX_MIN)  # NaN (short history) -> not ok
+        return plan
 
     def signal(self, plan, bar):
         """(setup, rejected): setup has side BUY/SELL, entry_price, sl, t1-t3."""
@@ -64,6 +103,9 @@ class PriceAction:
             side, key = "SELL", "sell"
         else:
             return None, False
+        trend_setup = "BUY-ON-DIPS" in bias or "SELL-ON-RISE" in bias
+        if "adx" in self.options and trend_setup and not plan.get("adx_ok"):
+            return None, True  # trend too weak (4H ADX) - skip
         if self.use_filters:
             rsi = float(bar["rsi14"])
             if side == "BUY":

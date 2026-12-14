@@ -32,6 +32,7 @@ Signal (next closed 1H bar): price trades into the zone (touches the entry)
 and the bar does not break the stop (the zone holds).
 """
 import numpy as np
+import pandas as pd
 
 from analyze import analyze_df
 from trade_rules import enforce_min_reward, extend_target, validate_targets
@@ -42,6 +43,38 @@ IMPULSE_ATR = 1.0       # minimum impulse size (ATR multiples)
 FVG_MIN_ATR = 0.2       # minimum gap size
 MAX_DISTANCE_ATR = 3.0  # zones further than this from the price are ignored
 SL_BUFFER_ATR = 0.1
+SWEEP_RECENT = 3        # bars before the zone's origin that may do the sweep
+SWEEP_LOOKBACK = 25     # ...of the swing low/high formed in the bars before that
+
+# Optional confirmations (each can be switched on; chosen by backtest - see
+# research/smc_filters.py and DEFAULT_FILTERS):
+#   rejection  the touching bar closes back out of the zone as a rejection
+#              (bullish close / long lower wick for buys; mirrored for sells)
+#   pd         premium/discount: buys only below the middle of the latest 1H
+#              swing range (discount), sells only above it (premium)
+#   rsi_ema    RSI14 on the pullback side of 50 and the close on the trend
+#              side of the 1H EMA50
+#   sweep      the zone formed right after price took out a prior swing low
+#              (buys) / high (sells) - a liquidity sweep
+#   volume     the impulse that created the zone had >= average volume
+#   ltf        after the 1H tap, a 15m candle in the same hour closes beyond
+#              the last 15m swing (market-structure shift); entry at that 15m
+#              close, stop just beyond the 15m low/high since the tap
+#   htf        the 1H zone overlaps a 4H order block / FVG on the same side, or
+#              sits at a 4H support (buys) / resistance (sells) level
+#   cooldown   after COOLDOWN_LOSSES stop-outs in a row on a symbol, no new
+#              SMC entries there for COOLDOWN_HOURS (strategy_core)
+FILTERS = ("rejection", "pd", "rsi_ema", "sweep", "volume", "ltf", "htf", "cooldown")
+COOLDOWN_LOSSES = 2
+COOLDOWN_HOURS = 12
+LTF_STRUCTURE_BARS = 3   # 15m candles (incl. the tap) whose high/low must be broken
+HTF_LEVEL_ATR = 0.25     # 4H level counts if within this x 1H ATR of the zone
+# Chosen by research/smc_filters.py (tune 2026-07-17..11-13, verify 11-14..12-13):
+# rejection + htf raised the profit factor 1.42 -> 2.67 and cut the max
+# drawdown 53% -> 21% when tuning, and held up on the unseen month
+# (PF 1.11 -> 1.82, DD 62% -> 19%). ltf, cooldown, pd, rsi_ema, sweep, volume
+# didn't help and stay off.
+DEFAULT_FILTERS = ("rejection", "htf")
 
 
 def _atr(df, period=14):
@@ -51,7 +84,7 @@ def _atr(df, period=14):
     return float(np.mean(tr[-period:])) if len(tr) else 0.0
 
 
-def find_zones(df, atr):
+def find_zones(df, atr, fresh_only=True):
     """Fresh order blocks and FVGs in the window: list of dicts
     {kind: OB/FVG, side: bull/bear, top, bottom, formed_at (bar index)}."""
     o, h, l, c = (df[k].to_numpy(float) for k in ("open", "high", "low", "close"))
@@ -64,16 +97,16 @@ def find_zones(df, atr):
             prior_high = h[j - STRUCTURE_BARS:j + 1].max()
             prior_low = l[j - STRUCTURE_BARS:j + 1].min()
             if c[j] < o[j] and c[k] > prior_high and c[k] - o[j + 1] >= IMPULSE_ATR * atr:
-                zones.append({"kind": "OB", "side": "bull", "top": h[j], "bottom": l[j], "formed_at": k})
+                zones.append({"kind": "OB", "side": "bull", "top": h[j], "bottom": l[j], "formed_at": k, "origin": j})
                 break
             if c[j] > o[j] and c[k] < prior_low and o[j + 1] - c[k] >= IMPULSE_ATR * atr:
-                zones.append({"kind": "OB", "side": "bear", "top": h[j], "bottom": l[j], "formed_at": k})
+                zones.append({"kind": "OB", "side": "bear", "top": h[j], "bottom": l[j], "formed_at": k, "origin": j})
                 break
     for k in range(start, n):
         if l[k] - h[k - 2] >= FVG_MIN_ATR * atr:
-            zones.append({"kind": "FVG", "side": "bull", "top": l[k], "bottom": h[k - 2], "formed_at": k})
+            zones.append({"kind": "FVG", "side": "bull", "top": l[k], "bottom": h[k - 2], "formed_at": k, "origin": k - 2})
         if l[k - 2] - h[k] >= FVG_MIN_ATR * atr:
-            zones.append({"kind": "FVG", "side": "bear", "top": l[k - 2], "bottom": h[k], "formed_at": k})
+            zones.append({"kind": "FVG", "side": "bear", "top": l[k - 2], "bottom": h[k], "formed_at": k, "origin": k - 2})
     fresh = []
     for z in zones:
         after = slice(z["formed_at"] + 1, n)
@@ -81,8 +114,28 @@ def find_zones(df, atr):
             touched = (l[after] <= z["top"]).any()
         else:
             touched = (h[after] >= z["bottom"]).any()
-        if not touched and z["top"] > z["bottom"]:
+        if (not touched or not fresh_only) and z["top"] > z["bottom"]:
             fresh.append(z)
+    # Extra facts for the optional filters (see FILTERS).
+    vol = df["volume"].to_numpy(float) if "volume" in df else None
+    vol_ma = df["vol_ma"].to_numpy(float) if "vol_ma" in df else None
+    for z in fresh:
+        org, k = z["origin"], z["formed_at"]
+        if vol is not None and vol_ma is not None:
+            impulse = vol[org + 1:k + 1].max() if k > org else vol[k]
+            base = vol_ma[k]
+            z["volume_ok"] = bool(base != base or impulse >= base)  # NaN baseline -> don't block
+        else:
+            z["volume_ok"] = True
+        recent = slice(max(0, org - SWEEP_RECENT), k + 1)
+        before = slice(max(0, org - SWEEP_LOOKBACK), max(0, org - SWEEP_RECENT))
+        if before.stop > before.start:
+            if z["side"] == "bull":
+                z["sweep"] = bool(l[recent].min() < l[before].min())
+            else:
+                z["sweep"] = bool(h[recent].max() > h[before].max())
+        else:
+            z["sweep"] = False
     return fresh
 
 
@@ -118,11 +171,60 @@ class SMC:
     run_prefix = "smc_"
     tiers = ("OB", "FVG")
 
-    def __init__(self):
+    def __init__(self, filters=None):
         self._h4_src, self._h4 = None, None
+        self.filters = frozenset(DEFAULT_FILTERS if filters is None else filters)
+        unknown = self.filters - set(FILTERS)
+        if unknown:
+            raise ValueError(f"unknown SMC filters: {sorted(unknown)}")
+        if self.filters:
+            self.label = f"{SMC.label} + {', '.join(f for f in FILTERS if f in self.filters)}"
+        self.needs_ltf = "ltf" in self.filters
+        self.cooldown = (COOLDOWN_LOSSES, COOLDOWN_HOURS) if "cooldown" in self.filters else None
+        self._ltf_t, self._ltf = None, None
+
+    def set_ltf(self, df):
+        """15m candles for the "ltf" confirmation (strategy_core passes them;
+        live: closed candles only)."""
+        if df is None or not len(df):
+            self._ltf_t, self._ltf = None, None
+            return
+        df = df.sort_values("datetime").reset_index(drop=True)
+        t = pd.to_datetime(df["datetime"], utc=True)
+        self._ltf_t = t.to_numpy(dtype="datetime64[ns]")
+        self._ltf = {k: df[k].to_numpy(float) for k in ("open", "high", "low", "close")}
+
+    def _ltf_confirm(self, key, s, bar, atr):
+        """(entry, stop) from a 15m market-structure shift inside the tapping
+        1H bar, or None if there's none."""
+        if self._ltf_t is None:
+            return None
+        start = pd.Timestamp(bar["datetime"])
+        start = (start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")).tz_localize(None)
+        a = np.searchsorted(self._ltf_t, np.datetime64(start, "ns"))
+        b = np.searchsorted(self._ltf_t, np.datetime64(start + pd.Timedelta(hours=1), "ns"))
+        if b - a < 2:
+            return None
+        h, l, c = self._ltf["high"], self._ltf["low"], self._ltf["close"]
+        for t in range(a, b):
+            if (l[t] <= s["entry"]) if key == "buy" else (h[t] >= s["entry"]):
+                break
+        else:
+            return None
+        lo = max(0, t - LTF_STRUCTURE_BARS + 1)
+        ref = h[lo:t + 1].max() if key == "buy" else l[lo:t + 1].min()
+        for q in range(t + 1, b):
+            if (c[q] > ref) if key == "buy" else (c[q] < ref):
+                if key == "buy":
+                    stop = l[t:q + 1].min() - SL_BUFFER_ATR * atr
+                    return (float(c[q]), float(stop)) if stop < c[q] else None
+                stop = h[t:q + 1].max() + SL_BUFFER_ATR * atr
+                return (float(c[q]), float(stop)) if stop > c[q] else None
+        return None
 
     def summary_flags(self):
-        return {"zone_lookback_bars": ZONE_LOOKBACK, "impulse_atr": IMPULSE_ATR, "fvg_min_atr": FVG_MIN_ATR}
+        return {"zone_lookback_bars": ZONE_LOOKBACK, "impulse_atr": IMPULSE_ATR, "fvg_min_atr": FVG_MIN_ATR,
+                "smc_filters": [f for f in FILTERS if f in self.filters]}
 
     def plan(self, symbol, w1h, w4h):
         if self._h4_src is not w4h:
@@ -134,7 +236,8 @@ class SMC:
         zones = find_zones(w1h, atr) if atr > 0 else []
         plan = {"symbol": symbol, "current_price": price, "atr": atr, "trend_4h": trend or "range",
                 "trend_bias_4h": h4["trend_bias"], "zones": [
-                    {k: (float(v) if isinstance(v, (np.floating, float)) else v) for k, v in z.items() if k != "formed_at"}
+                    {k: (float(v) if isinstance(v, (np.floating, float)) else v) for k, v in z.items()
+                     if k not in ("formed_at", "origin")}
                     for z in zones], "buy": None, "sell": None}
         plan["bias"] = {"bull": "SMC BULLISH (4H) - buy fresh demand zones",
                         "bear": "SMC BEARISH (4H) - sell fresh supply zones"}.get(trend, "SMC NO TREND - no trades")
@@ -142,7 +245,31 @@ class SMC:
             plan["confluence"] = "No 4H trend"
             return plan
         side = "buy" if trend == "bull" else "sell"
-        cands = [z for z in zones if z["side"] == trend
+        if "volume" in self.filters:
+            zones_f = [z for z in zones if z.get("volume_ok", True)]
+        else:
+            zones_f = zones
+        if "sweep" in self.filters:
+            zones_f = [z for z in zones_f if z.get("sweep")]
+        if "pd" in self.filters:
+            sh = w1h.loc[w1h["swing_high"], "high"]
+            sl_ = w1h.loc[w1h["swing_low"], "low"]
+            if len(sh) and len(sl_):
+                eq = (float(sh.iloc[-1]) + float(sl_.iloc[-1])) / 2
+                plan["equilibrium"] = eq
+                zones_f = [z for z in zones_f if (z["top"] < eq if trend == "bull" else z["bottom"] > eq)]
+        if "htf" in self.filters:
+            atr4 = _atr(w4h)
+            zones4 = [z4 for z4 in find_zones(w4h, atr4, fresh_only=False) if z4["side"] == trend] if atr4 > 0 else []
+            h4_levels = h4["support"] if trend == "bull" else h4["resistance"]
+            pad = HTF_LEVEL_ATR * atr
+
+            def htf_ok(z):
+                if any(z["bottom"] <= z4["top"] and z["top"] >= z4["bottom"] for z4 in zones4):
+                    return True
+                return any(z["bottom"] - pad <= lv <= z["top"] + pad for lv in h4_levels)
+            zones_f = [z for z in zones_f if htf_ok(z)]
+        cands = [z for z in zones_f if z["side"] == trend
                  and ((z["top"] < price) if side == "buy" else (z["bottom"] > price))
                  and abs(price - (z["top"] if side == "buy" else z["bottom"])) <= MAX_DISTANCE_ATR * atr]
         if not cands:
@@ -165,6 +292,23 @@ class SMC:
         plan["confluence"] = f"Fresh {z['kind']} {z['bottom']:.6g}-{z['top']:.6g}"
         return plan
 
+    def _confirmed(self, key, s, bar):
+        o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+        if "rejection" in self.filters:
+            rng = h - l
+            if key == "buy":
+                ok = c > s["entry"] and (c > o or (rng > 0 and (min(o, c) - l) >= 0.5 * rng))
+            else:
+                ok = c < s["entry"] and (c < o or (rng > 0 and (h - max(o, c)) >= 0.5 * rng))
+            if not ok:
+                return False
+        if "rsi_ema" in self.filters:
+            rsi, ema50 = float(bar["rsi14"]), float(bar["ema50"])
+            ok = (rsi <= 50 and c > ema50) if key == "buy" else (rsi >= 50 and c < ema50)
+            if not ok:
+                return False
+        return True
+
     def signal(self, plan, bar):
         for key, side in (("buy", "BUY"), ("sell", "SELL")):
             s = plan.get(key)
@@ -173,9 +317,20 @@ class SMC:
             low, high = float(bar["low"]), float(bar["high"])
             touched = low <= s["entry"] if key == "buy" else high >= s["entry"]
             holds = low > s["sl"] if key == "buy" else high < s["sl"]
+            if touched and holds and not self._confirmed(key, s, bar):
+                return None, True  # touched the zone but failed the confirmation filters
             if touched and holds:
-                return {"side": side, "entry_price": s["entry"], "sl": s["sl"], "t1": s["t1"], "t2": s["t2"],
-                        "t3": s["t3"], "bias": plan["bias"], "confluence": plan["confluence"],
+                entry, sl, t1, t2, t3 = s["entry"], s["sl"], s["t1"], s["t2"], s["t3"]
+                if "ltf" in self.filters:
+                    got = self._ltf_confirm(key, s, bar, plan.get("atr") or 0.0)
+                    if got is None:
+                        return None, True  # no 15m structure shift inside the tapping hour
+                    entry, sl = got
+                    if not ((entry < t1) if key == "buy" else (entry > t1)):
+                        return None, True  # confirmation came too late - already at T1
+                    t1, t2, t3, _ = enforce_min_reward(key, entry, sl, t1, t2, t3)
+                return {"side": side, "entry_price": entry, "sl": sl, "t1": t1, "t2": t2,
+                        "t3": t3, "bias": plan["bias"], "confluence": plan["confluence"],
                         "confluence_tier": s["zone_kind"], "setup": key}, False
             if touched:
                 return None, True  # the zone was broken through - no trade

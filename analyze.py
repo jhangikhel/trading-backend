@@ -101,6 +101,47 @@ def ema(series, span):
     return series.ewm(span=span, adjust=False).mean()
 
 
+def last_atr(df, period=14):
+    """Average True Range of the last `period` bars (simple mean of TR) - one number."""
+    h, l, c = (df[k].to_numpy(float) for k in ("high", "low", "close"))
+    if len(c) < 2:
+        return 0.0
+    prev = np.concatenate([[c[0]], c[:-1]])
+    tr = np.maximum(h - l, np.maximum(np.abs(h - prev), np.abs(l - prev)))
+    return float(np.mean(tr[-period:]))
+
+
+def compute_adx(df, period=14):
+    """Wilder's ADX (trend strength, 0-100) at the last bar of `df`."""
+    h, l, c = (df[k].to_numpy(float) for k in ("high", "low", "close"))
+    n = len(c)
+    if n < 2 * period + 1:
+        return float("nan")
+    up = h[1:] - h[:-1]
+    down = l[:-1] - l[1:]
+    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+    tr = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])))
+
+    def wilder(x):
+        out = np.empty_like(x)
+        out[period - 1] = x[:period].sum()
+        for i in range(period, len(x)):
+            out[i] = out[i - 1] - out[i - 1] / period + x[i]
+        return out[period - 1:]
+
+    atr, pdm, mdm = wilder(tr), wilder(plus_dm), wilder(minus_dm)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pdi = 100 * pdm / atr
+        mdi = 100 * mdm / atr
+        dx = 100 * np.abs(pdi - mdi) / (pdi + mdi)
+    dx = np.nan_to_num(dx)
+    adx = dx[:period].mean()
+    for v in dx[period:]:
+        adx = (adx * (period - 1) + v) / period
+    return float(adx)
+
+
 def compute_rsi(series, period=14):
     """Standard Wilder-smoothed RSI. Only depends on data up to and
     including each index - safe to precompute on a trailing window with
@@ -480,7 +521,7 @@ def compute_target_methods(df, entry, sl, direction):
     }
 
 
-def build_trade_plan(h4, h1, m15):
+def build_trade_plan(h4, h1, m15, stop_buffer=None):
     """
     Strategy applied: "Multi-Timeframe Trend-Aligned Support/Resistance
     Pullback" (MTF-TASR) - a classic top-down price-action approach:
@@ -527,14 +568,18 @@ def build_trade_plan(h4, h1, m15):
         bias, confluence = "RANGE / NEUTRAL - trade both sides at extremes", "LOW PROBABILITY / RANGE-ONLY - no clear 4H trend, use reduced size, fade range edges only"
 
     buy_entry = m15["nearest_support"]
-    buy_sl = min(m15["structure_low"], buy_entry * 0.997)
+    # Stop: the structure low with a 0.3% minimum gap below the entry - or,
+    # with stop_buffer (e.g. 0.5 x ATR), that buffer below the structure/entry.
+    buy_sl = (min(m15["structure_low"], buy_entry) - stop_buffer if stop_buffer
+              else min(m15["structure_low"], buy_entry * 0.997))
     buy_risk = buy_entry - buy_sl
     measured_buy = buy_entry + buy_risk * 1.5
     structural_buy = h1["nearest_resistance"]
     buy_t1, buy_t2 = order_targets(buy_entry, buy_risk, measured_buy, structural_buy, "up")
 
     sell_entry = m15["nearest_resistance"]
-    sell_sl = max(m15["structure_high"], sell_entry * 1.003)
+    sell_sl = (max(m15["structure_high"], sell_entry) + stop_buffer if stop_buffer
+               else max(m15["structure_high"], sell_entry * 1.003))
     sell_risk = sell_sl - sell_entry
     measured_sell = sell_entry - sell_risk * 1.5
     structural_sell = h1["nearest_support"]

@@ -419,6 +419,25 @@ targets):
   `smc_backtest.py` (`/smc/backtest/data`, run ids prefixed `smc_`); symbols
   run in parallel processes. `/smc/setups` shows the live SMC plan per symbol.
 
+### 6.4e Strategy settings chosen by backtest
+
+Optional confirmations live in the strategies as switches (`smc.FILTERS`,
+`strategy_pa.OPTIONS`); the defaults were chosen by walk-forward studies -
+pick on 120 days (2026-07-17..11-13), confirm on the next 30 unseen days
+(11-14..12-13), keep a switch only if the profit factor goes up without a
+higher max drawdown. Re-run with `python research/smc_filters.py` and
+`python research/pa_indicators.py` (options: `--base`, `--candidates`, dates).
+
+| Strategy | Switched on | Profit factor (tune / unseen) | Max drawdown (tune / unseen) |
+|---|---|---|---|
+| SMC, before | - | 1.42 / 1.11 | 53% / 62% |
+| SMC, now | `rejection` (touching bar closes back out of the zone as a rejection) + `htf` (1H zone overlaps a 4H OB/FVG or sits at a 4H level) | 2.67 / 1.82 | 21% / 19% |
+| Price action, before | - | 6.52 / 7.46 | 23% / 5% |
+| Price action, now | `adx` (trend setups only when 4H ADX(14) > 20) | 6.51 / 9.60 | 14% / 5% |
+
+Tested and left off: SMC `pd`, `rsi_ema`, `sweep`, `volume`, `ltf` (15m
+structure shift), `cooldown`; price action `ema200`, `atr_stop`.
+
 ### 6.4c Three targets and trailing stop
 
 Every futures position (strategy and Price Trigger rules, paper and live)

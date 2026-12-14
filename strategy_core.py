@@ -205,14 +205,43 @@ def decide(strategy, plan, bar):
             "reason": f"[{strategy.label}] {bar_time}: {why} ({bias})."}
 
 
-def simulate_symbol(strategy, symbol, df_1h, df_4h):
+M15 = pd.Timedelta(minutes=15)
+
+
+def cooldown_reason(strategy, bar_time, until):
+    return (f"[{strategy.label}] {bar_time}: paused after {strategy.cooldown[0]} losses in a row - "
+            f"no new entries until {until}.")
+
+
+def cooldown_until(strategy, closed):
+    """closed: this strategy's finished trades on one symbol, oldest first,
+    as (exit_reason, exit_time). Returns the time the pause ends, or None.
+    A pause starts when the last `n` trades were all stop-outs ("SL")."""
+    rule = getattr(strategy, "cooldown", None)
+    if not rule:
+        return None
+    n, hours = rule
+    streak = 0
+    until = None
+    for reason, when in closed:
+        streak = streak + 1 if reason == "SL" else 0
+        if streak >= n:
+            until = pd.Timestamp(when) + pd.Timedelta(hours=hours)
+            streak = 0
+    return until
+
+
+def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
     """Walk-forward replay of one symbol. Returns (trades, rejected_by_filters,
     decisions): decisions has one row per evaluated bar (decide()) plus one per
     partial/final exit, worded like the live decision log."""
+    if hasattr(strategy, "set_ltf"):
+        strategy.set_ltf(df_15m)
     win = _Windows(df_1h, df_4h)
     n = len(win.df_1h)
     trades, rejected, decisions = [], 0, []
     open_trade, plan = None, None
+    pause_until = None
     for i in range(min(TRAIL_WINDOW_1H, n - 1), n):
         prepared = win.h1(i)
         bar = prepared.iloc[-1]
@@ -228,6 +257,11 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h):
             if closed:
                 trades.append(open_trade)
                 open_trade = None
+                pause_until = cooldown_until(strategy, [(t["exit_reason"], t["exit_time"]) for t in trades])
+        elif plan is not None and pause_until is not None and pd.Timestamp(now) < pause_until:
+            decisions.append({"bar_time": str(now), "symbol": symbol, "strategy": strategy.name,
+                              "action": "NO_SIGNAL", "side": None, "price": float(bar["close"]),
+                              "reason": cooldown_reason(strategy, str(now), pause_until)})
         elif plan is not None:
             d = decide(strategy, plan, bar)
             rejected += int(d["rejected"])
@@ -249,13 +283,19 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h):
     return trades, rejected, decisions
 
 
+def load_ltf(data_dir, symbol):
+    p = os.path.join(data_dir, f"{symbol}_15m.csv")
+    return pd.read_csv(p, parse_dates=["datetime"]) if os.path.exists(p) else None
+
+
 def _simulate_job(job):
     strategy, symbol, data_dir = job
     df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
     df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
     if len(df_1h) < 50 or len(df_4h) < 20:
         return [], 0, []
-    return simulate_symbol(strategy, symbol, df_1h, df_4h)
+    df_15m = load_ltf(data_dir, symbol) if getattr(strategy, "needs_ltf", False) else None
+    return simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m)
 
 
 def run_backtest(strategy, from_date, to_date, run_id=None):
@@ -263,7 +303,8 @@ def run_backtest(strategy, from_date, to_date, run_id=None):
     stores the run (analysis_store). Returns (summary, trades, equity_curve, dir)."""
     if run_id is None:
         run_id = f"{strategy.run_prefix}{from_date}_{to_date}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-    data_dir = fetch_range_for_backtest(from_date, to_date, run_id)
+    data_dir = fetch_range_for_backtest(from_date, to_date, run_id,
+                                        with_15m=getattr(strategy, "needs_ltf", False))
     from_unix = to_unix(from_date)
 
     all_trades, rejected = [], 0
@@ -360,13 +401,15 @@ def summarize(strategy, trades, equity, max_dd):
 
 
 # ---------------------------------------------------------------- live
-def live_signal(strategy, symbol, df_1h, df_4h, now=None):
+def live_signal(strategy, symbol, df_1h, df_4h, now=None, df_15m=None):
     """The backtest's decision for the newest CLOSED 1H bar: plan from the
     window ending at the bar before it, signal tested on it. Returns
     {"bar_time", "plan", "setup", "rejected", "next_plan"}; next_plan is the
     plan that will apply to the next bar (shown on the Charts / report)."""
     df_1h = closed_only(df_1h, H1, now)
     df_4h = closed_only(df_4h, H4, now)
+    if hasattr(strategy, "set_ltf"):
+        strategy.set_ltf(closed_only(df_15m, M15, now) if df_15m is not None else None)
     win = _Windows(df_1h, df_4h)
     i = len(win.df_1h) - 1
     if i < 1:
