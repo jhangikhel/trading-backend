@@ -27,6 +27,12 @@ Safety
     phrase "SELL OPTIONS". Triggers are confirmed the same way at creation.
   - Option triggers remember their mode and never fire in another mode.
   - The kill switch cancels option triggers and closes open option positions.
+  - Option triggers that BUY an option may carry exits on the UNDERLYING's
+    price (stop-loss, T1-T3; option_exit_plans): after the fill, 65% of the
+    contracts are sold when the underlying reaches T1, 25% at T2 and the rest
+    at T3; the stop (all remaining contracts) moves to the entry after T1 and
+    to T1 after T2 - the same rules as futures (trade_rules). T1 is at least
+    1.5x the stop distance.
   - Expired positions are settled at intrinsic value (approximate
     settlement price: the perp's 1-minute close at expiry; on live
     accounts Delta settles the real cash itself).
@@ -43,7 +49,8 @@ import credential_store as cs
 import db
 import options_market as om
 import risk_manager as rm
-from db import option_fills, option_positions, option_triggers
+import trade_rules
+from db import option_exit_plans, option_fills, option_positions, option_triggers
 from delta_broker import DeltaBroker, DeltaBrokerError
 
 SELL_PHRASE = "SELL OPTIONS"
@@ -295,9 +302,19 @@ def positions(include_closed=50):
             quotes.update(om.tickers(u))
         except Exception:
             pass
+    plans = {}
+    if open_rows:
+        with db.begin() as conn:
+            for e in conn.execute(select(option_exit_plans).where(
+                    option_exit_plans.c.position_id.in_([r.id for r in open_rows]),
+                    option_exit_plans.c.status == "active")):
+                plans[e.position_id] = _plan_view(e)
     items = []
     for r in open_rows:
         v = _pos_view(r)
+        v["exits"] = plans.get(r.id)
+        for k in ("current_stop", "t1", "t2", "t3", "targets_hit"):
+            v[f"exit_{k}"] = (v["exits"] or {}).get(k)
         q = quotes.get(r.product_symbol) or {}
         direction = 1 if r.side == "long" else -1
         mark = q.get("mark")
@@ -360,11 +377,25 @@ def settle_expired():
 
 
 # ---------------------------------------------------------------- triggers
+def _plan_view(e):
+    if e is None:
+        return None
+    return {"id": e.id, "status": e.status, "direction": e.direction, "entry_level": e.entry_level,
+            "stop_loss": e.stop_loss, "t1": e.t1, "t2": e.t2, "t3": e.t3, "current_stop": e.current_stop,
+            "targets_hit": e.targets_hit, "initial_contracts": e.initial_contracts, "note": e.note,
+            "position_id": e.position_id, "trigger_id": e.trigger_id}
+
+
 def _trigger_view(r):
     d = dict(r._mapping)
     d["condition"] = d.pop("direction")
     for k in ("expiry", "created_at", "triggered_at"):
         d[k] = db.iso(d[k])
+    with db.begin() as conn:
+        e = conn.execute(select(option_exit_plans).where(option_exit_plans.c.trigger_id == r.id)).first()
+    d["exits"] = _plan_view(e)
+    for k in ("stop_loss", "t1", "t2", "t3"):
+        d[f"exit_{k}"] = getattr(e, k) if e is not None else None
     return d
 
 
@@ -375,8 +406,36 @@ def list_triggers(limit=200):
     return [_trigger_view(r) for r in rows]
 
 
+def _exit_levels(p, trigger_price, exits):
+    """Validated {direction, stop_loss, t1, t2, t3, note} for a trigger's
+    exits (underlying levels), or None when no exits were asked for."""
+    if not exits or all(exits.get(k) is None for k in ("stop_loss", "t1", "t2", "t3")):
+        return None
+    sl, t1 = exits.get("stop_loss"), exits.get("t1")
+    if not sl or not t1:
+        raise OptionsError("Exits need at least a stop-loss and T1 (underlying prices).")
+    direction = "buy" if p["option_type"] == "call" else "sell"     # call profits as the underlying rises
+    entry = float(trigger_price)
+    if (direction == "buy" and sl >= entry) or (direction == "sell" and sl <= entry):
+        raise OptionsError(f"For a {p['option_type'].upper()} the stop-loss must be "
+                           f"{'below' if direction == 'buy' else 'above'} the trigger price {entry:g}.")
+    t2, t3 = exits.get("t2"), exits.get("t3")
+    if t2 is None or t3 is None:
+        d2, d3 = trade_rules.default_targets(direction, entry, t1)
+        t2, t3 = t2 or d2, t3 or d3
+    t1n, t2n, t3n, adjusted = trade_rules.enforce_min_reward(direction, entry, float(sl), float(t1), float(t2), float(t3))
+    err = trade_rules.validate_targets(direction, entry, t1n, t2n, t3n)
+    if err:
+        raise OptionsError(err)
+    note = (f"T1 moved {t1:g} -> {t1n:g} (T1 must be at least {trade_rules.MIN_T1_R:g}x the stop distance)"
+            if adjusted else None)
+    return {"direction": direction, "stop_loss": float(sl), "t1": t1n, "t2": t2n, "t3": t3n, "note": note}
+
+
 def create_trigger(symbol, condition, trigger_price, action, contracts, slippage_pct=DEFAULT_SLIPPAGE_PCT,
-                   confirm=False, phrase=None, note=None, created_by=None):
+                   confirm=False, phrase=None, note=None, created_by=None, exits=None):
+    """exits: optional {"stop_loss","t1","t2","t3"} on the UNDERLYING's price
+    (BUY triggers only) - managed automatically after the fill."""
     if condition not in ("above", "below"):
         raise OptionsError("condition must be 'above' or 'below'")
     if action not in ("buy", "sell"):
@@ -400,9 +459,16 @@ def create_trigger(symbol, condition, trigger_price, action, contracts, slippage
     if condition == "below" and current <= trigger_price:
         raise OptionsError(f"{p['underlying']} is already below {trigger_price:g} (now {current:g}) - it would fire immediately.")
 
+    levels = _exit_levels(p, trigger_price, exits)
+    if levels and action != "buy":
+        raise OptionsError("Automatic stop-loss / targets are for BUY triggers (long calls or puts) only.")
+
     mode = rm.get_mode()
     with db.begin() as conn:
         pos = _open_position(conn, mode, symbol)
+    if levels and pos is not None:
+        raise OptionsError(f"A {mode} position in {symbol} is already open - close it first, so the automatic "
+                           f"exits manage only this trade.")
     effect, new_side = _plan(pos, action, contracts)
     _check_new_exposure(pos, effect, contracts)
     _check_confirmation(mode, effect, new_side, confirm, phrase)
@@ -414,9 +480,18 @@ def create_trigger(symbol, condition, trigger_price, action, contracts, slippage
             expiry=_expiry_dt(p), side=action, contracts=contracts, max_slippage_pct=slippage_pct or 0, mode=mode,
             note=(note or "").strip()[:200] or None, status="active", created_by=created_by,
             price_at_creation=current)).inserted_primary_key[0]
+        if levels:
+            conn.execute(option_exit_plans.insert().values(
+                trigger_id=tid, mode=mode, underlying=p["underlying"], watch_symbol=om.UNDERLYINGS[p["underlying"]],
+                direction=levels["direction"], entry_level=trigger_price, stop_loss=levels["stop_loss"],
+                t1=levels["t1"], t2=levels["t2"], t3=levels["t3"], current_stop=levels["stop_loss"],
+                status="pending", note=levels["note"]))
         row = conn.execute(select(option_triggers).where(option_triggers.c.id == tid)).first()
     text = (f"Option trigger #{tid}: when {p['underlying']} goes {condition} {trigger_price:g} -> "
             f"{action.upper()} {contracts}x {symbol} ({mode} mode)")
+    if levels:
+        text += (f"; exits on {p['underlying']}: SL {levels['stop_loss']:g}, T1 {levels['t1']:g}, "
+                 f"T2 {levels['t2']:g}, T3 {levels['t3']:g}")
     rm.log_decision(p["underlying"], "OPTION_TRIGGER_CREATED", text, {"trigger_id": tid})
     app_logger.log_info("options", text)
     return _trigger_view(row)
@@ -451,6 +526,11 @@ def _fire(t, price):
         return "failed", None, f"Not executed: {e}"
     if not res.get("fill"):
         return "failed", None, res["message"]
+    with db.begin() as conn:
+        conn.execute(option_exit_plans.update().where(option_exit_plans.c.trigger_id == t.id,
+                                                      option_exit_plans.c.status == "pending").values(
+            status="active", position_id=res["position"]["id"], entry_level=price,
+            initial_contracts=res["fill"]["contracts"]))
     return "triggered", res["position"]["id"], res["message"]
 
 
@@ -494,9 +574,96 @@ def check_triggers(prices_for):
             "options", f"Option trigger #{t.id} {status}: {text}")
 
 
+def _cancel_orphan_plans():
+    """Pending exit plans whose trigger is no longer active/executing
+    (cancelled, expired, failed) will never get a position."""
+    with db.begin() as conn:
+        live = select(option_triggers.c.id).where(option_triggers.c.status.in_(("active", "executing")))
+        conn.execute(option_exit_plans.update().where(option_exit_plans.c.status == "pending",
+                                                      option_exit_plans.c.trigger_id.not_in(live))
+                     .values(status="cancelled", note="Trigger did not fill - no exits to manage"))
+
+
+def _plan_note(plan_id, text, status=None, **values):
+    with db.begin() as conn:
+        conn.execute(option_exit_plans.update().where(option_exit_plans.c.id == plan_id).values(
+            note=text[:1000], **({"status": status} if status else {}), **values))
+
+
+def _sell(pos, contracts, why, e):
+    """Sells `contracts` of a long option position for an exit. Returns the
+    number actually sold (live orders are IOC and can fill partly/not at all)."""
+    res = place_order(pos.product_symbol, "sell", contracts, "market", slippage_pct=20, confirm=True,
+                      source="option_exit", note=f"exit plan #{e.id}: {why}", mode=pos.mode,
+                      skip_confirmation=True)
+    return (res.get("fill") or {}).get("contracts", 0), res["message"]
+
+
+def manage_exits(prices_for):
+    """Applies stop-loss / T1-T3 (on the underlying's price) to every active
+    exit plan. Runs in the price monitor loop (every few seconds)."""
+    _cancel_orphan_plans()
+    with db.begin() as conn:
+        plans = conn.execute(select(option_exit_plans).where(option_exit_plans.c.status == "active")).all()
+    if not plans:
+        return
+    prices = prices_for({e.watch_symbol for e in plans})
+    mode = rm.get_mode()
+    for e in plans:
+        with db.begin() as conn:
+            pos = conn.execute(select(option_positions).where(option_positions.c.id == e.position_id)).first()
+        if pos is None or pos.status != "open" or pos.contracts <= 0:
+            _plan_note(e.id, f"Position {'closed' if pos is not None else 'missing'} - exits finished.", "done")
+            continue
+        if pos.mode != mode:
+            continue        # a paper position can't be closed in live mode (and vice versa); wait
+        price = prices.get(e.watch_symbol)
+        if price is None:
+            continue
+        buy = e.direction == "buy"
+        try:
+            stop_hit = price <= e.current_stop if buy else price >= e.current_stop
+            if stop_hit:
+                why = trade_rules.stop_reason(e.targets_hit)
+                sold, msg = _sell(pos, pos.contracts, f"{why} at {e.underlying} {price:g}", e)
+                left = pos.contracts - sold
+                text = f"{why}: {e.underlying} {price:g} crossed the stop {e.current_stop:g} - {msg}"
+                _plan_note(e.id, text if left == 0 else text + f" ({left} contracts still open - retrying)",
+                           "done" if left == 0 else None)
+                if sold:
+                    rm.log_decision(e.underlying, f"OPTION_EXIT_{why}", text, {"position_id": pos.id, "plan_id": e.id})
+                continue
+            hit, stop, contracts_left = e.targets_hit, e.current_stop, pos.contracts
+            splits = trade_rules.split_contracts(e.initial_contracts or pos.contracts)
+            for k, level in ((1, e.t1), (2, e.t2), (3, e.t3)):
+                if hit >= k or not (price >= level if buy else price <= level):
+                    continue
+                n = contracts_left if k == 3 else min(splits[k - 1], contracts_left)
+                sold, msg = (_sell(pos, n, f"T{k} at {e.underlying} {price:g}", e) if n > 0 else (0, "nothing to sell"))
+                if n > 0 and sold == 0:
+                    _plan_note(e.id, f"T{k} reached ({e.underlying} {price:g}) but the sell didn't fill: {msg} - retrying")
+                    break
+                contracts_left -= sold
+                hit = k
+                stop = trade_rules.trailing_stop(e.direction, hit, e.entry_level, e.t1, stop)
+                text = (f"T{k}: {e.underlying} {price:g} reached {level:g} - sold {sold} of {pos.contracts}; "
+                        f"stop now {stop:g}. {msg}")
+                done = k == 3 or contracts_left <= 0
+                _plan_note(e.id, text, "done" if done else None, targets_hit=hit, current_stop=stop)
+                rm.log_decision(e.underlying, f"OPTION_EXIT_T{k}", text, {"position_id": pos.id, "plan_id": e.id})
+                if done:
+                    break
+                with db.begin() as conn:
+                    pos = conn.execute(select(option_positions).where(option_positions.c.id == pos.id)).first()
+        except OptionsError as ex:
+            if (e.note or "") != f"Exit failed: {ex}":
+                app_logger.log_warning("options", f"Option exit plan #{e.id} ({pos.product_symbol}) failed: {ex}")
+            _plan_note(e.id, f"Exit failed: {ex}")
+
+
 def monitor_pass(prices_for):
     """Called by the price-trigger monitor every few seconds."""
-    for step in (settle_expired, lambda: check_triggers(prices_for)):
+    for step in (settle_expired, lambda: check_triggers(prices_for), lambda: manage_exits(prices_for)):
         try:
             step()
         except Exception as e:

@@ -435,3 +435,57 @@ def levels():
     import analysis_store  # local import: keeps the trading router light at startup
     generated_at, items = analysis_store.load_plan_levels()
     return {"generated_at": generated_at, "items": items}
+
+
+# ---------------- Option trades from the live report ----------------
+def _option_role(bias, option_type):
+    """Same labels as the live PDF's options table (build_pdf.build_options_table)."""
+    bias = bias or ""
+    if "RANGE" in bias:
+        return "at support bounce" if option_type == "call" else "at resistance rejection"
+    if "SELL-ON-RISE" in bias or "Downtrend" in bias:
+        return "counter-trend / range-fade" if option_type == "call" else "primary - bias-aligned"
+    return "primary - bias-aligned" if option_type == "call" else "counter-trend / range-fade"
+
+
+@router.get("/report/options", summary="The option trades printed in the live PDF, with the underlying's entry, SL and T1-T3")
+def report_options():
+    """One row per symbol x expiry horizon (fast / swing) x CALL / PUT, exactly
+    the ATM options the live PDF lists, joined with that report's trade plan:
+    a CALL uses the BUY setup's levels, a PUT the SELL setup's (prices of the
+    underlying). `condition` is how an option trigger at the entry would fire
+    given the price now (entry below the price -> 'below')."""
+    import analysis_store
+    rows = analysis_store.load_options_summary()
+    generated_at, levels = analysis_store.load_plan_levels()
+    by_symbol = {lv["symbol"]: lv for lv in levels}
+    try:
+        prices = pt.cached_mark_prices()
+    except Exception:
+        prices = {}
+    now = datetime.now(timezone.utc)
+    items = []
+    for r in rows:
+        sym = r["symbol"]
+        lv = by_symbol.get(sym) or {}
+        price = prices.get(sym) or r.get("spot")
+        expiry = r.get("expiry")
+        try:
+            expired = datetime.fromisoformat(str(expiry).replace("Z", "+00:00")) <= now
+        except ValueError:
+            expired = False
+        for opt, side in (("call", "buy"), ("put", "sell")):
+            plan = lv.get(side) or {}
+            entry = plan.get("entry")
+            items.append({
+                "id": f"{sym}:{r['horizon']}:{opt}", "symbol": sym, "underlying": sym.replace("USD", ""),
+                "horizon": r["horizon"], "expiry": expiry, "days_left": r.get("days_left"), "expired": expired,
+                "bias": r.get("bias"), "option_type": opt, "role": _option_role(r.get("bias"), opt),
+                "option_symbol": r.get(f"{opt}_symbol"), "strike": r.get(f"{opt}_strike"),
+                "premium": r.get(f"{opt}_premium"), "delta": r.get(f"{opt}_delta"),
+                "breakeven": r.get(f"{opt}_be"), "spot_at_report": r.get("spot"), "price_now": price,
+                "setup": side, "entry": entry, "stop_loss": plan.get("stop_loss"), "t1": plan.get("target1"),
+                "t2": plan.get("target2"), "t3": plan.get("target3"),
+                "condition": (None if entry is None or price is None else ("below" if price > entry else "above")),
+            })
+    return {"generated_at": generated_at, "items": items}

@@ -6,7 +6,7 @@ Single source of truth for the schema of every persisted table:
   auth        users
   trading     risk_config, trading_mode, positions, trades, decisions,
               daily_pnl, scheduler_state, broker_credentials, price_triggers
-  options     option_positions, option_fills, option_triggers, price_triggers
+  options     option_positions, option_fills, option_triggers, option_exit_plans, price_triggers
   logging     app_logs
   analysis    market_tickers, trade_plans, options_plans, options_summaries,
               iron_condors, option_chain_snapshots
@@ -363,6 +363,38 @@ option_triggers = Table(
     CheckConstraint("status IN ('active', 'executing', 'triggered', 'failed', 'cancelled', 'expired')",
                     name="ck_option_triggers_status"),
     Index("ix_option_triggers_status", "status", "id"),
+)
+
+# Automatic exits for a LONG option bought by an option trigger, managed on the
+# UNDERLYING's price like the futures rules: 65% of the contracts at T1, 25% at
+# T2, the rest at T3; the stop moves to the entry after T1 and to T1 after T2.
+# Created with the trigger (status pending), linked to the position when it
+# fires (active), done when the position is closed / expired.
+option_exit_plans = Table(
+    "option_exit_plans", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("trigger_id", Id, nullable=True, unique=True),
+    Column("position_id", Id, nullable=True),
+    Column("mode", String(10), nullable=False),
+    Column("underlying", String(10), nullable=False),
+    Column("watch_symbol", String(20), nullable=False),
+    Column("direction", String(4), nullable=False),         # buy (call: up) / sell (put: down)
+    Column("entry_level", Money, nullable=False),           # underlying price at fill (trigger level until then)
+    Column("stop_loss", Money, nullable=False),
+    Column("t1", Money, nullable=False),
+    Column("t2", Money, nullable=False),
+    Column("t3", Money, nullable=False),
+    Column("current_stop", Money, nullable=False),
+    Column("targets_hit", Integer, nullable=False, server_default="0"),
+    Column("initial_contracts", Integer, nullable=True),
+    Column("status", String(10), nullable=False, server_default="pending"),
+    Column("note", Text, nullable=True),                    # last exit / error, for the UI
+    Column("created_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc, onupdate=now_utc),
+    CheckConstraint("direction IN ('buy', 'sell')", name="ck_option_exit_plans_direction"),
+    CheckConstraint("status IN ('pending', 'active', 'done', 'cancelled')", name="ck_option_exit_plans_status"),
+    Index("ix_option_exit_plans_status", "status", "id"),
+    Index("ix_option_exit_plans_position", "position_id"),
 )
 
 # ---------------------------------------------------------------- logging

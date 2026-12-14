@@ -69,6 +69,12 @@ class OptionTriggerIn(BaseModel):
     confirm: bool = False
     confirmation_phrase: Optional[str] = Field(None, max_length=40)
     note: Optional[str] = Field(None, max_length=200)
+    # Optional automatic exits for a BUY trigger, as UNDERLYING prices (like the
+    # futures rules: 65% at T1, 25% at T2, rest at T3, trailing stop).
+    stop_loss: Optional[float] = Field(None, gt=0, description="Underlying price: sell everything if crossed")
+    take_profit: Optional[float] = Field(None, gt=0, description="T1 (underlying): sell 65% of the contracts")
+    take_profit_2: Optional[float] = Field(None, gt=0, description="T2 (underlying): sell 25%")
+    take_profit_3: Optional[float] = Field(None, gt=0, description="T3 (underlying): sell the rest")
 
 
 @router.get("/underlyings", summary="Underlyings with listed options")
@@ -128,7 +134,9 @@ def list_triggers(limit: int = Query(200, ge=1, le=1000)):
 def create_trigger(body: OptionTriggerIn, request: Request):
     return _wrap(ot.create_trigger, body.symbol, body.condition, body.trigger_price, body.action, body.contracts,
                  body.slippage_pct, confirm=body.confirm, phrase=body.confirmation_phrase, note=body.note,
-                 created_by=(getattr(request.state, "user", None) or {}).get("username"))
+                 created_by=(getattr(request.state, "user", None) or {}).get("username"),
+                 exits={"stop_loss": body.stop_loss, "t1": body.take_profit, "t2": body.take_profit_2,
+                        "t3": body.take_profit_3})
 
 
 @router.delete("/triggers/{trigger_id}", summary="Cancel an active option trigger")

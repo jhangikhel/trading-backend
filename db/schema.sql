@@ -106,6 +106,35 @@ CREATE TABLE IF NOT EXISTS option_chain_snapshots (
 
 CREATE INDEX ix_option_chain_snapshots_batch_id_id ON option_chain_snapshots (batch_id, id);
 
+CREATE TABLE IF NOT EXISTS option_exit_plans (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	trigger_id BIGINT, 
+	position_id BIGINT, 
+	mode VARCHAR(10) NOT NULL, 
+	underlying VARCHAR(10) NOT NULL, 
+	watch_symbol VARCHAR(20) NOT NULL, 
+	direction VARCHAR(4) NOT NULL, 
+	entry_level FLOAT(53) NOT NULL, 
+	stop_loss FLOAT(53) NOT NULL, 
+	t1 FLOAT(53) NOT NULL, 
+	t2 FLOAT(53) NOT NULL, 
+	t3 FLOAT(53) NOT NULL, 
+	current_stop FLOAT(53) NOT NULL, 
+	targets_hit INTEGER NOT NULL DEFAULT '0', 
+	initial_contracts INTEGER, 
+	status VARCHAR(10) NOT NULL DEFAULT 'pending', 
+	note TEXT, 
+	created_at DATETIME(6) NOT NULL, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_option_exit_plans_direction CHECK (direction IN ('buy', 'sell')), 
+	CONSTRAINT ck_option_exit_plans_status CHECK (status IN ('pending', 'active', 'done', 'cancelled')), 
+	UNIQUE (trigger_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_option_exit_plans_position ON option_exit_plans (position_id);
+CREATE INDEX ix_option_exit_plans_status ON option_exit_plans (status, id);
+
 CREATE TABLE IF NOT EXISTS option_positions (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	mode VARCHAR(10) NOT NULL, 
