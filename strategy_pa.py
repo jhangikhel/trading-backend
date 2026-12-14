@@ -41,8 +41,11 @@ OPTIONS = ("adx", "ema200", "atr_stop", "session", "profit_lock")
 # the PF 7.46 -> 9.60 on the unseen month. ema200 and atr_stop were worse.
 # session + profit_lock (user choice 2026-12-15, paper trading first): on Jan-Oct
 # 2026 (live-style fills, fees) win 41.7% -> 56.7%, PF 0.86 -> 1.17; Nov-Dec
-# (13 trades) 61.5% win, PF 2.07.
-DEFAULT_OPTIONS = ("adx", "session", "profit_lock")
+# (13 trades) 61.5% win, PF 2.07. Later on 2026-12-15 the user removed
+# "session" (entries allowed at any hour again); it stays available as an option.
+# Engine backtest Jan-Oct 2026 for the record: adx + profit_lock 51.4% win,
+# PF 0.89, -8.9R vs adx + session + profit_lock 55.4% win, PF 1.10, +5.5R.
+DEFAULT_OPTIONS = ("adx", "profit_lock")
 SESSION_SKIP_UTC = (7, 13)     # [start, end) hour of the signal bar's open
 LOCK_TRIGGER_R = 1.0
 LOCK_R = 0.3
