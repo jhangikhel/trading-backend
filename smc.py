@@ -73,7 +73,13 @@ SWEEP_LOOKBACK = 25     # ...of the swing low/high formed in the bars before tha
 #   natural_rr the 1H/4H structure target T1 is already >= 1.5R (T1 not pushed
 #              out by the minimum-reward rule)
 #   session    the tap happens 07:00-20:00 UTC (London + New York)
+#   skip_window       no entries on signals whose 1H bar opens 07:00-13:00 UTC
+#                     (12:30-18:30 IST) - SMC's worst window in both research periods
+#   strong_rejection  the tapping bar must CLOSE at least STRONG_REJECTION_ATR x ATR
+#                     beyond the zone edge (a weak close back out of the zone lost most)
+#   skip_btc          no SMC trades on SKIP_SYMBOLS (BTC lost in both periods)
 FILTERS = ("rejection", "pd", "rsi_ema", "sweep", "volume", "ltf", "htf", "cooldown",
+           "skip_window", "strong_rejection", "skip_btc",
            "adx", "ema200", "mid", "recent", "narrow", "displacement", "natural_rr", "session")
 ADX_MIN = 20
 RECENT_BARS = 48
@@ -89,7 +95,14 @@ HTF_LEVEL_ATR = 0.25     # 4H level counts if within this x 1H ATR of the zone
 # drawdown 53% -> 21% when tuning, and held up on the unseen month
 # (PF 1.11 -> 1.82, DD 62% -> 19%). ltf, cooldown, pd, rsi_ema, sweep, volume
 # didn't help and stay off.
-DEFAULT_FILTERS = ("rejection", "htf")
+# skip_window + strong_rejection + skip_btc added 2026-12-15 (user choice, paper
+# first): research/pa_winrate.py with WINRATE_STRATEGY=smc, live-style fills +
+# fees, 5 symbols - Jan-Oct win 42.8% -> 50.5%, PF 0.85 -> 1.19, -28.3R -> +9.2R,
+# max DD 41.9R -> 6.6R; Nov-Dec (10 trades) 50% win, PF 1.11.
+DEFAULT_FILTERS = ("rejection", "htf", "skip_window", "strong_rejection", "skip_btc")
+SKIP_WINDOW_UTC = (7, 13)         # [start, end) hour of the signal bar's open
+STRONG_REJECTION_ATR = 0.5
+SKIP_SYMBOLS = ("BTCUSD",)
 
 
 def _atr(df, period=14):
@@ -247,6 +260,12 @@ class SMC:
                 "smc_filters": [f for f in FILTERS if f in self.filters]}
 
     def plan(self, symbol, w1h, w4h):
+        if "skip_btc" in self.filters and symbol in SKIP_SYMBOLS:
+            price = float(w1h["close"].iloc[-1])
+            return {"symbol": symbol, "current_price": price, "atr": _atr(w1h), "trend_4h": "range",
+                    "trend_bias_4h": "", "zones": [], "buy": None, "sell": None,
+                    "bias": "SMC NOT TRADED - symbol excluded by the skip_btc filter",
+                    "confluence": f"{symbol} is excluded for SMC (it lost in every research period)"}
         if self._h4_src is not w4h:
             self._h4_src, self._h4 = w4h, analyze_df(w4h, symbol=symbol, res="4h", compute_trendlines=False)
         h4 = self._h4
@@ -335,8 +354,16 @@ class SMC:
         plan["confluence"] = f"Fresh {z['kind']} {z['bottom']:.6g}-{z['top']:.6g}"
         return plan
 
-    def _confirmed(self, key, s, bar):
+    def _confirmed(self, key, s, bar, atr=0.0):
         o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+        if "skip_window" in self.filters:
+            t = pd.Timestamp(bar["datetime"])
+            if SKIP_WINDOW_UTC[0] <= (t.tz_convert("UTC") if t.tzinfo else t).hour < SKIP_WINDOW_UTC[1]:
+                return False
+        if "strong_rejection" in self.filters:
+            past = (c - s["entry"]) if key == "buy" else (s["entry"] - c)
+            if not atr or past < STRONG_REJECTION_ATR * atr:
+                return False
         if "session" in self.filters:
             t = pd.Timestamp(bar["datetime"])
             if not (SESSION_HOURS_UTC[0] <= (t.tz_convert("UTC") if t.tzinfo else t).hour < SESSION_HOURS_UTC[1]):
@@ -364,7 +391,7 @@ class SMC:
             low, high = float(bar["low"]), float(bar["high"])
             touched = low <= s["entry"] if key == "buy" else high >= s["entry"]
             holds = low > s["sl"] if key == "buy" else high < s["sl"]
-            if touched and holds and not self._confirmed(key, s, bar):
+            if touched and holds and not self._confirmed(key, s, bar, plan.get("atr") or 0.0):
                 return None, True  # touched the zone but failed the confirmation filters
             if touched and holds:
                 entry, sl, t1, t2, t3 = s["entry"], s["sl"], s["t1"], s["t2"], s["t3"]
