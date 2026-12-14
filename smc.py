@@ -64,7 +64,22 @@ SWEEP_LOOKBACK = 25     # ...of the swing low/high formed in the bars before tha
 #              sits at a 4H support (buys) / resistance (sells) level
 #   cooldown   after COOLDOWN_LOSSES stop-outs in a row on a symbol, no new
 #              SMC entries there for COOLDOWN_HOURS (strategy_core)
-FILTERS = ("rejection", "pd", "rsi_ema", "sweep", "volume", "ltf", "htf", "cooldown")
+#   adx        the 4H trend is strong enough: 4H ADX(14) >= ADX_MIN
+#   ema200     the 1H close is on the trend side of the 1H EMA200
+#   mid        enter at the zone's 50% level (mean threshold), not its edge
+#   recent     only zones formed in the last RECENT_BARS 1H bars
+#   narrow     skip zones wider than NARROW_ATR x ATR (very wide stops)
+#   displacement  the move that created the zone is >= DISPLACEMENT_ATR x ATR
+#   natural_rr the 1H/4H structure target T1 is already >= 1.5R (T1 not pushed
+#              out by the minimum-reward rule)
+#   session    the tap happens 07:00-20:00 UTC (London + New York)
+FILTERS = ("rejection", "pd", "rsi_ema", "sweep", "volume", "ltf", "htf", "cooldown",
+           "adx", "ema200", "mid", "recent", "narrow", "displacement", "natural_rr", "session")
+ADX_MIN = 20
+RECENT_BARS = 48
+NARROW_ATR = 1.5
+DISPLACEMENT_ATR = 1.5
+SESSION_HOURS_UTC = (7, 20)
 COOLDOWN_LOSSES = 2
 COOLDOWN_HOURS = 12
 LTF_STRUCTURE_BARS = 3   # 15m candles (incl. the tap) whose high/low must be broken
@@ -97,16 +112,20 @@ def find_zones(df, atr, fresh_only=True):
             prior_high = h[j - STRUCTURE_BARS:j + 1].max()
             prior_low = l[j - STRUCTURE_BARS:j + 1].min()
             if c[j] < o[j] and c[k] > prior_high and c[k] - o[j + 1] >= IMPULSE_ATR * atr:
-                zones.append({"kind": "OB", "side": "bull", "top": h[j], "bottom": l[j], "formed_at": k, "origin": j})
+                zones.append({"kind": "OB", "side": "bull", "top": h[j], "bottom": l[j], "formed_at": k, "origin": j,
+                              "impulse": float(c[k] - o[j + 1])})
                 break
             if c[j] > o[j] and c[k] < prior_low and o[j + 1] - c[k] >= IMPULSE_ATR * atr:
-                zones.append({"kind": "OB", "side": "bear", "top": h[j], "bottom": l[j], "formed_at": k, "origin": j})
+                zones.append({"kind": "OB", "side": "bear", "top": h[j], "bottom": l[j], "formed_at": k, "origin": j,
+                              "impulse": float(o[j + 1] - c[k])})
                 break
     for k in range(start, n):
         if l[k] - h[k - 2] >= FVG_MIN_ATR * atr:
-            zones.append({"kind": "FVG", "side": "bull", "top": l[k], "bottom": h[k - 2], "formed_at": k, "origin": k - 2})
+            zones.append({"kind": "FVG", "side": "bull", "top": l[k], "bottom": h[k - 2], "formed_at": k, "origin": k - 2,
+                          "impulse": float(abs(c[k - 1] - o[k - 1]))})
         if l[k - 2] - h[k] >= FVG_MIN_ATR * atr:
-            zones.append({"kind": "FVG", "side": "bear", "top": l[k - 2], "bottom": h[k], "formed_at": k, "origin": k - 2})
+            zones.append({"kind": "FVG", "side": "bear", "top": l[k - 2], "bottom": h[k], "formed_at": k, "origin": k - 2,
+                          "impulse": float(abs(c[k - 1] - o[k - 1]))})
     fresh = []
     for z in zones:
         after = slice(z["formed_at"] + 1, n)
@@ -121,6 +140,7 @@ def find_zones(df, atr, fresh_only=True):
     vol_ma = df["vol_ma"].to_numpy(float) if "vol_ma" in df else None
     for z in fresh:
         org, k = z["origin"], z["formed_at"]
+        z["age"] = n - 1 - k
         if vol is not None and vol_ma is not None:
             impulse = vol[org + 1:k + 1].max() if k > org else vol[k]
             base = vol_ma[k]
@@ -269,6 +289,24 @@ class SMC:
                     return True
                 return any(z["bottom"] - pad <= lv <= z["top"] + pad for lv in h4_levels)
             zones_f = [z for z in zones_f if htf_ok(z)]
+        if "adx" in self.filters:
+            from analyze import compute_adx
+            adx = compute_adx(w4h)
+            plan["adx_4h"] = adx
+            if adx == adx and adx < ADX_MIN:
+                plan["confluence"] = f"4H trend too weak (ADX {adx:.0f} < {ADX_MIN})"
+                return plan
+        if "ema200" in self.filters:
+            ema200 = float(w1h["close"].ewm(span=200, adjust=False).mean().iloc[-1])
+            if (price < ema200) if trend == "bull" else (price > ema200):
+                plan["confluence"] = f"Price on the wrong side of the 1H EMA200 ({ema200:.6g})"
+                return plan
+        if "recent" in self.filters:
+            zones_f = [z for z in zones_f if z.get("age", 0) <= RECENT_BARS]
+        if "narrow" in self.filters:
+            zones_f = [z for z in zones_f if z["top"] - z["bottom"] <= NARROW_ATR * atr]
+        if "displacement" in self.filters:
+            zones_f = [z for z in zones_f if z.get("impulse", 0) >= DISPLACEMENT_ATR * atr]
         cands = [z for z in zones_f if z["side"] == trend
                  and ((z["top"] < price) if side == "buy" else (z["bottom"] > price))
                  and abs(price - (z["top"] if side == "buy" else z["bottom"])) <= MAX_DISTANCE_ATR * atr]
@@ -282,7 +320,12 @@ class SMC:
         else:
             entry, sl = float(z["bottom"]), float(z["top"]) + SL_BUFFER_ATR * atr
             swings = w1h.loc[w1h["swing_low"], "low"].to_numpy(float)
+        if "mid" in self.filters:
+            entry = (float(z["top"]) + float(z["bottom"])) / 2
         t1, t2, t3 = _levels(side, entry, sl, swings, h4)
+        if "natural_rr" in self.filters and abs(t1 - entry) < 1.5 * abs(entry - sl):
+            plan["confluence"] = "Structure target under 1.5R - skipped"
+            return plan
         t1, t2, t3, adjusted = enforce_min_reward(side, entry, sl, t1, t2, t3)
         if validate_targets(side, entry, t1, t2, t3):
             plan["confluence"] = "Targets out of order - skipped"
@@ -294,6 +337,10 @@ class SMC:
 
     def _confirmed(self, key, s, bar):
         o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+        if "session" in self.filters:
+            t = pd.Timestamp(bar["datetime"])
+            if not (SESSION_HOURS_UTC[0] <= (t.tz_convert("UTC") if t.tzinfo else t).hour < SESSION_HOURS_UTC[1]):
+                return False
         if "rejection" in self.filters:
             rng = h - l
             if key == "buy":
