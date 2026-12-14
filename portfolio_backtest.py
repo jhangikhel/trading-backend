@@ -59,22 +59,19 @@ class Portfolio:
 
 
 def _build(job):
-    """One symbol: closed 1H bars and, per strategy, the plan used to test each bar."""
+    """One symbol: closed 1H bars and, per strategy, the plan used to test each
+    bar - from strategy_core.bars_and_plans (plan_cache), like every backtest."""
     symbol, data_dir = job
     df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
     df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
     if len(df_1h) < 50 or len(df_4h) < 20:
         return symbol, {}, {}
-    strategies = live_strategies()
-    win = sc._Windows(df_1h, df_4h)
-    n = len(win.df_1h)
-    bars, plans = {}, {s.name: {} for s in strategies}
-    for i in range(min(sc.TRAIL_WINDOW_1H, n - 1), n):
-        prepared = win.h1(i)
-        bar = prepared.iloc[-1]
-        bars[pd.Timestamp(bar["datetime"])] = (i, bar)
-        for s in strategies:
-            plans[s.name][i + 1] = sc.plan_at(s, symbol, win, i, prepared_h1=prepared)
+    bars, plans = {}, {}
+    for s in live_strategies():
+        analysed = sc.bars_and_plans(s, symbol, df_1h, df_4h)
+        plans[s.name] = {i + 1: plan for i, (_, plan) in analysed.items()}
+        for i, (bar, _) in analysed.items():
+            bars.setdefault(pd.Timestamp(bar["datetime"]), (i, bar))
     return symbol, bars, plans
 
 
@@ -204,6 +201,7 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
     if run_id is None:
         run_id = f"{portfolio.run_prefix}{from_date}_{to_date}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
     data_dir = fetch_range_for_backtest(from_date, to_date, run_id)
+    sc.warm_cache(live_strategies(), symbols, data_dir)
     jobs = [(s, data_dir) for s in symbols]
     try:
         with ProcessPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 1))) as pool:

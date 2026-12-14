@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 
 import analysis_store
+import plan_cache
 from analyze import compute_rsi, compute_volume_ma, ema, find_swings
 from fetch_data_range import DATA_BACKTEST_ROOT, fetch_range_for_backtest, to_unix
 from trade_rules import EXIT_REASONS, TARGET_SPLITS, enforce_min_reward, stop_reason, trailing_stop
@@ -81,8 +82,10 @@ def prepare_window(df):
 
 def confirmed_4h(df_4h, as_of):
     """4H bars that had fully closed by `as_of` (a 1H bar's open time - the
-    same convention the backtest has always used)."""
-    return df_4h[df_4h["datetime"] + H4 <= as_of]
+    same convention the backtest has always used). The 4H history is sorted,
+    so this is the prefix of bars whose close <= as_of (binary search)."""
+    closes = df_4h["datetime"] + H4
+    return df_4h.iloc[:int(closes.searchsorted(as_of, side="right"))]
 
 
 def closed_only(df, bar, now=None):
@@ -126,6 +129,77 @@ def plan_at(strategy, symbol, windows, i, prepared_h1=None):
         return strategy.plan(symbol, w1, w4)
     except Exception:
         return None
+
+
+def bars_and_plans(strategy, symbol, df_1h, df_4h, start=None, stop=None):
+    """{i: (prepared bar i, plan for testing bar i+1)} for 1H bars [start, stop)
+    - the slow part of every backtest. Served from plan_cache when the exact
+    same windows were analysed before by the same strategy code/settings;
+    computed (and cached) otherwise. Identical results either way."""
+    win = _Windows(df_1h, df_4h)
+    n = len(win.df_1h)
+    start = min(TRAIL_WINDOW_1H, n - 1) if start is None else start
+    stop = n if stop is None else stop
+    store = keys = None
+    if plan_cache.enabled():
+        store = plan_cache.Store(strategy, symbol)
+        keys = plan_cache.WindowKeys(win.df_1h, win.df_4h, TRAIL_WINDOW_1H, TRAIL_WINDOW_4H)
+    out = {}
+    for i in range(start, stop):
+        if store is not None:
+            month, key = keys.month(i), keys.key(i)
+            hit = store.get(month, key)
+            if hit is not None:
+                out[i] = hit
+                continue
+        prepared = win.h1(i)
+        value = (prepared.iloc[-1], plan_at(strategy, symbol, win, i, prepared_h1=prepared))
+        out[i] = value
+        if store is not None:
+            store.put(month, key, value)
+    if store is not None:
+        store.save()
+    return out
+
+
+def _warm_job(job):
+    strategy, symbol, data_dir, start, stop = job
+    df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
+    df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
+    bars_and_plans(strategy, symbol, df_1h, df_4h, start, stop)
+    return symbol
+
+
+def warm_cache(strategies, symbols, data_dir, workers=None):
+    """First-time speed-up: analyses every symbol's months in parallel (whole
+    months per job, so jobs never share a cache file), filling plan_cache, so
+    the per-symbol simulations that follow only replay trades. Skipped when the
+    cache is off or there are no spare cores."""
+    workers = workers or os.cpu_count() or 1
+    if not plan_cache.enabled() or workers <= 1:
+        return
+    jobs = []
+    for symbol in symbols:
+        p = os.path.join(data_dir, f"{symbol}_1h.csv")
+        if not os.path.exists(p):
+            continue
+        t = pd.to_datetime(pd.read_csv(p, usecols=["datetime"])["datetime"], utc=True)
+        n = len(t)
+        first = min(TRAIL_WINDOW_1H, n - 1)
+        if n <= first:
+            continue
+        months = t.dt.strftime("%Y-%m").to_numpy()
+        bounds = [first] + [i for i in range(first + 1, n) if months[i] != months[i - 1]] + [n]
+        for strategy in strategies:
+            for a, b in zip(bounds[:-1], bounds[1:]):
+                jobs.append((strategy, symbol, data_dir, a, b))
+    if len(jobs) <= len(symbols) * len(strategies):
+        return                                   # one job per symbol anyway: nothing to gain
+    try:
+        with ProcessPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+            list(pool.map(_warm_job, jobs))
+    except Exception:
+        pass                                     # the simulations will compute what's missing
 
 
 # ---------------------------------------------------------------- entry fill
@@ -260,9 +334,9 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
     trades, rejected, decisions = [], 0, []
     open_trade, plan = None, None
     pause_until = None
+    analysed = bars_and_plans(strategy, symbol, df_1h, df_4h)
     for i in range(min(TRAIL_WINDOW_1H, n - 1), n):
-        prepared = win.h1(i)
-        bar = prepared.iloc[-1]
+        bar, next_plan = analysed[i]
         now = bar["datetime"]
         if open_trade is not None:
             before = len(open_trade["exits"])
@@ -298,7 +372,7 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
                     "symbol": symbol, "strategy": strategy.name, "entry_time": str(now), "entry_bar": i,
                     **setup, "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0, "exits": [],
                 }
-        plan = plan_at(strategy, symbol, win, i, prepared_h1=prepared)
+        plan = next_plan
     if open_trade is not None and n:
         last = win.df_1h.iloc[n - 1]
         _exit_part(open_trade, "OPEN", float(last["close"]), open_trade["remaining"], last["datetime"])
@@ -330,6 +404,8 @@ def run_backtest(strategy, from_date, to_date, run_id=None):
     data_dir = fetch_range_for_backtest(from_date, to_date, run_id,
                                         with_15m=getattr(strategy, "needs_ltf", False))
     from_unix = to_unix(from_date)
+    plan_cache.prune()
+    warm_cache([strategy], SYMBOLS, data_dir)
 
     all_trades, rejected = [], 0
     jobs = [(strategy, symbol, data_dir) for symbol in SYMBOLS]
