@@ -42,6 +42,7 @@ import news
 import trading_scheduler
 import listing
 import tables_api
+import trade_logs_api
 import price_triggers
 from trading_api import router as trading_router
 
@@ -283,6 +284,7 @@ app.include_router(options_dashboard_api.router)  # Dashboard option grids (SL/T
 app.include_router(options_api.router)
 app.include_router(smc_api.router)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
+app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
 app.include_router(trading_router)
 
 
