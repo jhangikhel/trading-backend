@@ -17,6 +17,9 @@ ASSET_NAMES = {
     "SOLUSD": "Solana (SOLUSD)",
     "XAUTUSD": "Gold (XAUT/USD)",
     "SLVONUSD": "Silver (SLVON/USD)",
+    "QQQBUSD": "Nasdaq 100 (QQQB/USD)",
+    "NVDABUSD": "NVIDIA (NVDAB/USD)",
+    "ANTBUSD": "Anthropic (ANTB/USD)",
 }
 
 

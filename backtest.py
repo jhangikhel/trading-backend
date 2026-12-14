@@ -28,7 +28,7 @@ import strategy_core
 from strategy_core import MAX_HOLD_BARS, RISK_PER_TRADE, START_CAPITAL, SYMBOLS, TRAIL_WINDOW_1H, TRAIL_WINDOW_4H  # noqa: F401
 from strategy_pa import USE_PRICE_ACTION_FILTERS, USE_VOLUME_FILTER, PriceAction, confluence_tier  # noqa: F401
 
-DECIMALS = {"BTCUSD": 2, "ETHUSD": 2, "SOLUSD": 3, "XAUTUSD": 2, "SLVONUSD": 3}
+DECIMALS = {"BTCUSD": 2, "ETHUSD": 2, "SOLUSD": 3, "XAUTUSD": 2, "SLVONUSD": 3, "QQQBUSD": 2, "NVDABUSD": 2, "ANTBUSD": 2}
 
 
 def run_backtest(from_date, to_date, run_id=None, use_filters=USE_PRICE_ACTION_FILTERS,

@@ -14,6 +14,9 @@ ASSETS = {
     "SOLUSD": "Solana (SOLUSD Perpetual)",
     "XAUTUSD": "Gold (XAUT/Tether Gold Perpetual)",
     "SLVONUSD": "Silver (iShares Silver ONDO Perpetual)",
+    "QQQBUSD": "Nasdaq 100 (QQQ bStocks Perpetual)",
+    "NVDABUSD": "NVIDIA (NVDA bStocks Perpetual)",
+    "ANTBUSD": "Anthropic (ANT bStocks Perpetual)",
 }
 
 RESOLUTIONS = {

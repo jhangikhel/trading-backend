@@ -23,6 +23,9 @@ FALLBACK_CONTRACT_VALUES = {
     "SOLUSD": 1.0,
     "XAUTUSD": 0.001,
     "SLVONUSD": 0.1,
+    "QQQBUSD": 0.01,
+    "NVDABUSD": 0.01,
+    "ANTBUSD": 0.1,
 }
 
 _cache = {}

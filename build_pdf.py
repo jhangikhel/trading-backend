@@ -26,9 +26,12 @@ ASSET_NAMES = {
     "SOLUSD": "Solana (SOL/USD)",
     "XAUTUSD": "Gold (XAU/USD proxy via Tether Gold perpetual)",
     "SLVONUSD": "Silver (XAG/USD proxy via iShares Silver ONDO perpetual)",
+    "QQQBUSD": "Nasdaq 100 (QQQ bStocks perpetual)",
+    "NVDABUSD": "NVIDIA (NVDA bStocks perpetual)",
+    "ANTBUSD": "Anthropic (ANT bStocks perpetual)",
 }
 
-ASSET_ORDER = ["BTCUSD", "ETHUSD", "XAUTUSD", "SLVONUSD", "SOLUSD"]
+ASSET_ORDER = ["BTCUSD", "ETHUSD", "XAUTUSD", "SLVONUSD", "SOLUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD"]
 
 
 

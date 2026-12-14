@@ -32,8 +32,11 @@ ASSET_NAMES = {
     "SOLUSD": "Solana (SOL/USD)",
     "XAUTUSD": "Gold (XAU/USD proxy)",
     "SLVONUSD": "Silver (XAG/USD proxy)",
+    "QQQBUSD": "Nasdaq 100 (QQQ bStocks perpetual)",
+    "NVDABUSD": "NVIDIA (NVDA bStocks perpetual)",
+    "ANTBUSD": "Anthropic (ANT bStocks perpetual)",
 }
-DECIMALS = {"BTCUSD": 2, "ETHUSD": 2, "SOLUSD": 3, "XAUTUSD": 2, "SLVONUSD": 3}
+DECIMALS = {"BTCUSD": 2, "ETHUSD": 2, "SOLUSD": 3, "XAUTUSD": 2, "SLVONUSD": 3, "QQQBUSD": 2, "NVDABUSD": 2, "ANTBUSD": 2}
 
 
 
