@@ -7,11 +7,13 @@ SMC (order blocks + fair value gaps) endpoints - the SMC page and its backtest p
   GET /smc/backtest/data?from_date=&to_date=   run the SMC backtest (JSON, stored -
                                        the trade log / by-symbol grids page through
                                        /backtest/runs/{run_id}/... like price action)
+  GET /smc/backtest/pdf?from_date=&to_date=[&run_id=]   the same backtest as a PDF report
 
 The plans come from strategy_core.live_signal - exactly what the scheduler
 trades and the backtest replays.
 """
 import os
+import re
 import threading
 import time
 import traceback
@@ -19,6 +21,7 @@ from datetime import date, datetime, timezone
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
 
 import app_logger
 import fetch_data
@@ -92,14 +95,18 @@ def candles(symbol: str = Query(...), bars: int = Query(150, ge=20, le=400)):
                        "c": r.close} for r in df.itertuples()]}
 
 
-@router.get("/backtest/data", summary="Run the SMC backtest over a date range (JSON)")
-def backtest_data(from_date: date = Query(...), to_date: date = Query(...)):
+def _check_dates(from_date, to_date):
     if to_date <= from_date:
         raise HTTPException(400, "to_date must be after from_date.")
     if to_date > datetime.now(timezone.utc).date():
         raise HTTPException(400, "to_date cannot be in the future.")
     if (to_date - from_date).days > MAX_BACKTEST_DAYS:
         raise HTTPException(400, f"Date range too large - max {MAX_BACKTEST_DAYS} days per request.")
+
+
+@router.get("/backtest/data", summary="Run the SMC backtest over a date range (JSON)")
+def backtest_data(from_date: date = Query(...), to_date: date = Query(...)):
+    _check_dates(from_date, to_date)
     try:
         summary, trades, curve, _ = smc_backtest.run_backtest(str(from_date), str(to_date))
     except Exception as e:
@@ -108,3 +115,39 @@ def backtest_data(from_date: date = Query(...), to_date: date = Query(...)):
     app_logger.log_info("backtest", "SMC backtest computed",
                         {"from_date": str(from_date), "to_date": str(to_date), "total_trades": summary["total_trades"]})
     return {"summary": summary, "trades": trades, "equity_curve": curve}
+
+
+_RUN_ID = re.compile(r"^smc_[0-9A-Za-z_\-]{1,80}$")
+
+
+@router.get("/backtest/pdf", summary="SMC backtest PDF report", response_class=FileResponse)
+def backtest_pdf(from_date: date = Query(...), to_date: date = Query(...),
+                 run_id: str | None = Query(None, description="An SMC run already computed (from /smc/backtest/data) "
+                                                              "- reused instead of running the backtest again")):
+    """Summary, equity curve, by-instrument and by-zone-type tables, the
+    rules used and the full trade log. With run_id the PDF is built from
+    that stored run (what the page shows); otherwise the backtest runs now."""
+    import analysis_store
+    import build_backtest_pdf
+    _check_dates(from_date, to_date)
+    try:
+        if run_id:
+            if not _RUN_ID.match(run_id):
+                raise HTTPException(400, "run_id must be an SMC backtest run id.")
+            try:
+                summary = analysis_store.load_backtest(run_id)[0]
+            except analysis_store.NoDataError as e:
+                raise HTTPException(404, str(e)) from e
+        else:
+            summary = smc_backtest.run_backtest(str(from_date), str(to_date))[0]
+        out_pdf = build_backtest_pdf.main(summary["run_id"])
+    except HTTPException:
+        raise
+    except Exception as e:
+        app_logger.log_error("backtest", f"SMC backtest PDF failed: {e}",
+                             {"from_date": str(from_date), "to_date": str(to_date), "run_id": run_id,
+                              "traceback": traceback.format_exc()})
+        raise HTTPException(502, f"SMC backtest PDF failed: {e}") from e
+    app_logger.log_info("backtest", "SMC backtest PDF generated",
+                        {"run_id": summary["run_id"], "total_trades": summary["total_trades"]})
+    return FileResponse(out_pdf, media_type="application/pdf", filename=os.path.basename(out_pdf))

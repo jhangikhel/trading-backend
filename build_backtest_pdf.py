@@ -141,9 +141,9 @@ def build_by_symbol_table(by_symbol):
     return tbl
 
 
-def build_by_tier_table(by_tier):
-    data = [["Confluence Tier", "Trades", "Wins", "Losses", "Win Rate"]]
-    for tier in ["HIGH", "MEDIUM", "LOW/RANGE"]:
+def build_by_tier_table(by_tier, tiers=("HIGH", "MEDIUM", "LOW/RANGE"), heading="Confluence Tier"):
+    data = [[heading, "Trades", "Wins", "Losses", "Win Rate"]]
+    for tier in tiers:
         t = by_tier.get(tier, {"trades": 0, "wins": 0, "losses": 0, "win_rate": 0})
         data.append([tier, str(t["trades"]), str(t["wins"]), str(t["losses"]), f"{t['win_rate']:.1f}%"])
     tbl = Table(data, colWidths=[40 * mm, 25 * mm, 25 * mm, 25 * mm, 25 * mm], hAlign="LEFT")
@@ -203,6 +203,62 @@ def build_trade_log_table(trades):
     return tbl
 
 
+EXIT_TEXT = (
+    "<b>Exits (same as live):</b> three targets - 65% of the position exits at T1, 25% at T2 and the rest at "
+    "T3. T1 is at least 1.5x the stop-loss distance. After T1 the stop moves to breakeven, after T2 it moves "
+    "to T1 (trailing stop). If a stop and a target are touched within the same bar, the stop is assumed hit "
+    "first (conservative). A trade still open after {bars} bars (~{bars}h) is closed at the prevailing price "
+    "as a neutral \"TIME\" exit."
+)
+
+SMC_FILTER_TEXT = {
+    "rejection": "<b>Rejection candle:</b> the bar that taps the zone must close back beyond the entry, as a "
+                 "bullish (BUY) / bearish (SELL) candle or with a wick of at least half its range.",
+    "htf": "<b>4H confluence:</b> the 1H zone must overlap a 4-Hour order block / FVG on the same side, or sit "
+           "within 0.25x ATR of a 4-Hour support (BUY) / resistance (SELL) level.",
+    "pd": "<b>Premium / discount:</b> BUY only in the discount half of the dealing range, SELL only in premium.",
+    "rsi_ema": "<b>RSI / EMA:</b> RSI(14) on the right side of 50 and the close on the right side of EMA50.",
+    "sweep": "<b>Liquidity sweep:</b> the zone must have formed after a sweep of a recent swing high/low.",
+    "volume": "<b>Volume:</b> the zone's impulse must come with above-average volume.",
+    "ltf": "<b>15m confirmation:</b> a 15-minute market-structure shift inside the tapping hour sets entry/stop.",
+    "cooldown": "<b>Cooldown:</b> after consecutive losses on a symbol, new entries pause for a while.",
+}
+
+
+def _smc_methodology(story, styles, summary):
+    story.append(Paragraph("Methodology &amp; Assumptions", styles["SectionHeading"]))
+    filters = summary.get("smc_filters") or []
+    points = [
+        "<b>Capital &amp; position sizing:</b> Starts at $1,000. Each new trade risks 5% of the CURRENT "
+        "equity (compounding), sized by the distance between entry and stop-loss. All 5 symbols share one "
+        "combined, chronologically-ordered equity curve.",
+        "<b>No-lookahead walk-forward replay:</b> at every 1-Hour bar the 4H trend, zones and levels are "
+        "computed only from bars that closed strictly BEFORE the bar being tested.",
+        "<b>Trend:</b> the 4-Hour market structure sets the direction - bullish: BUY at fresh demand zones "
+        "below price; bearish: SELL at fresh supply zones above price; no clear 4H trend: no trade.",
+        f"<b>Zones:</b> order blocks and fair value gaps from the last {summary.get('zone_lookback_bars', '-')} "
+        f"1-Hour bars, created by an impulse of at least {summary.get('impulse_atr', '-')}x ATR "
+        f"(FVGs at least {summary.get('fvg_min_atr', '-')}x ATR). Only the FIRST retest of a zone is traded "
+        "(fresh zones only), and only the nearest zone within 3x ATR of the price.",
+        "<b>Entry &amp; stop:</b> a resting limit order at the zone's near edge, filled when the bar trades "
+        "through it without touching the stop; the stop sits 0.1x ATR beyond the zone's far edge. Targets come "
+        "from 1H swing points and 4H levels (no slippage or fees modeled).",
+    ]
+    points += [SMC_FILTER_TEXT[f] for f in filters if f in SMC_FILTER_TEXT] or [
+        "<b>Confirmation filters:</b> none in this run - every zone touch is taken."]
+    points += [
+        EXIT_TEXT.format(bars=summary["max_hold_bars"]),
+        "<b>Not modeled:</b> exchange fees, funding rates and slippage. Real trading results will differ.",
+    ]
+    for p in points:
+        story.append(Paragraph(p, styles["Body"]))
+    story.append(Spacer(1, 2 * mm))
+    story.append(Paragraph(
+        f"<b>Zone touches rejected by the confirmation filters:</b> {summary.get('signals_rejected_by_filters', 0)} "
+        "did not become trades.", styles["Small"]))
+    story.append(PageBreak())
+
+
 def main(run_id):
     data_dir = os.path.join(DATA_BACKTEST_ROOT, run_id)
     os.makedirs(data_dir, exist_ok=True)
@@ -221,11 +277,12 @@ def main(run_id):
     styles.add(ParagraphStyle(name="Body", fontSize=9.6, leading=14, alignment=TA_JUSTIFY, spaceAfter=8))
     styles.add(ParagraphStyle(name="Small", fontSize=8, leading=11, textColor=colors.HexColor("#777777")))
 
+    is_smc = summary.get("strategy") == "smc"
     gen_dt = datetime.now(IST)
     timestamp_tag = gen_dt.strftime("%d%m%Y%H%M")
     out_pdf = os.path.join(
         REPORTS_BACKTEST_DIR,
-        f"Backtest_Report_{summary['from_date']}_to_{summary['to_date']}_{timestamp_tag}.pdf"
+        f"{'SMC_' if is_smc else ''}Backtest_Report_{summary['from_date']}_to_{summary['to_date']}_{timestamp_tag}.pdf"
     )
 
     doc = SimpleDocTemplate(out_pdf, pagesize=A4, topMargin=16 * mm, bottomMargin=14 * mm,
@@ -235,22 +292,33 @@ def main(run_id):
     # ---- Cover ----
     story.append(Spacer(1, 30 * mm))
     story.append(Paragraph("Strategy Backtest Report", styles["TitleBig"]))
-    story.append(Paragraph("MTF-TASR Price-Action Strategy &middot; BTC, ETH, Gold, Silver, SOL", styles["SubTitle"]))
+    label = summary.get("strategy_label") or "MTF-TASR Price-Action Strategy"
+    story.append(Paragraph(f"{label} &middot; BTC, ETH, Gold, Silver, SOL", styles["SubTitle"]))
     story.append(Paragraph(f"Period Tested: {summary['from_date']} to {summary['to_date']}", styles["SubTitle"]))
     story.append(Paragraph(f"Generated: {gen_dt.strftime('%d %b %Y, %H:%M IST')}", styles["SubTitle"]))
     story.append(Spacer(1, 20 * mm))
     story.append(HRFlowable(width="80%", thickness=1, color=colors.HexColor("#cccccc"), hAlign="CENTER"))
     story.append(Spacer(1, 6 * mm))
-    story.append(Paragraph(
-        "This backtest replays the exact Multi-Timeframe Trend-Aligned Support/Resistance Pullback "
-        "(MTF-TASR) rules used in the live report, bar-by-bar, with NO lookahead bias - every signal is "
-        "generated strictly from data available as of the close of the PREVIOUS bar, never the bar being "
-        "tested. It is a simplified, 2-timeframe (4-Hour trend + 1-Hour structure/entry) replay - the live "
-        "report's 15-Minute entry trigger is not separately modeled here (the 1-Hour level doubles as the "
-        "entry trigger), and the Breakout/Breakdown and Iron Condor setups are not simulated. Results are "
-        "hypothetical, based on historical data, and are not a guarantee of future performance.",
-        ParagraphStyle(name="disc", parent=styles["Body"], alignment=TA_CENTER, fontSize=9,
-                        textColor=colors.HexColor("#555555"))))
+    if is_smc:
+        story.append(Paragraph(
+            "This backtest replays the Smart Money Concepts strategy with the SAME engine the live scheduler "
+            "trades with (strategy_core), bar-by-bar with NO lookahead bias: every plan is built only from "
+            "candles that had closed before the bar being tested. Setups are the first retest of a fresh 1-Hour "
+            "order block (OB) or fair value gap (FVG) in the 4-Hour trend direction. Results are hypothetical, "
+            "based on historical data, and are not a guarantee of future performance.",
+            ParagraphStyle(name="disc", parent=styles["Body"], alignment=TA_CENTER, fontSize=9,
+                           textColor=colors.HexColor("#555555"))))
+    else:
+        story.append(Paragraph(
+            "This backtest replays the exact Multi-Timeframe Trend-Aligned Support/Resistance Pullback "
+            "(MTF-TASR) rules used in the live report, bar-by-bar, with NO lookahead bias - every signal is "
+            "generated strictly from data available as of the close of the PREVIOUS bar, never the bar being "
+            "tested. It is a simplified, 2-timeframe (4-Hour trend + 1-Hour structure/entry) replay - the live "
+            "report's 15-Minute entry trigger is not separately modeled here (the 1-Hour level doubles as the "
+            "entry trigger), and the Breakout/Breakdown and Iron Condor setups are not simulated. Results are "
+            "hypothetical, based on historical data, and are not a guarantee of future performance.",
+            ParagraphStyle(name="disc", parent=styles["Body"], alignment=TA_CENTER, fontSize=9,
+                            textColor=colors.HexColor("#555555"))))
     story.append(PageBreak())
 
     # ---- Summary ----
@@ -265,6 +333,21 @@ def main(run_id):
     story.append(Paragraph("Breakdown by Instrument", styles["SectionHeading"]))
     story.append(build_by_symbol_table(summary["by_symbol"]))
     story.append(Spacer(1, 8 * mm))
+
+    if is_smc:
+        story.append(Paragraph("Breakdown by Zone Type - Order Block vs Fair Value Gap", styles["SectionHeading"]))
+        story.append(Paragraph(
+            "Each SMC trade comes from one zone type: an order block (the last opposite candle before an "
+            "impulsive move) or a fair value gap (a three-candle imbalance). How each type performed:",
+            styles["Body"]))
+        story.append(build_by_tier_table(summary["by_confluence_tier"], tiers=("OB", "FVG"), heading="Zone Type"))
+        story.append(PageBreak())
+        _smc_methodology(story, styles, summary)
+        story.append(Paragraph(f"Full Trade Log ({len(trades)} trades)", styles["SectionHeading"]))
+        story.append(build_trade_log_table(trades))
+        doc.build(story)
+        print(f"Backtest PDF generated: {out_pdf}")
+        return out_pdf
 
     # ---- By Confluence Tier (probability-of-success finding) ----
     story.append(Paragraph("Breakdown by Confluence Tier - Does Higher Confluence Mean Higher Win Rate?",
@@ -336,10 +419,7 @@ def main(run_id):
         "(resting-limit-order assumption; no slippage or fees modeled).",
         filters_line,
         volume_line,
-        "<b>Exit:</b> Target 1 (1.5R) or Stop-Loss, whichever is touched first; if both are touched within "
-        "the same bar, Stop-Loss is assumed hit first (conservative convention). If neither is touched within "
-        f"{summary['max_hold_bars']} bars (~{summary['max_hold_bars']}h), the trade is closed at the prevailing "
-        "price as a neutral \"TIME\" exit.",
+        EXIT_TEXT.format(bars=summary["max_hold_bars"]),
         "<b>Not modeled:</b> the 15-Minute entry trigger (the 1-Hour level is used directly), Breakout/"
         "Breakdown setups, the Iron Condor options overlay, exchange fees, funding rates, and slippage. Real "
         "trading results will differ from this simulation.",

@@ -9,7 +9,15 @@ are:
     ever reveal whether credentials are configured, plus a masked preview
     of the key (first 4 + last 4 characters) for the user to visually
     confirm they saved the right key.
-  - Stored in the broker_credentials table (db.py), as a Fernet token.
+  - Stored in the broker_credentials table (db.py), as ONE Fernet token
+    holding a separate key per Delta environment plus which one is active:
+        {"active": "testnet", "keys": {"testnet": {"api_key", "api_secret"},
+                                      "production": {"api_key", "api_secret"}}}
+    Saving a key for one environment never touches the other; switching the
+    active environment (set_active_environment) uses the key saved for it.
+    The row's `environment` column mirrors the active environment.
+    The old single-key payload {"api_key","api_secret","environment"} is
+    still read (as that environment's key, active).
   - The encryption key is NOT in the database: it comes from the
     CREDENTIALS_KEY environment variable (root-only /etc/trading-api.env on
     the server). A database dump alone therefore can't reveal the secret.
@@ -62,57 +70,114 @@ def _fernet():
     return MultiFernet([Fernet(k) for k in _get_keys()])
 
 
-def save_credentials(api_key, api_secret, environment="testnet"):
-    """environment: 'testnet' or 'production'. Defaults the caller is
-    expected to pass explicitly; this module does not itself default to
-    production to avoid silently pointing a stray call at real money."""
-    if environment not in ("testnet", "production"):
+ENVIRONMENTS = ("testnet", "production")
+
+
+def _check_env(environment):
+    if environment not in ENVIRONMENTS:
         raise ValueError("environment must be 'testnet' or 'production'")
+
+
+def _decode(token):
+    """Stored token -> {"active", "keys"}; None if it can't be decrypted."""
+    try:
+        data = json.loads(_fernet().decrypt(bytes(token)).decode("utf-8"))
+    except InvalidToken:
+        return None
+    if "keys" not in data:       # pre-2026-12-14 single-key payload
+        env = data.get("environment") or "testnet"
+        data = {"active": env, "keys": {env: {"api_key": data["api_key"], "api_secret": data["api_secret"]}}}
+    return data
+
+
+def _read_store(conn, lock=False):
+    q = select(broker_credentials.c.ciphertext).where(broker_credentials.c.id == 1)
+    token = conn.execute(q.with_for_update() if lock else q).scalar()
+    return _decode(token) if token else None
+
+
+def _write_store(conn, store):
+    if not store["keys"]:
+        conn.execute(broker_credentials.delete())
+        return
+    token = _fernet().encrypt(json.dumps(store).encode("utf-8"))
+    values = {"environment": store["active"], "ciphertext": token, "updated_at": db.now_utc()}
+    if not conn.execute(broker_credentials.update().where(broker_credentials.c.id == 1).values(**values)).rowcount:
+        conn.execute(broker_credentials.insert().values(id=1, **values))
+
+
+def _load_store():
+    with db.begin() as conn:
+        return _read_store(conn)
+
+
+def save_credentials(api_key, api_secret, environment="testnet", activate=None):
+    """Saves the key for ONE environment ('testnet' or 'production'); the
+    other environment's key is kept. activate: True/False, or None = only if
+    no environment is active yet (so saving a key never silently moves live
+    trading to the other exchange). Returns the active environment."""
+    _check_env(environment)
     if not api_key or not api_secret:
         raise ValueError("api_key and api_secret must both be non-empty")
-
-    payload = json.dumps({
-        "api_key": api_key,
-        "api_secret": api_secret,
-        "environment": environment,
-    }).encode("utf-8")
-    token = _fernet().encrypt(payload)
     with db.begin() as conn:
-        done = conn.execute(broker_credentials.update().where(broker_credentials.c.id == 1)
-                            .values(environment=environment, ciphertext=token, updated_at=db.now_utc())).rowcount
-        if not done:
-            conn.execute(broker_credentials.insert().values(id=1, environment=environment, ciphertext=token))
+        store = _read_store(conn, lock=True) or {"active": None, "keys": {}}
+        store["keys"][environment] = {"api_key": api_key, "api_secret": api_secret}
+        if activate or (activate is None and store.get("active") not in store["keys"]):
+            store["active"] = environment
+        _write_store(conn, store)
+        return store["active"]
+
+
+def set_active_environment(environment):
+    """Makes the key saved for `environment` the one every broker call uses."""
+    _check_env(environment)
+    with db.begin() as conn:
+        store = _read_store(conn, lock=True)
+        if not store or environment not in store["keys"]:
+            raise ValueError(f"No {environment} key is saved - save one first.")
+        store["active"] = environment
+        _write_store(conn, store)
 
 
 def load_credentials():
-    """Returns dict {api_key, api_secret, environment} or None if not
-    configured / cannot be decrypted (e.g. the key was rotated)."""
-    with db.begin() as conn:
-        token = conn.execute(select(broker_credentials.c.ciphertext)
-                             .where(broker_credentials.c.id == 1)).scalar()
-    if not token:
+    """The ACTIVE environment's {api_key, api_secret, environment}, or None
+    if none is saved / it cannot be decrypted (e.g. the key was rotated)."""
+    store = _load_store()
+    if not store or store.get("active") not in store["keys"]:
         return None
-    try:
-        payload = _fernet().decrypt(bytes(token))
-    except InvalidToken:
-        return None
-    return json.loads(payload.decode("utf-8"))
+    env = store["active"]
+    return {**store["keys"][env], "environment": env}
 
 
-def clear_credentials():
+def clear_credentials(environment=None):
+    """Erases one environment's key (environment given) or all keys. The
+    active environment stays where it is, so erasing its key leaves no key
+    in use rather than switching exchanges."""
     with db.begin() as conn:
-        conn.execute(broker_credentials.delete())
+        if environment is None:
+            conn.execute(broker_credentials.delete())
+            return
+        _check_env(environment)
+        store = _read_store(conn, lock=True)
+        if store and store["keys"].pop(environment, None) is not None:
+            _write_store(conn, store)
+
+
+def _preview(key):
+    return f"{key[:4]}...{key[-4:]}" if len(key) > 8 else "****"
 
 
 def credentials_status():
-    """Safe-to-expose status: whether configured, which environment, and a
-    masked preview of the key. NEVER includes the secret or the full key."""
-    creds = load_credentials()
-    if not creds:
-        return {"configured": False, "environment": None, "api_key_preview": None}
-    key = creds["api_key"]
-    preview = f"{key[:4]}...{key[-4:]}" if len(key) > 8 else "****"
-    return {"configured": True, "environment": creds["environment"], "api_key_preview": preview}
+    """Safe-to-expose status: the active environment, whether it has a key,
+    a masked preview of each saved key. NEVER includes a secret or full key."""
+    store = _load_store() or {"active": None, "keys": {}}
+    active = store.get("active")
+    envs = {env: {"configured": env in store["keys"],
+                  "api_key_preview": _preview(store["keys"][env]["api_key"]) if env in store["keys"] else None}
+            for env in ENVIRONMENTS}
+    on = envs.get(active) or {"configured": False, "api_key_preview": None}
+    return {"configured": on["configured"], "environment": active,
+            "api_key_preview": on["api_key_preview"], "environments": envs}
 
 
 def rotate():

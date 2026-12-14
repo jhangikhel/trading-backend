@@ -130,9 +130,110 @@ def _error_text(body: bytes) -> str:
     return str(detail)
 
 
+# Request fields that are never written to the log (masked instead).
+_SECRET_FIELDS = {"password", "new_password", "current_password", "old_password", "api_secret", "secret",
+                  "token", "access_token", "refresh_token", "client_secret"}
+_MAX_LOGGED_BODY = 64 * 1024
+_SAFE_REQUEST_HEADERS = ("content-type", "content-length", "user-agent", "referer", "origin", "accept")
+_STATUS_HELP = {
+    400: "Bad request - the server rejected the input (see the error text).",
+    401: "Not signed in, or the session token expired / was revoked - sign in again.",
+    403: "Signed in, but this account's role isn't allowed to do this.",
+    404: "Not found - the item or page doesn't exist (or was deleted).",
+    405: "Wrong HTTP method for this URL.",
+    409: "Conflict - the action clashes with the current state (e.g. live mode on, position already open).",
+    413: "The request body is too large.",
+    422: "Validation failed - a field is missing or has the wrong type/range (see the error text).",
+    429: "Too many requests - rate limited; wait a minute and retry.",
+    500: "Internal server error - a bug or unexpected data; see the traceback.",
+    502: "An upstream service (Delta Exchange, market data, database) failed - see the error text.",
+    503: "Service unavailable - the server is starting up or overloaded.",
+    504: "Upstream timeout - a call to Delta / market data took too long.",
+}
+
+
+def _mask(value):
+    """Masks secrets anywhere in a parsed JSON / form body."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            lk = str(k).lower()
+            if lk in _SECRET_FIELDS or "password" in lk or lk.endswith("_secret"):
+                out[k] = "***"
+            elif lk == "api_key" and isinstance(v, str):
+                out[k] = f"{v[:4]}...{v[-4:]}" if len(v) > 8 else "***"
+            else:
+                out[k] = _mask(v)
+        return out
+    if isinstance(value, list):
+        return [_mask(v) for v in value]
+    return value
+
+
+def _request_body(raw: bytes, content_type: str):
+    if not raw:
+        return None
+    text = raw.decode(errors="replace")
+    try:
+        if "json" in content_type:
+            return _mask(json.loads(text))
+        if "x-www-form-urlencoded" in content_type:
+            from urllib.parse import parse_qsl
+            return _mask(dict(parse_qsl(text, keep_blank_values=True)))
+    except ValueError:
+        pass
+    if "multipart" in content_type:
+        return f"<multipart body, {len(raw)} bytes - not logged>"
+    return text[:4000]
+
+
+def _token_user(request: Request):
+    """Username from the bearer token, for the log only (not verified here -
+    the auth dependency does that)."""
+    authz = request.headers.get("authorization", "")
+    if not authz.lower().startswith("bearer "):
+        return None
+    try:
+        import jwt
+        return jwt.decode(authz[7:], options={"verify_signature": False}).get("username")
+    except Exception:
+        return "<unreadable token>"
+
+
+async def _capture_request(request: Request):
+    """The request as it will be logged if it fails (secrets masked)."""
+    raw = b""
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        try:
+            if int(request.headers.get("content-length") or 0) <= _MAX_LOGGED_BODY:
+                raw = await request.body()   # cached by Starlette; the endpoint still gets it
+        except (ValueError, RuntimeError):
+            raw = b""
+    return {
+        "method": request.method,
+        "url": str(request.url.path) + (f"?{request.url.query}" if request.url.query else ""),
+        "query": dict(request.query_params) or None,
+        "headers": {h: request.headers[h] for h in _SAFE_REQUEST_HEADERS if h in request.headers},
+        "body": _request_body(raw, request.headers.get("content-type", "")),
+        "user": _token_user(request),
+        "client_ip": _client_ip(request),
+    }
+
+
+def _response_body(body: bytes, content_type: str):
+    if "json" in (content_type or ""):
+        try:
+            return json.loads(body)
+        except ValueError:
+            pass
+    return body.decode(errors="replace")[:4000]
+
+
 @app.middleware("http")
 async def _log_failed_requests(request: Request, call_next):
     started = time.perf_counter()
+    captured = await _capture_request(request)
+    request.state.log_request = captured           # for the unhandled-exception handler below
     response = await call_next(request)
     status = response.status_code
     # A 404 for a path that matches no route at all is almost always an
@@ -156,9 +257,18 @@ async def _log_failed_requests(request: Request, call_next):
             "query": str(request.url.query) or None,
             "status_code": status,
             "error": error,
+            "explanation": _STATUS_HELP.get(status),
             "duration_ms": round((time.perf_counter() - started) * 1000, 1),
-            "client_ip": _client_ip(request),
+            "client_ip": captured["client_ip"],
             "origin": request.headers.get("origin"),
+            "user": captured["user"],
+            "request": captured,
+            "response": {
+                "status_code": status,
+                "headers": {k: v for k, v in response.headers.items()
+                            if k.lower() in ("content-type", "retry-after", "www-authenticate")},
+                "body": _response_body(body, response.headers.get("content-type")),
+            },
         },
     )
     return Response(content=body, status_code=status, headers=dict(response.headers),
@@ -195,13 +305,16 @@ async def _log_unhandled_exceptions(request: Request, exc: Exception):
     up in the server's own stdout, which nobody is watching once this runs
     as a background/deployed service."""
     tb = traceback.format_exc()
+    detail = {"detail": f"Internal error: {exc}"}
     app_logger.log_error(
         "unhandled_exception",
         f"{request.method} {request.url.path} -> 500: {exc}",
         {"method": request.method, "path": str(request.url.path), "status_code": 500,
-         "error": f"{type(exc).__name__}: {exc}", "traceback": tb},
+         "error": f"{type(exc).__name__}: {exc}", "explanation": _STATUS_HELP[500],
+         "request": getattr(request.state, "log_request", None),
+         "response": {"status_code": 500, "body": detail}, "traceback": tb},
     )
-    return JSONResponse(status_code=500, content={"detail": f"Internal error: {exc}"})
+    return JSONResponse(status_code=500, content=detail)
 
 
 @app.get(

@@ -32,6 +32,49 @@ BASE_URLS = {
 }
 
 
+SAFE_RESPONSE_HEADERS = {"content-type", "date", "retry-after", "cf-ray", "x-request-id"}
+
+# Delta Exchange error codes -> what they mean and what to do.
+ERROR_HELP = {
+    "invalid_api_key": "The API key isn't recognised by this Delta environment. Testnet and Production keys are "
+                       "different - check the key is saved for the active environment.",
+    "unauthorizedapikey": "The API key lacks permission for this call (enable Trading on the key in Delta).",
+    "ip_not_whitelisted_for_api_key": "The server's IP isn't whitelisted on this API key - add it in Delta's API "
+                                      "key settings.",
+    "signature_expired": "The request signature expired - the server clock may be off, or the request was slow.",
+    "expired_signature": "The request signature expired - the server clock may be off, or the request was slow.",
+    "signature_mismatch": "Delta rejected the signature - usually a wrong API secret for this key.",
+    "insufficient_margin": "Not enough available margin in the wallet for this order size.",
+    "order_size_exceeded": "The order size is above Delta's limit for this contract.",
+    "immediate_execution_post_only": "A post-only order would have filled immediately, so Delta rejected it.",
+    "out_of_bankruptcy": "The stop/limit price is beyond the position's bankruptcy price.",
+    "no_position_for_reduce_only": "Reduce-only order, but there is no open position to reduce.",
+    "position_size_limit_exceeded": "This order would take the position above the allowed size.",
+    "open_order_limit_exceeded": "Too many open orders on this contract.",
+    "invalid_contract": "The product/contract doesn't exist or isn't tradable (expired option?).",
+    "market_disrupted_cancel_only_mode": "The market is in cancel-only mode - new orders aren't accepted right now.",
+    "ratelimitexceeded": "Too many requests - Delta's rate limit was hit; retry after the Retry-After delay.",
+}
+
+
+def explain_error(code, status_code, error):
+    if code and code.lower() in ERROR_HELP:
+        return ERROR_HELP[code.lower()]
+    if status_code is None:
+        return "No response from Delta (timeout, DNS or connection failure) - the order may or may not have reached it."
+    if status_code == 401:
+        return "Authentication failed - wrong key/secret for this environment, or the key was revoked."
+    if status_code == 403:
+        return "Forbidden - the key lacks this permission, or the IP isn't whitelisted."
+    if status_code == 429:
+        return "Rate limited by Delta - too many requests."
+    if status_code >= 500:
+        return "Delta's server had an error - usually temporary; retry later."
+    if status_code == 400:
+        return "Delta rejected the request as invalid - see the error code and the request body."
+    return None
+
+
 class DeltaBrokerError(Exception):
     pass
 
@@ -79,36 +122,60 @@ class DeltaBroker:
                                      headers=headers, timeout=(5, 30))
         except requests.RequestException as e:
             # Timeout / DNS / connection refused - there is no status code.
-            self._log_failure(method, path, query_string, None, f"{type(e).__name__}: {e}", started)
+            self._log_failure(method, path, query_string, None, f"{type(e).__name__}: {e}", started, body)
             raise DeltaBrokerError(f"Delta API request failed on {method} {path}: {e}") from e
         try:
             data = resp.json()
         except ValueError:
             self._log_failure(method, path, query_string, resp.status_code,
-                              f"Non-JSON response: {resp.text[:300]}", started)
+                              f"Non-JSON response: {resp.text[:300]}", started, body, resp)
             raise DeltaBrokerError(f"Non-JSON response ({resp.status_code}): {resp.text[:300]}")
         if not data.get("success"):
-            self._log_failure(method, path, query_string, resp.status_code, data.get("error"), started)
+            self._log_failure(method, path, query_string, resp.status_code, data.get("error"), started, body, resp)
             raise DeltaBrokerError(f"Delta API error on {method} {path} (HTTP {resp.status_code}): {data.get('error')}")
         return data["result"]
 
-    def _log_failure(self, method, path, query_string, status_code, error, started):
+    def _log_failure(self, method, path, query_string, status_code, error, started, body="", resp=None):
         """Records a failed Delta Exchange call in the app log (source
-        "delta_api"). Never includes the API key, signature or request body,
-        which may carry order details."""
+        "delta_api") with the request (method, URL, query, JSON body - order
+        details such as symbol/side/size/price) and Delta's full response
+        (status, headers, body), plus a plain-English explanation of the
+        error code. The api-key / signature headers are never logged."""
         try:
             import app_logger  # local import: keeps this module usable standalone
+            code = error.get("code") if isinstance(error, dict) else None
+            try:
+                req_body = json.loads(body) if body else None
+            except ValueError:
+                req_body = body
+            response = None
+            if resp is not None:
+                try:
+                    resp_body = resp.json()
+                except ValueError:
+                    resp_body = resp.text[:4000]
+                response = {
+                    "status_code": resp.status_code, "reason": resp.reason,
+                    "headers": {k: v for k, v in resp.headers.items()
+                                if k.lower() in SAFE_RESPONSE_HEADERS or k.lower().startswith(("x-ratelimit", "x-rate-limit"))},
+                    "body": resp_body,
+                }
             app_logger.log_error(
                 "delta_api",
-                f"Delta {method} {path} -> {status_code or 'no response'}: {error}",
+                f"Delta {method} {path} -> {status_code or 'no response'}: {code or error}",
                 {
                     "method": method,
                     "path": path,
                     "query": query_string.lstrip("?") or None,
                     "status_code": status_code,
                     "error": error,
+                    "error_code": code,
+                    "explanation": explain_error(code, status_code, error),
                     "environment": self.environment,
                     "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                    "request": {"method": method, "url": f"{self.base_url}{path}{query_string}",
+                                "body": req_body},
+                    "response": response,
                 },
             )
         except Exception:

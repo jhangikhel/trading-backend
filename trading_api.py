@@ -70,12 +70,37 @@ class ConfigIn(BaseModel):
 
 
 # ---------------- Credentials ----------------
-@router.post("/credentials", summary="Save (encrypted) Delta Exchange API credentials")
+class EnvironmentIn(BaseModel):
+    environment: str = Field(..., description="'testnet' or 'production'")
+
+
+def _live_exposure():
+    """Why the active exchange environment can't change right now, or None.
+    A live position/order belongs to the exchange it was placed on; managing
+    it with the other environment's key would fail (or hit the wrong account)."""
+    if rm.get_mode() == "live":
+        return "Live mode is on - switch to Paper first, then change the environment."
+    live = [p["symbol"] for p in rm.get_all_open_positions()
+            if contracts.is_paper_position(p.get("order_ids"), default=False) is False]
+    import db
+    from sqlalchemy import select
+    with db.begin() as conn:
+        live += [r[0] for r in conn.execute(select(db.option_positions.c.product_symbol).where(
+            db.option_positions.c.mode == "live", db.option_positions.c.status == "open"))]
+    if live:
+        return f"Live positions are still open ({', '.join(live)}) - close them before changing the environment."
+    return None
+
+
+@router.post("/credentials", summary="Save (encrypted) Delta Exchange API credentials for one environment")
 def save_credentials(body: CredentialsIn):
-    if body.environment not in ("testnet", "production"):
+    """Testnet and Production each keep their own key: saving one never
+    replaces the other. The saved key becomes active only if no environment
+    is active yet; otherwise use POST /trading/credentials/environment."""
+    if body.environment not in cs.ENVIRONMENTS:
         raise HTTPException(400, "environment must be 'testnet' or 'production'")
-    cs.save_credentials(body.api_key, body.api_secret, body.environment)
-    app_logger.log_info("credentials", f"Credentials saved ({body.environment})")
+    active = cs.save_credentials(body.api_key, body.api_secret, body.environment)
+    app_logger.log_info("credentials", f"Credentials saved ({body.environment}); active environment: {active}")
     return cs.credentials_status()
 
 
@@ -84,11 +109,36 @@ def credentials_status():
     return cs.credentials_status()
 
 
-@router.delete("/credentials", summary="Erase stored credentials")
-def clear_credentials():
-    cs.clear_credentials()
-    app_logger.log_info("credentials", "Credentials cleared")
-    return {"cleared": True}
+@router.post("/credentials/environment", summary="Switch the active Delta environment (uses the key saved for it)")
+def set_environment(body: EnvironmentIn):
+    if body.environment not in cs.ENVIRONMENTS:
+        raise HTTPException(400, "environment must be 'testnet' or 'production'")
+    current = cs.credentials_status()
+    if current["environment"] == body.environment:
+        return current
+    if not current["environments"][body.environment]["configured"]:
+        raise HTTPException(400, f"No {body.environment} key is saved - save one for {body.environment} first.")
+    blocked = _live_exposure()
+    if blocked:
+        raise HTTPException(409, blocked)
+    cs.set_active_environment(body.environment)
+    rm.log_decision("SYSTEM", "ENVIRONMENT_CHANGE",
+                    f"Delta environment switched {current['environment'] or 'none'} -> {body.environment}")
+    app_logger.log_info("credentials", f"Active environment switched to {body.environment}",
+                        {"from": current["environment"], "to": body.environment})
+    return cs.credentials_status()
+
+
+@router.delete("/credentials", summary="Erase stored credentials (one environment, or all)")
+def clear_credentials(environment: str | None = None):
+    if environment is not None and environment not in cs.ENVIRONMENTS:
+        raise HTTPException(400, "environment must be 'testnet' or 'production'")
+    active = cs.credentials_status()["environment"]
+    if (environment is None or environment == active) and rm.get_mode() == "live":
+        raise HTTPException(409, "Live mode is on and uses this key - switch to Paper first.")
+    cs.clear_credentials(environment)
+    app_logger.log_info("credentials", f"Credentials cleared ({environment or 'all environments'})")
+    return {"cleared": True, **cs.credentials_status()}
 
 
 @router.post("/credentials/test", summary="Test the stored credentials against Delta Exchange (read-only balance call)")
