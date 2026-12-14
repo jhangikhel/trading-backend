@@ -243,8 +243,10 @@ def _smc_methodology(story, styles, summary):
         f"1-Hour bars, created by an impulse of at least {summary.get('impulse_atr', '-')}x ATR "
         f"(FVGs at least {summary.get('fvg_min_atr', '-')}x ATR). Only the FIRST retest of a zone is traded "
         "(fresh zones only), and only the nearest zone within 3x ATR of the price.",
-        "<b>Entry &amp; stop:</b> a resting limit order at the zone's near edge, filled when the bar trades "
-        "through it without touching the stop; the stop sits 0.1x ATR beyond the zone's far edge. Targets come "
+        "<b>Entry &amp; stop:</b> the signal is the bar that trades into the zone without touching the stop and "
+        "passes the filters below; it is only known when that 1-Hour bar CLOSES, so - exactly like live "
+        "trading - the trade opens at market at that bar's close (no trade if the price is already past the stop "
+        "or T1; T1 re-checked at that price). The stop sits 0.1x ATR beyond the zone's far edge; targets come "
         "from 1H swing points and 4H levels (no slippage or fees modeled).",
     ]
     points += [SMC_FILTER_TEXT[f] for f in filters if f in SMC_FILTER_TEXT] or [
@@ -281,11 +283,12 @@ def main(run_id):
     styles.add(ParagraphStyle(name="Small", fontSize=8, leading=11, textColor=colors.HexColor("#777777")))
 
     is_smc = summary.get("strategy") == "smc"
+    is_portfolio = summary.get("strategy") == "portfolio"
     gen_dt = datetime.now(IST)
     timestamp_tag = gen_dt.strftime("%d%m%Y%H%M")
     out_pdf = os.path.join(
         REPORTS_BACKTEST_DIR,
-        f"{'SMC_' if is_smc else ''}Backtest_Report_{summary['from_date']}_to_{summary['to_date']}_{timestamp_tag}.pdf"
+        f"{'SMC_' if is_smc else 'Portfolio_' if is_portfolio else ''}Backtest_Report_{summary['from_date']}_to_{summary['to_date']}_{timestamp_tag}.pdf"
     )
 
     doc = SimpleDocTemplate(out_pdf, pagesize=A4, topMargin=16 * mm, bottomMargin=14 * mm,
@@ -302,7 +305,16 @@ def main(run_id):
     story.append(Spacer(1, 20 * mm))
     story.append(HRFlowable(width="80%", thickness=1, color=colors.HexColor("#cccccc"), hAlign="CENTER"))
     story.append(Spacer(1, 6 * mm))
-    if is_smc:
+    if is_portfolio:
+        story.append(Paragraph(
+            "This backtest replays LIVE TRADING as a whole: Price Action and SMC together, hour by hour across all "
+            "symbols, with the live scheduler's own rules - exits first, then entries symbol by symbol (Price Action "
+            "before SMC), one position per symbol, the maximum number of open positions, the daily loss limit and the "
+            "risk per trade from the Risk Config. Entries fill at market when the confirmation bar closes, exactly as "
+            "live. Results are hypothetical, based on historical data, and are not a guarantee of future performance.",
+            ParagraphStyle(name="disc", parent=styles["Body"], alignment=TA_CENTER, fontSize=9,
+                           textColor=colors.HexColor("#555555"))))
+    elif is_smc:
         story.append(Paragraph(
             "This backtest replays the Smart Money Concepts strategy with the SAME engine the live scheduler "
             "trades with (strategy_core), bar-by-bar with NO lookahead bias: every plan is built only from "
@@ -336,6 +348,47 @@ def main(run_id):
     story.append(Paragraph("Breakdown by Instrument", styles["SectionHeading"]))
     story.append(build_by_symbol_table(summary["by_symbol"]))
     story.append(Spacer(1, 8 * mm))
+
+    if is_portfolio:
+        rules = summary.get("portfolio_rules") or {}
+        story.append(Paragraph("Breakdown by Strategy", styles["SectionHeading"]))
+        data = [["Strategy", "Trades", "Wins", "Losses", "Win Rate", "Total P&L"]]
+        for name, st in (summary.get("by_strategy") or {}).items():
+            data.append([name.replace("_", " ").title(), str(st["trades"]), str(st["wins"]), str(st["losses"]),
+                         f"{st['win_rate']:.1f}%", f"${st['total_pnl']:,.2f}"])
+        tbl = Table(data, colWidths=[40 * mm, 22 * mm, 22 * mm, 22 * mm, 24 * mm, 30 * mm], hAlign="LEFT")
+        tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1b2a4a")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#bbbbbb")), ("ALIGN", (1, 0), (-1, -1), "CENTER"),
+            ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+        story.append(tbl)
+        story.append(PageBreak())
+        story.append(Paragraph("Methodology &amp; Assumptions", styles["SectionHeading"]))
+        for p_ in [
+            f"<b>Capital &amp; sizing:</b> starts at ${rules.get('start_equity', 0):,.0f}; each trade risks "
+            f"{rules.get('risk_per_trade_pct', 0):g}% of the CURRENT equity, sized by the stop distance.",
+            f"<b>Portfolio rules (as live):</b> at most {rules.get('max_concurrent_positions', '-')} open positions; "
+            f"one position per symbol, shared by both strategies (Price Action is checked first); new entries stop "
+            f"for the rest of the UTC day once the day's realized loss reaches {rules.get('max_daily_loss_pct', '-')}% "
+            f"of the start-of-day equity.",
+            "<b>Entries:</b> the same signals as the live scheduler; a signal is known when its 1-Hour bar closes, "
+            "so the trade opens at market at that close - no trade if the price is already past the stop or T1, "
+            "and T1 is re-checked (&gt;= 1.5x the stop distance) at that price.",
+            f"<b>Signals skipped:</b> {summary.get('skipped_by_risk_gates', 0)} by the risk gates (max positions / "
+            f"daily loss limit), {summary.get('skipped_past_levels', 0)} because the price was already past the "
+            f"stop or T1, {summary.get('signals_rejected_by_filters', 0)} touches failed the confirmation filters.",
+            EXIT_TEXT.format(bars=summary["max_hold_bars"]),
+            "<b>Not modeled:</b> manual price-trigger positions (they also count toward the open-position limit "
+            "live), exchange fees, funding and slippage; live enters at the mark price a few minutes after the close.",
+        ]:
+            story.append(Paragraph(p_, styles["Body"]))
+        story.append(PageBreak())
+        story.append(Paragraph(f"Full Trade Log ({len(trades)} trades)", styles["SectionHeading"]))
+        story.append(build_trade_log_table(trades))
+        doc.build(story)
+        print(f"Backtest PDF generated: {out_pdf}")
+        return out_pdf
 
     if is_smc:
         story.append(Paragraph("Breakdown by Zone Type - Order Block vs Fair Value Gap", styles["SectionHeading"]))
@@ -418,8 +471,10 @@ def main(run_id):
         "<b>No-lookahead walk-forward replay:</b> at every 1-Hour bar, the trend/structure/entry levels are "
         "computed using only bars that closed strictly BEFORE the bar being tested - never the bar itself.",
         "<b>Entry:</b> BUY-ON-DIPS bias trades BUY only; SELL-ON-RISE bias trades SELL only; RANGE/NEUTRAL "
-        "bias trades both sides as range-fades. A trade fills when price touches the computed entry level "
-        "(resting-limit-order assumption; no slippage or fees modeled).",
+        "bias trades both sides as range-fades. A signal is only known when the 1-Hour bar that touches the "
+        "entry level CLOSES and confirms, so - exactly like live trading - the trade opens at market at that "
+        "bar's close; no trade if the price is already past the stop or T1, and T1 is re-checked (>= 1.5x the "
+        "stop distance) at that price. No slippage or fees modeled.",
         filters_line,
         volume_line,
         EXIT_TEXT.format(bars=summary["max_hold_bars"]),

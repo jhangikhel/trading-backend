@@ -33,7 +33,7 @@ import pandas as pd
 import analysis_store
 from analyze import compute_rsi, compute_volume_ma, ema, find_swings
 from fetch_data_range import DATA_BACKTEST_ROOT, fetch_range_for_backtest, to_unix
-from trade_rules import EXIT_REASONS, TARGET_SPLITS, stop_reason, trailing_stop
+from trade_rules import EXIT_REASONS, TARGET_SPLITS, enforce_min_reward, stop_reason, trailing_stop
 
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD"]
 TRAIL_WINDOW_1H = 300     # closed 1H bars in every analysis window
@@ -126,6 +126,24 @@ def plan_at(strategy, symbol, windows, i, prepared_h1=None):
         return strategy.plan(symbol, w1, w4)
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------- entry fill
+def market_entry(setup, price):
+    """THE entry fill, shared by the backtest and live trading so both enter
+    at the same price by construction: a signal is only known when its 1H bar
+    CLOSES (confirmation), so the trade is opened at market right then - live
+    at the mark price, the backtest at that bar's close. No entry if the price
+    is already past the stop or T1; otherwise T1 >= 1.5x the stop distance is
+    re-applied at the fill price. Returns (setup at the fill price, None) or
+    (None, why not)."""
+    buy = setup["side"] == "BUY"
+    sl, t1 = setup["sl"], setup["t1"]
+    if not ((sl < price < t1) if buy else (t1 < price < sl)):
+        return None, f"price {price:g} is already past the stop {sl:g} / T1 {t1:g} - no entry."
+    t1, t2, t3, moved = enforce_min_reward("buy" if buy else "sell", price, sl, t1, setup["t2"], setup["t3"])
+    return {**setup, "signal_level": setup["entry_price"], "entry_price": float(price),
+            "t1": t1, "t2": t2, "t3": t3, "targets_moved": moved}, None
 
 
 # ---------------------------------------------------------------- exits
@@ -266,9 +284,15 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
             d = decide(strategy, plan, bar)
             rejected += int(d["rejected"])
             setup = d["setup"]
+            action, reason = d["action"], d["reason"]
+            if setup:   # filled like live: at market when the confirmation bar closes
+                setup, why_not = market_entry(setup, float(bar["close"]))
+                if setup is None:
+                    action = "SKIP"
+                    reason = f"[{strategy.label}] {d['bar_time']}: signal on the closed bar, but {why_not}"
             decisions.append({"bar_time": d["bar_time"], "symbol": symbol, "strategy": strategy.name,
-                              "action": d["action"], "side": setup["side"] if setup else None,
-                              "price": setup["entry_price"] if setup else float(bar["close"]), "reason": d["reason"]})
+                              "action": action, "side": setup["side"] if setup else None,
+                              "price": setup["entry_price"] if setup else float(bar["close"]), "reason": reason})
             if setup:
                 open_trade = {
                     "symbol": symbol, "strategy": strategy.name, "entry_time": str(now), "entry_bar": i,

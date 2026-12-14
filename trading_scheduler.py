@@ -21,19 +21,19 @@ that places a real order in "paper" mode.
 import json
 import os
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 from sqlalchemy import select
 from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.interval import IntervalTrigger
+from apscheduler.triggers.cron import CronTrigger
 
 import app_logger
 import exit_manager
 import strategy_core
 from smc import SMC
 from strategy_pa import PriceAction
-from trade_rules import enforce_min_reward, split_contracts
+from trade_rules import split_contracts
 import db
 from db import scheduler_state
 import fetch_data
@@ -48,6 +48,12 @@ from delta_broker import DeltaBroker, DeltaBrokerError
 SYMBOLS = list(fetch_data.ASSETS.keys())  # kept in sync with fetch_data.py's asset list
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 INTERVAL_MINUTES = 10
+# A 1H candle is only used once it has settled: Delta's candle right after the
+# close can still differ slightly from the final one the backtest downloads
+# (seen flipping a close-sensitive confirmation). Checks run at minute 3, 13,
+# 23, ... of every hour, and a bar counts as closed only SETTLE after its close.
+SETTLE = timedelta(minutes=3)
+CYCLE_MINUTES = "3,13,23,33,43,53"
 RSI_NEUTRAL = 50.0
 VOLUME_MULT = 1.0
 
@@ -152,14 +158,13 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
     (the signal is confirmed on the closed 1H bar, so live/paper fills at
     market). Returns (action, text) or raises to be logged by the caller."""
     side = "buy" if setup["side"] == "BUY" else "sell"
-    t1, t2, t3 = setup["t1"], setup["t2"], setup["t3"]
     price = _mark_price(symbol)
-    sl = setup["sl"]
-    if not ((sl < price < t1) if side == "buy" else (t1 < price < sl)):
-        return "skip", (f"{strategy.label}: signal on the closed bar, but price {price:g} is already past the "
-                        f"stop {sl:g} / T1 {t1:g} - no entry.")
-    # Minimum reward at the actual fill price: T1 >= 1.5x the stop distance.
-    t1, t2, t3, moved = enforce_min_reward(side, price, sl, t1, t2, t3)
+    # Same fill rule as the backtest (strategy_core.market_entry): market at the
+    # confirmation bar's close, skip if past SL/T1, T1 >= 1.5x the stop distance.
+    filled, why_not = strategy_core.market_entry(setup, price)
+    if filled is None:
+        return "skip", f"{strategy.label}: signal on the closed bar, but {why_not}"
+    sl, t1, t2, t3, moved = filled["sl"], filled["t1"], filled["t2"], filled["t3"], filled["targets_moved"]
     size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], price, sl)
     levels = f"SL={sl:.4f} T1={t1:.4f} T2={t2:.4f} T3={t3:.4f}{' (targets moved out to 1.5R)' if moved else ''}"
     tags = {"strategy": strategy.name, "setup": setup.get("setup"), "confluence": setup.get("confluence")}
@@ -252,7 +257,8 @@ def run_cycle():
             last_bars = dict(snap.get("last_bars") or {})
             decided = False
             for strategy in STRATEGIES:
-                sig = strategy_core.live_signal(strategy, symbol, df_1h, df_4h)
+                sig = strategy_core.live_signal(strategy, symbol, df_1h, df_4h,
+                                                now=datetime.now(timezone.utc) - SETTLE)
                 bar_time = sig["bar_time"]
                 plan = sig["plan"] or {}
                 bias = plan.get("bias")
@@ -311,7 +317,7 @@ def start_scheduler():
         return False
     rm.ensure_today_row(rm.get_config()["paper_starting_equity"])
     _scheduler = BackgroundScheduler(timezone="UTC")
-    _scheduler.add_job(run_cycle, IntervalTrigger(minutes=INTERVAL_MINUTES), id="trading_cycle",
+    _scheduler.add_job(run_cycle, CronTrigger(minute=CYCLE_MINUTES, timezone="UTC"), id="trading_cycle",
                         next_run_time=datetime.now(timezone.utc))
     _scheduler.start()
     _persist_status()

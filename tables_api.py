@@ -497,6 +497,8 @@ STATUS_TEXT = {
 def _bt_kind(action, reason):
     if action == "ENTRY":
         return "entry"
+    if action == "SKIP":
+        return "skip"
     if action == "NO_SIGNAL":
         return "filtered" if "failed the confirmation filters" in (reason or "") else "no_touch"
     return None
@@ -519,7 +521,7 @@ def _compare_rows(run_id):
     t = backtest_decisions
     with db.begin() as conn:
         bt = conn.execute(select(t.c.symbol, t.c.strategy, t.c.bar_time, t.c.action, t.c.side, t.c.price, t.c.reason)
-                          .where(t.c.run_id == run_id, t.c.action.in_(("ENTRY", "NO_SIGNAL")))).all()
+                          .where(t.c.run_id == run_id, t.c.action.in_(("ENTRY", "NO_SIGNAL", "SKIP")))).all()
         trade_rows = conn.execute(select(backtest_trades.c.symbol, backtest_trades.c.entry_time, backtest_trades.c.exit_time)
                                   .where(backtest_trades.c.run_id == run_id)).all()
     strategies = {r.strategy for r in bt} or {summary.get("strategy") or "price_action"}
@@ -573,9 +575,14 @@ def _compare_rows(run_id):
             if b == l:
                 status = "match"
                 if b == "entry":
-                    note = "Both entered; live fills at market, so its price can differ from the entry level."
-            elif l == "skip" and b == "entry":
-                status, note = "explained", "Live had the same signal but skipped it (risk gate or price already past SL/T1)."
+                    note = ("Both entered at market after the bar closed (backtest: the bar's close; live: the mark "
+                            "price at the scheduler check a few minutes later), so prices differ slightly.")
+                elif b == "skip":
+                    note = "Both had the signal and both skipped it: the price was already past the stop / T1."
+            elif {b, l} == {"skip", "entry"}:
+                status, note = "explained", ("Same signal; one side skipped it - live's risk gates (max positions, "
+                                             "daily loss limit) or the price moved past SL/T1 between the bar close "
+                                             "and the live check.")
             else:
                 status = "mismatch"
                 note = "Different outcome on the same closed bar - check the candle data both used."

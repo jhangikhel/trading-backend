@@ -1,0 +1,237 @@
+"""
+Live-portfolio backtest: both strategies together, with the live scheduler's rules
+==================================================================================
+The per-strategy backtests (strategy_core.run_backtest) replay ONE strategy on
+every symbol with no limits. Live trading (trading_scheduler.run_cycle) runs
+Price Action and SMC TOGETHER under portfolio rules, so it takes fewer and
+different trades. This replays exactly that, hour by hour across all symbols:
+
+  1. exits first: every open position runs through the same exit rules as
+     the engine (65/25/10, trailing stop, 72h time exit); each part is booked
+     to equity and to the day's realized P&L when it happens
+  2. then entries, symbol by symbol (live order): a symbol with an open
+     position is not evaluated; strategies in live order (Price Action, then
+     SMC) - the same decide() and market_entry() as live:
+       - no signal -> NO_SIGNAL, next strategy
+       - signal but a risk gate blocks it (max open positions, daily loss
+         circuit breaker) -> SKIP, and the symbol's turn ends (as live)
+       - signal but the price is past SL/T1 at the close -> SKIP, next strategy
+       - otherwise: open at the bar's close, size = equity x risk% / stop
+         distance; the symbol's turn ends
+  3. risk settings default to the live Risk Config (risk per trade, max
+     concurrent positions, daily loss limit, paper starting equity)
+
+The daily loss limit uses UTC days and the start-of-day equity, as
+risk_manager.is_daily_breaker_tripped. Decisions are stored per strategy with
+the same (symbol, strategy, bar_time) keys as live, so the Live vs Backtest
+comparison matches it trade for trade.
+"""
+import os
+from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime, timezone
+
+import pandas as pd
+
+import analysis_store
+import strategy_core as sc
+from fetch_data_range import fetch_range_for_backtest, to_unix
+from smc import SMC
+from strategy_pa import PriceAction
+
+
+def live_strategies():
+    """The strategies the scheduler trades, in its order (trading_scheduler.STRATEGIES)."""
+    return [PriceAction(), SMC()]
+
+
+class Portfolio:
+    """Summary 'strategy' for the combined run."""
+    name = "portfolio"
+    run_prefix = "portfolio_"
+
+    def __init__(self, strategies, settings):
+        self.label = "Live portfolio: " + " + ".join(s.label for s in strategies)
+        self.tiers = tuple(t for s in strategies for t in s.tiers)
+        self.settings = settings
+
+    def summary_flags(self):
+        return {"portfolio_rules": self.settings}
+
+
+def _build(job):
+    """One symbol: closed 1H bars and, per strategy, the plan used to test each bar."""
+    symbol, data_dir = job
+    df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
+    df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
+    if len(df_1h) < 50 or len(df_4h) < 20:
+        return symbol, {}, {}
+    strategies = live_strategies()
+    win = sc._Windows(df_1h, df_4h)
+    n = len(win.df_1h)
+    bars, plans = {}, {s.name: {} for s in strategies}
+    for i in range(min(sc.TRAIL_WINDOW_1H, n - 1), n):
+        prepared = win.h1(i)
+        bar = prepared.iloc[-1]
+        bars[pd.Timestamp(bar["datetime"])] = (i, bar)
+        for s in strategies:
+            plans[s.name][i + 1] = sc.plan_at(s, symbol, win, i, prepared_h1=prepared)
+    return symbol, bars, plans
+
+
+def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_loss_pct, start_equity, symbols):
+    """Hour-by-hour replay. Returns (trades, decisions, curve, equity, max_dd)."""
+    strategies = live_strategies()
+    start = pd.Timestamp(from_date, tz="UTC")
+    end = pd.Timestamp(to_unix(to_date, end_of_day=True), unit="s", tz="UTC")
+    times = sorted({t for _, bars, _ in symbol_data.values() for t in bars})
+    equity = peak = float(start_equity)
+    max_dd = 0.0
+    open_trades, trades, decisions = {}, [], []
+    curve = [{"time": from_date, "equity": equity}]
+    days = {}                                    # UTC date -> [start_equity, realized_pnl]
+
+    def book(trade, parts_before, when):
+        nonlocal equity, peak, max_dd
+        d = 1 if trade["side"] == "BUY" else -1
+        for e in trade["exits"][parts_before:]:
+            pnl = trade["units"] * e["fraction"] * (e["price"] - trade["entry_price"]) * d
+            trade["pnl"] += pnl
+            equity += pnl
+            day = days.setdefault(when.date(), [equity - pnl, 0.0])
+            day[1] += pnl
+            peak = max(peak, equity)
+            max_dd = max(max_dd, (peak - equity) / peak * 100 if peak > 0 else 0.0)
+            curve.append({"time": str(when), "equity": round(equity, 2)})
+
+    for t in times:
+        if t > end:
+            break
+        live_window = t >= start
+        closed_at = t + pd.Timedelta(hours=1)                 # decisions happen at the bar's close
+        # 1. exits
+        for symbol in symbols:
+            trade = open_trades.get(symbol)
+            bars = symbol_data[symbol][1]
+            if trade is None or t not in bars:
+                continue
+            i, bar = bars[t]
+            before = len(trade["exits"])
+            done = sc.step_exits(trade, bar, i, t)
+            book(trade, before, closed_at)
+            if done:
+                trade["pnl"] = round(trade["pnl"], 2)
+                trade["equity_after"] = round(equity, 2)
+                trade["r_multiple"] = round(trade["pnl"] / trade["risk_amount"], 2) if trade["risk_amount"] else 0
+                trades.append(trade)
+                del open_trades[symbol]
+        if not live_window:
+            continue
+        # 2. entries (live order)
+        day = days.setdefault(closed_at.date(), [equity, 0.0])
+        for symbol in symbols:
+            bars, plans = symbol_data[symbol][1], symbol_data[symbol][2]
+            if symbol in open_trades or t not in bars:
+                continue
+            i, bar = bars[t]
+            for s in strategies:
+                plan = plans[s.name].get(i)
+                if plan is None:
+                    continue
+                d = sc.decide(s, plan, bar)
+                row = {"bar_time": d["bar_time"], "symbol": symbol, "strategy": s.name, "side": None,
+                       "price": float(bar["close"])}
+                if not d["setup"]:
+                    decisions.append({**row, "action": "NO_SIGNAL", "reason": d["reason"]})
+                    continue
+                gate = None
+                if len(open_trades) >= max_positions:
+                    gate = f"Max concurrent positions reached ({max_positions})."
+                elif day[0] and -day[1] / day[0] * 100 >= daily_loss_pct:
+                    gate = f"Daily loss circuit breaker tripped ({-day[1] / day[0] * 100:.2f}% >= {daily_loss_pct}%)."
+                if gate:
+                    decisions.append({**row, "action": "SKIP", "reason": f"[{s.label}] {d['bar_time']}: signal, but {gate}"})
+                    break
+                setup, why_not = sc.market_entry(d["setup"], float(bar["close"]))
+                if setup is None:
+                    decisions.append({**row, "action": "SKIP",
+                                      "reason": f"[{s.label}] {d['bar_time']}: signal on the closed bar, but {why_not}"})
+                    continue
+                risk = equity * risk_pct / 100
+                dist = abs(setup["entry_price"] - setup["sl"])
+                open_trades[symbol] = {
+                    "symbol": symbol, "strategy": s.name, "entry_time": str(t), "entry_bar": i, **setup,
+                    "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0, "exits": [],
+                    "units": risk / dist, "position_size": risk / dist, "risk_amount": round(risk, 2),
+                    "equity_before": round(equity, 2), "pnl": 0.0,
+                }
+                decisions.append({**row, "action": "ENTRY", "side": setup["side"], "price": setup["entry_price"],
+                                  "reason": d["reason"].replace(f"@ {d['setup']['entry_price']:g}",
+                                                                f"@ {setup['entry_price']:g} (market at the close)")})
+                break
+    for symbol, trade in open_trades.items():                 # still open at the end
+        bars = symbol_data[symbol][1]
+        last_t = max(bars)
+        i, bar = bars[last_t]
+        before = len(trade["exits"])
+        sc._exit_part(trade, "OPEN", float(bar["close"]), trade["remaining"], last_t)
+        book(trade, before, last_t)
+        sc._finish(trade, last_t, i - trade["entry_bar"], still_open=True)
+        trade["pnl"] = round(trade["pnl"], 2)
+        trade["r_multiple"] = round(trade["pnl"] / trade["risk_amount"], 2) if trade["risk_amount"] else 0
+        trades.append(trade)
+    trades.sort(key=lambda x: x["entry_time"])
+    decisions.sort(key=lambda x: (x["bar_time"], x["symbol"]))
+    return trades, decisions, curve, equity, max_dd
+
+
+def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_positions=None,
+                           daily_loss_pct=None, start_equity=None, symbols=None):
+    """Fetches history, replays the live portfolio and stores the run like the
+    other backtests. Settings default to the live Risk Config.
+    Returns (summary, trades, equity_curve, data_dir)."""
+    import risk_manager as rm
+    cfg = rm.get_config()
+    settings = {
+        "risk_per_trade_pct": float(risk_pct if risk_pct is not None else cfg.get("risk_per_trade_pct", 2.0)),
+        "max_concurrent_positions": int(max_positions if max_positions is not None else cfg.get("max_concurrent_positions", 3)),
+        "max_daily_loss_pct": float(daily_loss_pct if daily_loss_pct is not None else cfg.get("max_daily_loss_pct", 8.0)),
+        "start_equity": float(start_equity if start_equity is not None else cfg.get("paper_starting_equity", 1000.0)),
+        "strategies": [s.name for s in live_strategies()],
+        "symbols": list(symbols or sc.SYMBOLS),
+    }
+    symbols = settings["symbols"]
+    portfolio = Portfolio(live_strategies(), settings)
+    if run_id is None:
+        run_id = f"{portfolio.run_prefix}{from_date}_{to_date}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+    data_dir = fetch_range_for_backtest(from_date, to_date, run_id)
+    jobs = [(s, data_dir) for s in symbols]
+    try:
+        with ProcessPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 1))) as pool:
+            built = list(pool.map(_build, jobs))
+    except Exception:
+        built = [_build(j) for j in jobs]
+    symbol_data = {sym: (sym, bars, plans) for sym, bars, plans in built}
+    trades, decisions, curve, equity, max_dd = simulate(
+        symbol_data, from_date, to_date, settings["risk_per_trade_pct"], settings["max_concurrent_positions"],
+        settings["max_daily_loss_pct"], settings["start_equity"], symbols)
+    summary = sc.summarize(portfolio, trades, equity, max_dd)
+    start_eq = settings["start_equity"]
+    by_strategy = {}
+    for name in settings["strategies"]:
+        st = [t for t in trades if t["strategy"] == name]
+        w, l, wr = sc._stats(st)
+        by_strategy[name] = {"trades": len(st), "wins": len(w), "losses": len(l), "win_rate": round(wr, 1),
+                             "total_pnl": round(sum(t["pnl"] for t in st), 2)}
+    summary.update({
+        "run_id": run_id, "from_date": from_date, "to_date": to_date,
+        "start_capital": start_eq, "risk_per_trade_pct": settings["risk_per_trade_pct"],
+        "total_return_pct": round((equity - start_eq) / start_eq * 100, 2),
+        "signals_rejected_by_filters": sum(1 for d in decisions if d["action"] == "NO_SIGNAL"
+                                           and "failed the confirmation filters" in d["reason"]),
+        "skipped_by_risk_gates": sum(1 for d in decisions if d["action"] == "SKIP" and "signal, but" in d["reason"]
+                                     and ("Max concurrent" in d["reason"] or "circuit breaker" in d["reason"])),
+        "skipped_past_levels": sum(1 for d in decisions if d["action"] == "SKIP" and "already past" in d["reason"]),
+        "by_strategy": by_strategy, "decisions_logged": len(decisions),
+    })
+    analysis_store.save_backtest(summary, trades, curve, decisions=decisions)
+    return summary, trades, curve, data_dir
