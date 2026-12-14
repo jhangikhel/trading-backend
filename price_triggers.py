@@ -56,6 +56,7 @@ import credential_store as cs
 import fetch_data
 import risk_manager as rm
 import trading_scheduler as ts
+import requests
 from delta_broker import DeltaBroker, DeltaBrokerError
 from trade_rules import MIN_T1_R, default_targets, enforce_min_reward, split_contracts, validate_targets
 import exit_manager
@@ -97,9 +98,31 @@ def mark_price(symbol):
     return float(fetch_data.fetch_ticker(symbol)["mark_price"])
 
 
+def _bulk_mark_prices():
+    """Every perpetual's mark price in ONE public call (GET /v2/tickers)."""
+    r = requests.get(f"{fetch_data.BASE}/tickers", params={"contract_types": "perpetual_futures"}, timeout=10)
+    r.raise_for_status()
+    out = {}
+    for t in r.json().get("result") or []:
+        try:
+            out[t["symbol"]] = float(t["mark_price"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
+
+
 def mark_prices(symbols=None):
-    """{symbol: price or None} fetched in parallel (one public ticker call each)."""
+    """{symbol: price or None}: one bulk tickers call (14+ symbols in ~1 call
+    instead of one each), then per-symbol calls in parallel for any missing."""
     symbols = list(symbols or SYMBOLS)
+    try:
+        bulk = _bulk_mark_prices()
+    except Exception:
+        bulk = {}
+    found = {s: bulk[s] for s in symbols if s in bulk}
+    missing = [s for s in symbols if s not in found]
+    if not missing:
+        return found
 
     def one(sym):
         try:
@@ -107,8 +130,8 @@ def mark_prices(symbols=None):
         except Exception:
             return sym, None
 
-    with ThreadPoolExecutor(max_workers=max(1, len(symbols))) as pool:
-        return dict(pool.map(one, symbols))
+    with ThreadPoolExecutor(max_workers=max(1, len(missing))) as pool:
+        return {**found, **dict(pool.map(one, missing))}
 
 
 _price_cache = {"at": 0.0, "prices": {}}
