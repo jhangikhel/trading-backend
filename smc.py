@@ -204,9 +204,19 @@ class SMC:
     run_prefix = "smc_"
     tiers = ("OB", "FVG")
 
-    def __init__(self, filters=None):
+    def __init__(self, filters=None, window_utc=None):
+        """filters=None: DEFAULT_FILTERS with skip_window following the header
+        "Entry window" setting (shared with Price Action: on/off and hours) -
+        scheduler and app backtests. Explicit filters (research) use window_utc
+        or the fixed SKIP_WINDOW_UTC."""
         self._h4_src, self._h4 = None, None
-        self.filters = frozenset(DEFAULT_FILTERS if filters is None else filters)
+        if filters is None:
+            from strategy_pa import configured_entry_window  # lazy: avoids an import cycle
+            enabled, window = configured_entry_window()
+            filters = [f for f in DEFAULT_FILTERS if f != "skip_window" or enabled]
+            window_utc = window_utc or window
+        self.filters = frozenset(filters)
+        self.window_utc = tuple(window_utc or SKIP_WINDOW_UTC)
         unknown = self.filters - set(FILTERS)
         if unknown:
             raise ValueError(f"unknown SMC filters: {sorted(unknown)}")
@@ -357,8 +367,9 @@ class SMC:
     def _confirmed(self, key, s, bar, atr=0.0):
         o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
         if "skip_window" in self.filters:
+            from strategy_pa import in_window
             t = pd.Timestamp(bar["datetime"])
-            if SKIP_WINDOW_UTC[0] <= (t.tz_convert("UTC") if t.tzinfo else t).hour < SKIP_WINDOW_UTC[1]:
+            if in_window((t.tz_convert("UTC") if t.tzinfo else t).hour, self.window_utc):
                 return False
         if "strong_rejection" in self.filters:
             past = (c - s["entry"]) if key == "buy" else (s["entry"] - c)
