@@ -20,6 +20,12 @@ ASSET_NAMES = {
     "QQQBUSD": "Nasdaq 100 (QQQB/USD)",
     "NVDABUSD": "NVIDIA (NVDAB/USD)",
     "ANTBUSD": "Anthropic (ANTB/USD)",
+    "GOOGLBUSD": "Alphabet / Google (GOOGLB/USD)",
+    "TSLABUSD": "Tesla (TSLAB/USD)",
+    "MSFTBUSD": "Microsoft (MSFTB/USD)",
+    "AAPLBUSD": "Apple (AAPLB/USD)",
+    "AMZNBUSD": "Amazon (AMZNB/USD)",
+    "METABUSD": "Meta (METAB/USD)",
 }
 
 

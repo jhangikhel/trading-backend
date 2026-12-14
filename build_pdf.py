@@ -29,9 +29,15 @@ ASSET_NAMES = {
     "QQQBUSD": "Nasdaq 100 (QQQ bStocks perpetual)",
     "NVDABUSD": "NVIDIA (NVDA bStocks perpetual)",
     "ANTBUSD": "Anthropic (ANT bStocks perpetual)",
+    "GOOGLBUSD": "Alphabet / Google (GOOGL bStocks perpetual)",
+    "TSLABUSD": "Tesla (TSLA bStocks perpetual)",
+    "MSFTBUSD": "Microsoft (MSFT bStocks perpetual)",
+    "AAPLBUSD": "Apple (AAPL bStocks perpetual)",
+    "AMZNBUSD": "Amazon (AMZN bStocks perpetual)",
+    "METABUSD": "Meta (META bStocks perpetual)",
 }
 
-ASSET_ORDER = ["BTCUSD", "ETHUSD", "XAUTUSD", "SLVONUSD", "SOLUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD"]
+ASSET_ORDER = ["BTCUSD", "ETHUSD", "XAUTUSD", "SLVONUSD", "SOLUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD", "GOOGLBUSD", "TSLABUSD", "MSFTBUSD", "AAPLBUSD", "AMZNBUSD", "METABUSD"]
 
 
 

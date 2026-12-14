@@ -26,6 +26,12 @@ FALLBACK_CONTRACT_VALUES = {
     "QQQBUSD": 0.01,
     "NVDABUSD": 0.01,
     "ANTBUSD": 0.1,
+    "GOOGLBUSD": 0.01,
+    "TSLABUSD": 0.01,
+    "MSFTBUSD": 0.01,
+    "AAPLBUSD": 0.01,
+    "AMZNBUSD": 0.01,
+    "METABUSD": 0.01,
 }
 
 _cache = {}

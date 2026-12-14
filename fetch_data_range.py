@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 BASE = "https://api.india.delta.exchange/v2"
 DATA_BACKTEST_ROOT = os.path.join(os.path.dirname(__file__), "data_backtest")
 
-SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD"]
+SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD", "GOOGLBUSD", "TSLABUSD", "MSFTBUSD", "AAPLBUSD", "AMZNBUSD", "METABUSD"]
 WARMUP_DAYS = 20  # extra 1H history before from_date (>= 300 bars: strategy_core.TRAIL_WINDOW_1H)
 WARMUP_DAYS_4H = 52  # extra 4H history (>= 300 bars: strategy_core.TRAIL_WINDOW_4H), same window live trading sees
 

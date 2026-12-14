@@ -677,7 +677,7 @@ def targets_by_timeframe(h4, df_h4, h1, df_h1, m15, df_m15):
 def run_live_analysis():
     """Analyze all 5 assets across 4H/1H/15M and write data/plans.json.
     Callable entry point (used by both the CLI and the FastAPI service)."""
-    ASSETS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD"]
+    ASSETS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD", "GOOGLBUSD", "TSLABUSD", "MSFTBUSD", "AAPLBUSD", "AMZNBUSD", "METABUSD"]
     all_plans = {}
     # The trade plan comes from the SAME strategy code the backtest and the
     # live scheduler run (strategy_core / strategy_pa): the plan that applies

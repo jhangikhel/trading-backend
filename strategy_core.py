@@ -35,7 +35,7 @@ from analyze import compute_rsi, compute_volume_ma, ema, find_swings
 from fetch_data_range import DATA_BACKTEST_ROOT, fetch_range_for_backtest, to_unix
 from trade_rules import EXIT_REASONS, TARGET_SPLITS, enforce_min_reward, stop_reason, trailing_stop
 
-SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD"]
+SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD", "GOOGLBUSD", "TSLABUSD", "MSFTBUSD", "AAPLBUSD", "AMZNBUSD", "METABUSD"]
 TRAIL_WINDOW_1H = 300     # closed 1H bars in every analysis window
 TRAIL_WINDOW_4H = 300     # closed 4H bars in every analysis window
 MAX_HOLD_BARS = 72        # 1H bars (~3 days) before the rest of a trade closes (TIME)

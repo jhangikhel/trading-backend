@@ -17,6 +17,12 @@ ASSETS = {
     "QQQBUSD": "Nasdaq 100 (QQQ bStocks Perpetual)",
     "NVDABUSD": "NVIDIA (NVDA bStocks Perpetual)",
     "ANTBUSD": "Anthropic (ANT bStocks Perpetual)",
+    "GOOGLBUSD": "Alphabet / Google (GOOGL bStocks Perpetual)",
+    "TSLABUSD": "Tesla (TSLA bStocks Perpetual)",
+    "MSFTBUSD": "Microsoft (MSFT bStocks Perpetual)",
+    "AAPLBUSD": "Apple (AAPL bStocks Perpetual)",
+    "AMZNBUSD": "Amazon (AMZN bStocks Perpetual)",
+    "METABUSD": "Meta (META bStocks Perpetual)",
 }
 
 RESOLUTIONS = {
