@@ -78,7 +78,7 @@ def setups(refresh: bool = Query(False, description="Fetch fresh candles first")
             })
         except Exception as e:
             items.append({"symbol": symbol, "error": str(e)})
-    return {"items": items, "strategy": SMC.label, "ts": datetime.now(timezone.utc).isoformat()}
+    return {"items": items, "strategy": SMC().label, "ts": datetime.now(timezone.utc).isoformat()}
 
 
 @router.get("/candles", summary="Closed 1H candles for the SMC chart")
