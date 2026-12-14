@@ -26,6 +26,7 @@ import users_api
 import smc_api
 import options_api
 import options_tables_api
+import options_dashboard_api
 import options_trading
 import fetch_data
 import analyze
@@ -278,6 +279,7 @@ async def _log_failed_requests(request: Request, call_next):
 app.include_router(auth.router)
 app.include_router(users_api.router)
 app.include_router(options_tables_api.router)  # paged option grids, before /options/{...} routes
+app.include_router(options_dashboard_api.router)  # Dashboard option grids (SL/T1-T3), before /options/{...} routes
 app.include_router(options_api.router)
 app.include_router(smc_api.router)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
