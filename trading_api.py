@@ -489,3 +489,59 @@ def report_options():
                 "condition": (None if entry is None or price is None else ("below" if price > entry else "above")),
             })
     return {"generated_at": generated_at, "items": items}
+
+
+@router.get("/report/condors", summary="The iron condors printed in the live PDF (legs, credit, max loss, breakevens)")
+def report_condors():
+    """One item per underlying with a condor in the latest live report - the
+    same numbers as the PDF's Iron Condor section, plus the payoff chart's URL
+    (served by /static/charts/) and where the underlying is now."""
+    import os
+    import analysis_store
+    import chart_gen
+    condors = analysis_store.load_iron_condors()
+    try:
+        prices = pt.cached_mark_prices()
+    except Exception:
+        prices = {}
+    now = datetime.now(timezone.utc)
+    legs_order = (("long_put", "Long Put (protection)", "buy", "best_ask"),
+                  ("short_put", "Short Put (income)", "sell", "best_bid"),
+                  ("short_call", "Short Call (income)", "sell", "best_bid"),
+                  ("long_call", "Long Call (protection)", "buy", "best_ask"))
+    items = []
+    for symbol in ("BTCUSD", "ETHUSD", "XAUTUSD"):
+        c = condors.get(symbol)
+        if not c:
+            continue
+        try:
+            exp = datetime.fromisoformat(str(c["expiry"]).replace("Z", "+00:00"))
+        except ValueError:
+            exp = None
+        legs = []
+        for key, label, action, px in legs_order:
+            leg = (c.get("legs") or {}).get(key) or {}
+            legs.append({"leg": key, "label": label, "action": action, "symbol": leg.get("symbol"),
+                         "strike": leg.get("strike"), "price": leg.get(px) or leg.get("mark_price"),
+                         "delta": float(leg["delta"]) if leg.get("delta") not in (None, "") else None})
+        mp, ml = c.get("max_profit"), c.get("max_loss")
+        rr = (mp / ml) if ml else None
+        chart = os.path.join(chart_gen.CHART_DIR, f"{symbol}_iron_condor.png")
+        price = prices.get(symbol)
+        zone = c.get("profit_zone") or [None, None]
+        items.append({
+            "symbol": symbol, "underlying": c.get("underlying"), "expiry": c.get("expiry"),
+            "expired": bool(exp and exp <= now),
+            "days_out": (exp.date() - now.date()).days if exp else None,
+            "legs": legs, "net_credit": c.get("net_credit"), "call_credit": c.get("call_credit"),
+            "put_credit": c.get("put_credit"), "max_profit": mp, "max_loss": ml, "reward_risk": rr,
+            "low_quality": rr is not None and rr < 1.0,
+            "profit_zone": zone, "upper_breakeven": c.get("upper_breakeven"),
+            "lower_breakeven": c.get("lower_breakeven"), "call_width": c.get("call_width"),
+            "put_width": c.get("put_width"), "price_now": price,
+            "in_profit_zone": (None if price is None or None in zone else zone[0] <= price <= zone[1]),
+            "payoff_chart": (f"/static/charts/{symbol}_iron_condor.png" if os.path.isfile(chart) else None),
+            "payoff_chart_updated_at": (datetime.fromtimestamp(os.path.getmtime(chart), tz=timezone.utc).isoformat()
+                                        if os.path.isfile(chart) else None),
+        })
+    return {"items": items}
