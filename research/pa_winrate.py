@@ -27,7 +27,17 @@ import pandas as pd  # noqa: E402
 
 import strategy_core as sc  # noqa: E402
 from research.meta_label import Recorder, stats  # noqa: E402
+from smc import SMC  # noqa: E402
 from strategy_pa import PriceAction  # noqa: E402
+
+KIND = os.environ.get("WINRATE_STRATEGY", "pa")   # "pa" (Price Action, live options except the lock) or "smc"
+
+
+def base_strategy():
+    """The strategy to diagnose, WITHOUT a profit lock (the lock variants are replayed here)."""
+    if KIND == "smc":
+        return SMC()
+    return PriceAction(options=("adx",))
 
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD"]
 TAKER, MAKER = 0.0005, 0.0002
@@ -40,7 +50,7 @@ def _sim(job):
     symbol, data_dir = job
     df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
     df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
-    trades = sc.simulate_symbol(Recorder(PriceAction()), symbol, df_1h, df_4h)[0]
+    trades = sc.simulate_symbol(Recorder(base_strategy()), symbol, df_1h, df_4h)[0]
     h, l, c = (df_1h[k].to_numpy(float) for k in ("high", "low", "close"))
     out = []
     for t in trades:
@@ -115,7 +125,7 @@ def main():
     vf = pd.Timestamp(verify_from, tz="UTC")
     periods = {"SELECT": [t for t in trades if t["entry_time"] < vf], "VERIFY": [t for t in trades if t["entry_time"] >= vf]}
     for name, ts in periods.items():
-        print(f"\n===== {name}: {len(ts)} Price Action trades =====")
+        print(f"\n===== {name}: {len(ts)} {KIND.upper()} trades =====")
         print("  frontier (reach +x R before the stop): " +
               ", ".join(f"{x}R {np.mean([reached(t, x) for t in ts]) * 100:.0f}%" for x in FRONTIER))
         for trig, lock in LOCKS:
