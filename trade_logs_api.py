@@ -41,6 +41,7 @@ _EXECUTED = or_(
     a.in_(("PAPER_ENTRY", "LIVE_ENTRY", "TRIGGER_ENTRY", "OPTION_BUY", "OPTION_SELL", "OPTION_TRIGGER_FIRED",
            "OPTION_EXPIRED", "KILL_SWITCH", "KILL_SWITCH_OPTIONS", "OPTION_CONDOR_OPENED")),
     a.like("CLOSE\\_%", escape="\\"), a.like("PARTIAL\\_%", escape="\\"), a.like("OPTION\\_EXIT\\_%", escape="\\"),
+    a.like("LOCK\\_%", escape="\\"),  # profit lock: stop moved into profit
 )
 
 OUTCOME = case((_FAILED, literal("failed")), (_SKIPPED, literal("skipped")), (_INFO, literal("info")),
@@ -52,7 +53,7 @@ INSTRUMENT = case((_IS_OPTION, literal("options")), else_=literal("futures"))
 KIND = case(
     (decisions.c.symbol.in_(("ALL", "SYSTEM")), literal("system")),
     (a.like("%TRIGGER%"), literal("trigger")),
-    (or_(a.like("CLOSE\\_%", escape="\\"), a.like("PARTIAL\\_%", escape="\\"),
+    (or_(a.like("CLOSE\\_%", escape="\\"), a.like("PARTIAL\\_%", escape="\\"), a.like("LOCK\\_%", escape="\\"),
          a.like("OPTION\\_EXIT\\_%", escape="\\"), a == "OPTION_EXPIRED"), literal("exit")),
     (a.in_(("OPTION_BUY", "OPTION_SELL", "OPTION_CONDOR_OPENED", "OPTION_CONDOR_FAILED")), literal("option")),
     else_=literal("entry"),
@@ -74,6 +75,7 @@ _EXIT_WHY = {
     "T1": "target T1", "T2": "target T2", "T3": "target T3", "SL": "stop-loss", "BE_STOP": "break-even stop",
     "T1_STOP": "trailing stop (at T1)", "TIME": "max holding time", "MANUAL": "manual close",
     "KILL_SWITCH": "kill switch", "STOP_MOVE_FAILED": "stop could not be moved",
+    "LOCK_STOP": "profit-lock stop",
 }
 
 _TITLES = {
@@ -96,6 +98,7 @@ _TITLES = {
     "KILL_SWITCH": "Kill switch - everything closed",
     "KILL_SWITCH_OPTIONS": "Kill switch - options closed",
     "CLOSE_STOP_MOVE_FAILED": "Stop could not be moved",
+    "LOCK_PROFIT_LOCK": "Profit locked - stop moved into profit",
 }
 
 
