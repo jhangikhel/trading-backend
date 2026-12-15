@@ -78,8 +78,10 @@ SWEEP_LOOKBACK = 25     # ...of the swing low/high formed in the bars before tha
 #   strong_rejection  the tapping bar must CLOSE at least STRONG_REJECTION_ATR x ATR
 #                     beyond the zone edge (a weak close back out of the zone lost most)
 #   skip_btc          no SMC trades on SKIP_SYMBOLS (BTC lost in both periods)
+#   vol_regime        enter only when the 1H ATR(14)/close percentile of the last 200
+#                     hours is >= the configured minimum (lively market)
 FILTERS = ("rejection", "pd", "rsi_ema", "sweep", "volume", "ltf", "htf", "cooldown",
-           "skip_window", "strong_rejection", "skip_btc",
+           "skip_window", "strong_rejection", "skip_btc", "vol_regime",
            "adx", "ema200", "mid", "recent", "narrow", "displacement", "natural_rr", "session")
 ADX_MIN = 20
 RECENT_BARS = 48
@@ -204,7 +206,7 @@ class SMC:
     run_prefix = "smc_"
     tiers = ("OB", "FVG")
 
-    def __init__(self, filters=None, window_utc=None):
+    def __init__(self, filters=None, window_utc=None, vol_min=None):
         """filters=None: DEFAULT_FILTERS with skip_window following the header
         "Entry window" setting (shared with Price Action: on/off and hours) -
         scheduler and app backtests. Explicit filters (research) use window_utc
@@ -215,8 +217,14 @@ class SMC:
             enabled, window = configured_entry_window()
             filters = [f for f in DEFAULT_FILTERS if f != "skip_window" or enabled]
             window_utc = window_utc or window
+            from strategy_pa import configured_vol_regime
+            vol_on, _, smc_min = configured_vol_regime()
+            if vol_on:
+                filters.append("vol_regime")
+                vol_min = smc_min if vol_min is None else vol_min
         self.filters = frozenset(filters)
         self.window_utc = tuple(window_utc or SKIP_WINDOW_UTC)
+        self.vol_min = float(0.55 if vol_min is None else vol_min)
         unknown = self.filters - set(FILTERS)
         if unknown:
             raise ValueError(f"unknown SMC filters: {sorted(unknown)}")
@@ -288,6 +296,9 @@ class SMC:
                     {k: (float(v) if isinstance(v, (np.floating, float)) else v) for k, v in z.items()
                      if k not in ("formed_at", "origin")}
                     for z in zones], "buy": None, "sell": None}
+        if "vol_regime" in self.filters:
+            from strategy_pa import atr_percentile
+            plan["vol_pct"] = atr_percentile(w1h)
         plan["bias"] = {"bull": "SMC BULLISH (4H) - buy fresh demand zones",
                         "bear": "SMC BEARISH (4H) - sell fresh supply zones"}.get(trend, "SMC NO TREND - no trades")
         if trend is None:
@@ -402,6 +413,10 @@ class SMC:
             low, high = float(bar["low"]), float(bar["high"])
             touched = low <= s["entry"] if key == "buy" else high >= s["entry"]
             holds = low > s["sl"] if key == "buy" else high < s["sl"]
+            if touched and holds and "vol_regime" in self.filters:
+                v = plan.get("vol_pct")
+                if v is None or v < self.vol_min:
+                    return None, True  # market too quiet for SMC (vol_regime)
             if touched and holds and not self._confirmed(key, s, bar, plan.get("atr") or 0.0):
                 return None, True  # touched the zone but failed the confirmation filters
             if touched and holds:

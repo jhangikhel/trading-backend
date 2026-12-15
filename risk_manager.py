@@ -45,6 +45,12 @@ DEFAULT_CONFIG = {
     "pa_entry_window_enabled": True,
     "pa_entry_window_start_ist": "12:30",
     "pa_entry_window_end_ist": "18:30",
+    # Volatility regime (header "Volatility" button): 1H ATR(14)/close as a
+    # percentile of its last 200 hours. Price Action enters only when it is
+    # <= pa_vol_max_pct (calm), SMC only when it is >= smc_vol_min_pct (lively).
+    "vol_regime_enabled": False,
+    "pa_vol_max_pct": 0.40,
+    "smc_vol_min_pct": 0.55,
 }
 
 MAX_LEVERAGE = 100

@@ -35,7 +35,9 @@ USE_VOLUME_FILTER = True
 #   profit_lock  once a trade has been LOCK_TRIGGER_R in profit (before T1), the
 #             stop moves to entry + LOCK_R (initial risk units): reversals end as
 #             small wins instead of full losses. T1 >= 1.5R is unchanged.
-OPTIONS = ("adx", "ema200", "atr_stop", "session", "profit_lock")
+#   vol_regime  enter only when the 1H ATR(14)/close percentile of the last 200
+#             hours is <= the configured maximum (calm market) - see atr_percentile
+OPTIONS = ("adx", "ema200", "atr_stop", "session", "profit_lock", "vol_regime")
 # Chosen by research/pa_indicators.py: adx kept the profit factor (6.52 vs
 # 6.51) while cutting the max drawdown 22.6% -> 14.3% when tuning, and raised
 # the PF 7.46 -> 9.60 on the unseen month. ema200 and atr_stop were worse.
@@ -92,6 +94,34 @@ def configured_entry_window():
         return True, SESSION_SKIP_UTC
 
 
+VOL_LOOKBACK = 200
+VOL_ATR = 14
+
+
+def atr_percentile(w1h, period=VOL_ATR, lookback=VOL_LOOKBACK):
+    """Where the latest 1H ATR(period)/close sits among the last `lookback`
+    hours (0..1, pandas rank pct). None with fewer than 50 hours. Computed from
+    the plan window, so the backtest and live trading get the same number."""
+    h, l, c = (w1h[k].astype(float) for k in ("high", "low", "close"))
+    pc = c.shift()
+    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    ratio = (tr.ewm(alpha=1 / period, adjust=False).mean() / c).tail(lookback).dropna()
+    if len(ratio) < 50:
+        return None
+    return float(ratio.rank(pct=True).iloc[-1])
+
+
+def configured_vol_regime():
+    """(enabled, pa_max, smc_min) from the Risk config (header "Volatility" button)."""
+    try:
+        import risk_manager as rm
+        cfg = rm.get_config()
+        return (bool(cfg.get("vol_regime_enabled", False)), float(cfg.get("pa_vol_max_pct", 0.40)),
+                float(cfg.get("smc_vol_min_pct", 0.55)))
+    except Exception:
+        return False, 0.40, 0.55
+
+
 def in_window(hour, window):
     """hour inside [start, end) - wraps past midnight when start > end."""
     start, end = window
@@ -107,7 +137,7 @@ class PriceAction:
     tiers = ("HIGH", "MEDIUM", "LOW/RANGE")
 
     def __init__(self, use_filters=USE_PRICE_ACTION_FILTERS, use_volume_filter=USE_VOLUME_FILTER, options=None,
-                 session_utc=None):
+                 session_utc=None, vol_max=None):
         """options=None: DEFAULT_OPTIONS with the entry window ("session") as
         configured (Risk config / header button) - used by the scheduler and the
         app's backtests, so both apply the same window. Explicit options (research)
@@ -118,8 +148,13 @@ class PriceAction:
             enabled, window = configured_entry_window()
             options = [o for o in DEFAULT_OPTIONS if o != "session" or enabled]
             session_utc = session_utc or window
+            vol_on, pa_max, _ = configured_vol_regime()
+            if vol_on:
+                options.append("vol_regime")
+                vol_max = pa_max if vol_max is None else vol_max
         self.options = frozenset(options)
         self.session_utc = tuple(session_utc or SESSION_SKIP_UTC)
+        self.vol_max = float(0.40 if vol_max is None else vol_max)
         unknown = self.options - set(OPTIONS)
         if unknown:
             raise ValueError(f"unknown price-action options: {sorted(unknown)}")
@@ -144,6 +179,8 @@ class PriceAction:
         if "adx" in self.options:
             plan["adx_4h"] = self._adx
             plan["adx_ok"] = bool(self._adx == self._adx and self._adx > ADX_MIN)  # NaN (short history) -> not ok
+        if "vol_regime" in self.options:
+            plan["vol_pct"] = atr_percentile(w1h)
         return plan
 
     def signal(self, plan, bar):
@@ -162,6 +199,10 @@ class PriceAction:
             hour = pd.Timestamp(bar["datetime"]).hour
             if in_window(hour, self.session_utc):
                 return None, True  # no entries in the configured window (default 07:00-13:00 UTC)
+        if "vol_regime" in self.options:
+            v = plan.get("vol_pct")
+            if v is None or v > self.vol_max:
+                return None, True  # market too volatile for Price Action (vol_regime)
         trend_setup = "BUY-ON-DIPS" in bias or "SELL-ON-RISE" in bias
         if "adx" in self.options and trend_setup and not plan.get("adx_ok"):
             return None, True  # trend too weak (4H ADX) - skip

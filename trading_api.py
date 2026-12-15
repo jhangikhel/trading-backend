@@ -75,6 +75,11 @@ class ConfigIn(BaseModel):
                                                   description="Window start, IST 1H bar open (HH:30)")
     pa_entry_window_end_ist: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):30$",
                                                 description="Window end, IST 1H bar open (HH:30), exclusive")
+    vol_regime_enabled: bool | None = Field(None, description="Volatility check for both strategies")
+    pa_vol_max_pct: float | None = Field(None, ge=0.05, le=0.95,
+                                         description="Price Action: max 1H ATR percentile (calm markets)")
+    smc_vol_min_pct: float | None = Field(None, ge=0.05, le=0.95,
+                                          description="SMC: min 1H ATR percentile (lively markets)")
 
 
 # ---------------- Credentials ----------------
@@ -214,7 +219,7 @@ def set_config(body: ConfigIn):
     if start and start == end:
         raise HTTPException(400, "The entry window's start and end must differ.")
     rm.set_config(updates)
-    if any(k.startswith("pa_entry_window") for k in updates):
+    if any(k.startswith(("pa_entry_window", "vol_regime", "pa_vol", "smc_vol")) for k in updates):
         ts.refresh_strategies()  # Next signal / run-once use the new window at once
     rm.log_decision("SYSTEM", "CONFIG_CHANGE", f"Config updated: {updates}")
     app_logger.log_info("config", f"Config updated: {updates}")
