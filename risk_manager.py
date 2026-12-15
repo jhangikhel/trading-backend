@@ -51,6 +51,8 @@ DEFAULT_CONFIG = {
     "vol_regime_enabled": False,
     "pa_vol_max_pct": 0.40,
     "smc_vol_min_pct": 0.55,
+    # Marker for the one-time "switch the volatility check on" (init_db).
+    "vol_regime_rollout_done": True,
 }
 
 MAX_LEVERAGE = 100
@@ -92,6 +94,15 @@ def init_db():
                 if cur == 3:
                     conn.execute(risk_config.update().where(risk_config.c.config_key == "max_concurrent_positions")
                                  .values(config_value=6, updated_at=db.now_utc()))
+            # One-time (user request 2026-12-15): switch the volatility check on -
+            # only while trading in PAPER mode; in live mode it stays off for the
+            # user to switch on from the header. Runs on the first start that adds
+            # the marker key, so a later manual "off" sticks.
+            if existing and "vol_regime_rollout_done" not in existing:
+                mode = conn.execute(select(trading_mode.c.mode).where(trading_mode.c.id == 1)).scalar()
+                if (mode or "paper") == "paper":
+                    conn.execute(risk_config.update().where(risk_config.c.config_key == "vol_regime_enabled")
+                                 .values(config_value=True, updated_at=db.now_utc()))
         _defaults_done = True
 
 
