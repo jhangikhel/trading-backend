@@ -26,6 +26,7 @@ from sqlalchemy import func, select
 
 import contracts
 import db
+from trade_rules import part_fees
 from db import daily_pnl, decisions, option_fills, positions, risk_config, trades, trading_mode
 
 DEFAULT_CONFIG = {
@@ -236,11 +237,13 @@ def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expecte
         paper = contracts.is_paper_position(pos.order_ids, default=bool(is_paper))
         units = close_size if paper else close_size * contract_value
         direction = 1 if pos.side == "buy" else -1
-        pnl = units * (exit_price - pos.entry_price) * direction
+        fees = part_fees(units, pos.entry_price, exit_price, exit_reason)
+        pnl = units * (exit_price - pos.entry_price) * direction - fees          # after fees (same as backtests)
         conn.execute(trades.insert().values(
             symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
             take_profit=exit_price, size=close_size, exit_price=exit_price, exit_reason=exit_reason,
-            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper, strategy=pos.strategy))
+            pnl=pnl, fees=fees, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper,
+            strategy=pos.strategy))
         remaining = pos.size - close_size
         if remaining <= max(1e-12, abs(pos.size) * 1e-9):
             conn.execute(positions.delete().where(positions.c.symbol == symbol))
@@ -283,11 +286,13 @@ def close_position(symbol, exit_price, exit_reason, is_paper):
         paper = contracts.is_paper_position(pos.order_ids, default=bool(is_paper))
         units = pos.size if paper else pos.size * contract_value
         direction = 1 if pos.side == "buy" else -1
-        pnl = units * (exit_price - pos.entry_price) * direction
+        fees = part_fees(units, pos.entry_price, exit_price, exit_reason)
+        pnl = units * (exit_price - pos.entry_price) * direction - fees          # after fees (same as backtests)
         conn.execute(trades.insert().values(
             symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
             take_profit=pos.take_profit, size=pos.size, exit_price=exit_price, exit_reason=exit_reason,
-            pnl=pnl, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper, strategy=pos.strategy))
+            pnl=pnl, fees=fees, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper,
+            strategy=pos.strategy))
         conn.execute(positions.delete().where(positions.c.symbol == symbol))
         conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
                      .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))

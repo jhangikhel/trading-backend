@@ -34,6 +34,7 @@ import pandas as pd
 
 import analysis_store
 import strategy_core as sc
+from trade_rules import TAKER_FEE, exit_fee_rate
 from fetch_data_range import fetch_range_for_backtest, to_unix
 from smc import SMC
 from strategy_pa import PriceAction
@@ -91,7 +92,9 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
         nonlocal equity, peak, max_dd
         d = 1 if trade["side"] == "BUY" else -1
         for e in trade["exits"][parts_before:]:
-            pnl = trade["units"] * e["fraction"] * (e["price"] - trade["entry_price"]) * d
+            fee = trade["units"] * e["fraction"] * e["price"] * exit_fee_rate(e["reason"])
+            trade["fees"] += fee
+            pnl = trade["units"] * e["fraction"] * (e["price"] - trade["entry_price"]) * d - fee
             trade["pnl"] += pnl
             equity += pnl
             day = days.setdefault(when.date(), [equity - pnl, 0.0])
@@ -155,11 +158,14 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                     continue
                 risk = equity * risk_pct / 100
                 dist = abs(setup["entry_price"] - setup["sl"])
+                entry_fee = risk / dist * setup["entry_price"] * TAKER_FEE      # market entry
+                equity -= entry_fee
+                days.setdefault(closed_at.date(), [equity + entry_fee, 0.0])[1] -= entry_fee
                 open_trades[symbol] = {
                     "symbol": symbol, "strategy": s.name, "entry_time": str(t), "entry_bar": i, **setup,
                     "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0, "exits": [],
                     "units": risk / dist, "position_size": risk / dist, "risk_amount": round(risk, 2),
-                    "equity_before": round(equity, 2), "pnl": 0.0,
+                    "equity_before": round(equity + entry_fee, 2), "pnl": -entry_fee, "fees": entry_fee,
                 }
                 decisions.append({**row, "action": "ENTRY", "side": setup["side"], "price": setup["entry_price"],
                                   "reason": d["reason"].replace(f"@ {d['setup']['entry_price']:g}",

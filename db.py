@@ -213,6 +213,9 @@ trades = Table(
     Column("closed_at", UtcDateTime, nullable=True, index=True),
     Column("is_paper", Boolean, nullable=False),
     Column("strategy", String(20), nullable=True),
+    # Estimated exchange fees of this exit (its share of the entry fee + the exit
+    # fee, trade_rules.part_fees); pnl is AFTER these fees. Null on older rows.
+    Column("fees", Money, nullable=True),
     # paper equity = start + SUM(pnl) WHERE is_paper (index-only scan)
     Index("ix_trades_paper_pnl", "is_paper", "pnl"),
 )

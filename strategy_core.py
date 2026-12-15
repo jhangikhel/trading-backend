@@ -34,7 +34,7 @@ import analysis_store
 import plan_cache
 from analyze import compute_rsi, compute_volume_ma, ema, find_swings
 from fetch_data_range import DATA_BACKTEST_ROOT, fetch_range_for_backtest, to_unix
-from trade_rules import EXIT_REASONS, TARGET_SPLITS, enforce_min_reward, stop_reason, trailing_stop
+from trade_rules import EXIT_REASONS, TARGET_SPLITS, enforce_min_reward, stop_reason, trade_fees, trailing_stop
 
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD", "GOOGLBUSD", "TSLABUSD", "MSFTBUSD", "AAPLBUSD", "AMZNBUSD", "METABUSD"]
 TRAIL_WINDOW_1H = 300     # closed 1H bars in every analysis window
@@ -460,19 +460,24 @@ def run_backtest(strategy, from_date, to_date, run_id=None):
             continue
         size = risk_amount / stop_distance
         direction = 1 if t["side"] == "BUY" else -1
-        pnl = size * (t["exit_price"] - t["entry_price"]) * direction
+        fees = trade_fees(size, t["entry_price"], t["exits"])
+        pnl = size * (t["exit_price"] - t["entry_price"]) * direction - fees      # after fees
         before = equity
         equity += pnl
         peak = max(peak, equity)
         max_dd = max(max_dd, (peak - equity) / peak * 100 if peak > 0 else 0)
         t.update({"risk_amount": round(risk_amount, 2), "position_size": size, "pnl": round(pnl, 2),
+                  "fees": round(fees, 2),
                   "equity_before": round(before, 2), "equity_after": round(equity, 2),
                   "r_multiple": round(pnl / risk_amount, 2) if risk_amount else 0})
         curve.append({"time": t["exit_time"], "equity": round(equity, 2)})
 
     summary = summarize(strategy, all_trades, equity, max_dd)
     summary.update({"run_id": run_id, "from_date": from_date, "to_date": to_date,
-                    "signals_rejected_by_filters": rejected})
+                    "signals_rejected_by_filters": rejected,
+                    "total_fees": round(sum(t.get("fees", 0) for t in all_trades), 2),
+                    "fees_note": "P&L after estimated fees: 0.05% taker (entries, stops, time exits), "
+                                 "0.02% maker (target exits)."})
     summary["decisions_logged"] = len(all_decisions)
     analysis_store.save_backtest(summary, all_trades, curve, decisions=all_decisions)
     return summary, all_trades, curve, os.path.join(DATA_BACKTEST_ROOT, run_id)

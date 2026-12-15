@@ -373,6 +373,7 @@ CREATE TABLE IF NOT EXISTS trades (
 	closed_at DATETIME(6), 
 	is_paper BOOL NOT NULL, 
 	strategy VARCHAR(20), 
+	fees FLOAT(53), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

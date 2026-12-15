@@ -58,6 +58,33 @@ def enforce_min_reward(side, entry, stop_loss, t1, t2=None, t3=None, min_r=MIN_T
 TARGET_SPLITS = (0.65, 0.25, 0.10)
 EXIT_REASONS = ("T1", "T2", "T3")
 
+# Exchange fees (Delta Exchange futures, assumption - see the fee schedule):
+# market orders (entries, stops, time / manual / kill-switch exits) pay the
+# TAKER rate; target exits rest as limit orders and pay the MAKER rate.
+# Shared by the backtests and the paper/live trade booking, so both report
+# P&L after the same fees.
+TAKER_FEE = 0.0005
+MAKER_FEE = 0.0002
+
+
+def exit_fee_rate(reason):
+    return MAKER_FEE if reason in EXIT_REASONS else TAKER_FEE
+
+
+def trade_fees(units, entry_price, exits):
+    """Estimated fees of a whole trade: the entry (taker) plus every exit part
+    (exits: [{"fraction", "price", "reason"}]). In quote currency."""
+    fee = abs(units) * entry_price * TAKER_FEE
+    for e in exits:
+        fee += abs(units) * e["fraction"] * e["price"] * exit_fee_rate(e["reason"])
+    return fee
+
+
+def part_fees(units, entry_price, exit_price, reason):
+    """Fees of closing `units` at `exit_price`: that part's share of the entry
+    fee plus the exit fee (so the parts of a trade add up to trade_fees)."""
+    return abs(units) * (entry_price * TAKER_FEE + exit_price * exit_fee_rate(reason))
+
 
 def extend_target(t1, t2):
     """Fallback third target: one more T1->T2 distance beyond T2."""

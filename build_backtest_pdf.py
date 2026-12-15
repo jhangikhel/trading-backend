@@ -253,13 +253,14 @@ def _smc_methodology(story, styles, summary):
         "passes the filters below; it is only known when that 1-Hour bar CLOSES, so - exactly like live "
         "trading - the trade opens at market at that bar's close (no trade if the price is already past the stop "
         "or T1; T1 re-checked at that price). The stop sits 0.1x ATR beyond the zone's far edge; targets come "
-        "from 1H swing points and 4H levels (no slippage or fees modeled).",
+        "from 1H swing points and 4H levels (no slippage modeled).",
     ]
     points += [SMC_FILTER_TEXT[f] for f in filters if f in SMC_FILTER_TEXT] or [
         "<b>Confirmation filters:</b> none in this run - every zone touch is taken."]
     points += [
         EXIT_TEXT.format(bars=summary["max_hold_bars"]),
-        "<b>Not modeled:</b> exchange fees, funding rates and slippage. Real trading results will differ.",
+        "<b>Fees (included):</b> every trade's P&amp;L is after estimated exchange fees - 0.05% taker on the entry and on stop / time exits, 0.02% maker on target exits.",
+        "<b>Not modeled:</b> funding rates and slippage. Real trading results will differ.",
     ]
     for p in points:
         story.append(Paragraph(p, styles["Body"]))
@@ -386,7 +387,8 @@ def main(run_id):
             f"stop or T1, {summary.get('signals_rejected_by_filters', 0)} touches failed the confirmation filters.",
             EXIT_TEXT.format(bars=summary["max_hold_bars"]),
             "<b>Not modeled:</b> manual price-trigger positions (they also count toward the open-position limit "
-            "live), exchange fees, funding and slippage; live enters at the mark price a few minutes after the close.",
+            "live), funding and slippage; live enters at the mark price a few minutes after the close.",
+            "<b>Fees (included):</b> every trade's P&amp;L is after estimated exchange fees - 0.05% taker on the entry and on stop / time exits, 0.02% maker on target exits.",
         ]:
             story.append(Paragraph(p_, styles["Body"]))
         story.append(PageBreak())
@@ -480,7 +482,7 @@ def main(run_id):
         "bias trades both sides as range-fades. A signal is only known when the 1-Hour bar that touches the "
         "entry level CLOSES and confirms, so - exactly like live trading - the trade opens at market at that "
         "bar's close; no trade if the price is already past the stop or T1, and T1 is re-checked (>= 1.5x the "
-        "stop distance) at that price. No slippage or fees modeled.",
+        "stop distance) at that price. No slippage modeled.",
         filters_line,
         volume_line,
         *([("<b>Session filter (ACTIVE):</b> no entries on signals whose 1-Hour bar opens 07:00-13:00 UTC "
@@ -489,8 +491,10 @@ def main(run_id):
              "entry +0.3R, so a reversal ends as a small win (LOCK_STOP) instead of a full loss.")]
           if "profit_lock" in (summary.get("price_action_options") or []) else []),
         EXIT_TEXT.format(bars=summary["max_hold_bars"]),
+        "<b>Fees (included):</b> every trade's P&amp;L is after estimated exchange fees - 0.05% taker on the "
+        "entry and on stop / time exits, 0.02% maker on target exits.",
         "<b>Not modeled:</b> the 15-Minute entry trigger (the 1-Hour level is used directly), Breakout/"
-        "Breakdown setups, the Iron Condor options overlay, exchange fees, funding rates, and slippage. Real "
+        "Breakdown setups, the Iron Condor options overlay, funding rates, and slippage. Real "
         "trading results will differ from this simulation.",
     ]
     for p in method_points:
