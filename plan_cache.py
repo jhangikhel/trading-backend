@@ -63,7 +63,9 @@ def _stable(v):
 
 
 def fingerprint(strategy):
-    settings = {k: _stable(v) for k, v in sorted(vars(strategy).items()) if not k.startswith("_")}
+    # entry_tf (1H vs 15m entry candles) doesn't change a plan - share the cache
+    settings = {k: _stable(v) for k, v in sorted(vars(strategy).items())
+                if not k.startswith("_") and k != "entry_tf"}
     inner = vars(strategy).get("_inner")          # research wrappers: include the wrapped strategy
     if inner is not None:
         settings["_inner"] = fingerprint(inner)

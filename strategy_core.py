@@ -80,6 +80,25 @@ def prepare_window(df):
     return df
 
 
+def prepare_15m(df_15m):
+    """15-minute candles with the indicators an entry confirmation reads (RSI14,
+    EMA20/50, volume MA), computed on the whole available 15m history - Wilder
+    RSI and the EMAs converge within a few hundred bars, so live (which keeps
+    a few days of 15m history) gets the same values. Returns {hour (UTC
+    Timestamp): [15m bar dicts in time order]}."""
+    df = df_15m.sort_values("datetime").reset_index(drop=True).copy()
+    close = df["close"]
+    df["ema20"] = ema(close, 20)
+    df["ema50"] = ema(close, 50)
+    df["rsi14"] = _rsi(close.to_numpy(dtype=float), 14)
+    df["vol_ma"] = compute_volume_ma(df["volume"], period=VOLUME_MA_PERIOD)
+    hours = pd.to_datetime(df["datetime"], utc=True).dt.floor("h")
+    out = {}
+    for h, row in zip(hours, df.to_dict("records")):
+        out.setdefault(h, []).append(row)
+    return out
+
+
 def confirmed_4h(df_4h, as_of):
     """4H bars that had fully closed by `as_of` (a 1H bar's open time - the
     same convention the backtest has always used). The 4H history is sorted,
@@ -356,6 +375,9 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
     open_trade, plan = None, None
     pause_until = None
     analysed = bars_and_plans(strategy, symbol, df_1h, df_4h)
+    # 15-minute entries (strategy.entry_tf == "15m"): the same plan is tested on
+    # each 15m candle of the hour; entry at the first confirmed candle's close.
+    by_hour = prepare_15m(df_15m) if getattr(strategy, "entry_tf", "1h") == "15m" and df_15m is not None else None
     for i in range(min(TRAIL_WINDOW_1H, n - 1), n):
         bar, next_plan = analysed[i]
         now = bar["datetime"]
@@ -376,23 +398,41 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
                               "action": "NO_SIGNAL", "side": None, "price": float(bar["close"]),
                               "reason": cooldown_reason(strategy, str(now), pause_until)})
         elif plan is not None:
-            d = decide(strategy, plan, bar)
-            rejected += int(d["rejected"])
-            setup = d["setup"]
-            action, reason = d["action"], d["reason"]
-            if setup:   # filled like live: at market when the confirmation bar closes
-                setup, why_not = market_entry(setup, float(bar["close"]))
-                if setup is None:
-                    action = "SKIP"
-                    reason = f"[{strategy.label}] {d['bar_time']}: signal on the closed bar, but {why_not}"
-            decisions.append({"bar_time": d["bar_time"], "symbol": symbol, "strategy": strategy.name,
-                              "action": action, "side": setup["side"] if setup else None,
-                              "price": setup["entry_price"] if setup else float(bar["close"]), "reason": reason})
-            if setup:
-                open_trade = {
-                    "symbol": symbol, "strategy": strategy.name, "entry_time": str(now), "entry_bar": i,
-                    **setup, "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0, "exits": [],
-                }
+            subs = None
+            if by_hour is not None:
+                t_h = pd.Timestamp(now)
+                t_h = t_h.tz_localize("UTC") if t_h.tzinfo is None else t_h.tz_convert("UTC")
+                subs = by_hour.get(t_h)
+            for sub in (subs or [bar]):          # 15m candles of this hour, or the 1H bar itself
+                d = decide(strategy, plan, sub)
+                rejected += int(d["rejected"])
+                setup = d["setup"]
+                action, reason = d["action"], d["reason"]
+                if setup:   # filled like live: at market when the confirming candle closes
+                    setup, why_not = market_entry(setup, float(sub["close"]))
+                    if setup is None:
+                        action = "SKIP"
+                        reason = f"[{strategy.label}] {d['bar_time']}: signal on the closed bar, but {why_not}"
+                if subs is None or setup or sub is subs[-1]:
+                    decisions.append({"bar_time": d["bar_time"], "symbol": symbol, "strategy": strategy.name,
+                                      "action": action, "side": setup["side"] if setup else None,
+                                      "price": setup["entry_price"] if setup else float(sub["close"]),
+                                      "reason": reason})
+                if setup:
+                    open_trade = {
+                        "symbol": symbol, "strategy": strategy.name, "entry_time": str(sub["datetime"]),
+                        "entry_bar": i, **setup, "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0,
+                        "exits": [],
+                    }
+                    if subs is not None:            # rest of the entry hour on its 15m candles
+                        for later in subs[subs.index(sub) + 1:]:
+                            if step_exits(open_trade, later, i, later["datetime"]):
+                                trades.append(open_trade)
+                                open_trade = None
+                                pause_until = cooldown_until(strategy, [(t["exit_reason"], t["exit_time"])
+                                                                        for t in trades])
+                                break
+                    break
         plan = next_plan
     if open_trade is not None and n:
         last = win.df_1h.iloc[n - 1]
