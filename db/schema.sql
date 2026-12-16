@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS dp_trades (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	underlying VARCHAR(8) NOT NULL, 
 	trade_day VARCHAR(10) NOT NULL, 
+	entry_hour INTEGER, 
 	mode VARCHAR(10) NOT NULL, 
 	status VARCHAR(12) NOT NULL, 
 	expiry DATETIME(6), 

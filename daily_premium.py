@@ -13,7 +13,8 @@ Each pass (at most every CHECK_SECONDS):
      longs) costs <= (1 - TP) x the credit received, the shorts are bought
      back first, then the longs sold.
   3. Entry: if enabled, between ENTRY_HOUR:00 and ENTRY_HOUR:ENTRY_WINDOW_MIN
-     UTC, one credit spread per underlying per day (the side away from the
+     UTC for each entry hour (default 02:00 and 06:00), one credit spread per
+     underlying - skipped while that coin's earlier trade is still open (the side away from the
      24-hour trend; or a full iron condor with sides=both) on the option
      expiring at 12:00 UTC the same day. Lots: max loss <= risk_pct of the strategy capital
      (capital_pct of the account equity), capped by max_lots and the risk
@@ -84,6 +85,13 @@ def save_settings(updates, phrase=None):
             v = [u for u in v if u in bt.UNDERLYINGS]
             if not v:
                 raise ValueError("choose at least one of BTC, ETH")
+        elif k == "entry_hours_utc":
+            try:
+                v = sorted({int(x) for x in v})
+            except (TypeError, ValueError):
+                raise ValueError("entry_hours_utc must be a list of hours")
+            if not v or len(v) > 4 or any(not 0 <= x <= 10 for x in v):
+                raise ValueError("choose 1 to 4 entry hours between 0 and 10 UTC")
         elif k == "sides":
             if v not in ("trend", "both"):
                 raise ValueError("sides must be trend or both")
@@ -238,10 +246,10 @@ def plan(u, s=None, mode=None):
 
 
 # ---------------------------------------------------------------- orders
-def _insert_trade(u, day, mode, status, p, note=None):
+def _insert_trade(u, day, mode, status, p, note=None, hour=None):
     with db.begin() as conn:
         r = conn.execute(dp_trades.insert().values(
-            underlying=u, trade_day=day, mode=mode, status=status,
+            underlying=u, trade_day=day, mode=mode, status=status, entry_hour=hour,
             expiry=datetime.fromisoformat(p["expiry"].replace("Z", "+00:00")) if p.get("expiry") else None,
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs"), credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
@@ -254,16 +262,16 @@ def _update_trade(tid, **values):
         conn.execute(dp_trades.update().where(dp_trades.c.id == tid).values(**values))
 
 
-def open_today(u, s=None):
+def open_today(u, s=None, hour=None):
     s = s or get_settings()
     mode, day = s["mode"], datetime.now(timezone.utc).strftime("%Y-%m-%d")
     p = plan(u, s, mode)
     if not p["ok"]:
         text = f"Daily Premium {u} {day}: no trade - " + "; ".join(p["problems"])
-        _insert_trade(u, day, mode, "skipped", p, note="; ".join(p["problems"]))
+        _insert_trade(u, day, mode, "skipped", p, note="; ".join(p["problems"]), hour=hour)
         rm.log_decision(u, "DAILY_PREMIUM_SKIP", text, {"plan": _brief(p)}, strategy="daily_premium")
         return {"ok": False, "message": text, "plan": p}
-    tid = _insert_trade(u, day, mode, "opening", p)
+    tid = _insert_trade(u, day, mode, "opening", p, hour=hour)
     filled, failure = [], None
     for leg in p["legs"]:   # longs first: a short is never held uncovered
         try:
@@ -418,16 +426,29 @@ def _pass():
     if not s["enabled"]:
         return
     now = datetime.now(timezone.utc)
-    start = now.replace(hour=int(s["entry_hour_utc"]), minute=0, second=0, microsecond=0)
-    if not start <= now < start + timedelta(minutes=ENTRY_WINDOW_MIN):
-        return
     day = now.strftime("%Y-%m-%d")
-    for u in s["underlyings"]:
-        with db.begin() as conn:
-            seen = conn.execute(select(dp_trades.c.id).where(dp_trades.c.underlying == u, dp_trades.c.trade_day == day,
-                                                             dp_trades.c.mode == s["mode"])).first()
-        if seen is None:
-            open_today(u, s)
+    for h in _hours(s):
+        start = now.replace(hour=h, minute=0, second=0, microsecond=0)
+        if not start <= now < start + timedelta(minutes=ENTRY_WINDOW_MIN):
+            continue
+        for u in s["underlyings"]:
+            with db.begin() as conn:
+                seen = conn.execute(select(dp_trades.c.id).where(
+                    dp_trades.c.underlying == u, dp_trades.c.trade_day == day, dp_trades.c.mode == s["mode"],
+                    dp_trades.c.entry_hour == h)).first()
+                busy = conn.execute(select(dp_trades.c.id).where(
+                    dp_trades.c.underlying == u, dp_trades.c.mode == s["mode"],
+                    dp_trades.c.status.in_(("open", "opening")))).first()
+            if seen is not None:
+                continue
+            if busy is not None:   # one trade per coin at a time
+                _insert_trade(u, day, s["mode"], "skipped", {}, note="Earlier trade on this coin is still open.", hour=h)
+                continue
+            open_today(u, s, h)
+
+
+def _hours(s):
+    return sorted({int(h) for h in (s.get("entry_hours_utc") or [s.get("entry_hour_utc", 6)])})
 
 
 def recover_interrupted():
@@ -454,9 +475,11 @@ def trades(limit=200):
 def status():
     s = get_settings()
     now = datetime.now(timezone.utc)
-    nxt = now.replace(hour=int(s["entry_hour_utc"]), minute=0, second=0, microsecond=0)
-    if nxt + timedelta(minutes=ENTRY_WINDOW_MIN) <= now:
-        nxt += timedelta(days=1)
+    cands = []
+    for h in _hours(s):
+        t = now.replace(hour=h, minute=0, second=0, microsecond=0)
+        cands.append(t if t + timedelta(minutes=ENTRY_WINDOW_MIN) > now else t + timedelta(days=1))
+    nxt = min(cands)
     with db.begin() as conn:
         done = conn.execute(select(dp_trades).where(dp_trades.c.status.in_(("take_profit", "expired", "closed")),
                                                     dp_trades.c.mode == s["mode"])).all()

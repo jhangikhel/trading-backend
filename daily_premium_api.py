@@ -33,6 +33,7 @@ class SettingsIn(BaseModel):
     mode: Optional[str] = None
     underlyings: Optional[List[str]] = None
     entry_hour_utc: Optional[int] = None
+    entry_hours_utc: Optional[List[int]] = None
     k: Optional[float] = None
     w: Optional[float] = None
     tp: Optional[float] = None
@@ -57,6 +58,7 @@ class BacktestIn(BaseModel):
     start_capital: Optional[float] = Field(None, gt=0)
     underlyings: Optional[List[str]] = None
     entry_hour_utc: Optional[int] = Field(None, ge=0, le=10)
+    entry_hours_utc: Optional[List[int]] = None
     k: Optional[float] = Field(None, ge=0.25, le=3)
     w: Optional[float] = Field(None, ge=0.25, le=4)
     tp: Optional[float] = Field(None, ge=0, le=0.95)

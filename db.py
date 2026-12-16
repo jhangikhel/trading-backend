@@ -614,6 +614,7 @@ dp_trades = Table(
     Column("id", Id, primary_key=True, autoincrement=True),
     Column("underlying", String(8), nullable=False),          # BTC / ETH
     Column("trade_day", String(10), nullable=False),          # UTC date (expiry day)
+    Column("entry_hour", Integer, nullable=True),             # UTC entry hour (0-10)
     Column("mode", String(10), nullable=False),               # paper / live
     Column("status", String(12), nullable=False),             # open / take_profit / expired / closed / failed / skipped
     Column("expiry", UtcDateTime, nullable=True),

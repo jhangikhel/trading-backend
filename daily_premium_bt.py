@@ -1,8 +1,10 @@
 """
 Daily Premium - same-day option credit spread: rules + backtest
 ===============================================================
-Every day at ENTRY_HOUR UTC (06:00 UTC = 11:30 IST) sell ONE credit spread on
-the option that expires the same day at 12:00 UTC (17:30 IST):
+At each entry time (default 02:00 and 06:00 UTC = 07:30 and 11:30 IST; one
+trade per coin at a time - a later entry is skipped while the coin's earlier
+trade is still open) sell ONE credit spread on the option that expires the
+same day at 12:00 UTC (17:30 IST):
   expected move EM = at-the-money straddle price / 0.8 (what the market prices)
   trend: perp price vs its average of the last 24 hours (5-minute closes)
     above -> sell a PUT spread: short put = first listed strike <= spot - K x EM,
@@ -59,12 +61,13 @@ VOL_DAYS = 3
 BAR = 300
 
 DEFAULTS = {
-    "entry_hour_utc": 6,     # 11:30 IST
+    "entry_hours_utc": [2, 6],  # 07:30 and 11:30 IST; one trade per coin at a time
+    "entry_hour_utc": 6,     # (single entry, used per trade inside simulate_day)
     "k": 1.0,                # short strike at K x expected move
     "w": 1.0,                # wing W x expected move beyond the short
     "tp": 0.7,               # take profit when 70% of the credit is kept
-    "risk_pct": 5.0,         # max loss of one trade, % of the strategy capital (per coin)
-    "capital_pct": 50.0,     # share of the account the strategy uses
+    "risk_pct": 13.0,        # max loss of one trade, % of the strategy capital (per coin)
+    "capital_pct": 20.0,     # share of the account the strategy uses
     "underlyings": ["BTC", "ETH"],
     "em_source": "straddle",  # expected move from the ATM straddle (market) or "realized" volatility
     "max_credit_ratio": None, # skip when credit / wing width is above this (market expects a big move)
@@ -151,16 +154,25 @@ class Day:
         self.t0 = int(day.timestamp())
         self.texp = self.t0 + EXPIRY_HOUR * 3600
 
-    def spot(self):
-        if self.data["spot"] is None:
-            self.data["spot"] = _candles(PERP[self.u], self.t0 - VOL_DAYS * 86400, self.texp + BAR)
+    def spot(self, need_from=None):
+        """Perp 5-minute closes from `need_from` (default: 3 days before 00:00 UTC) to expiry."""
+        need_from = need_from if need_from is not None else self.t0 - VOL_DAYS * 86400
+        have = self.data.get("spot_from", self.t0 - VOL_DAYS * 86400)
+        if self.data["spot"] is None or have > need_from:
+            start = min(need_from, self.t0 - VOL_DAYS * 86400)
+            self.data["spot"] = _candles(PERP[self.u], start, self.texp + BAR)
+            self.data["spot_from"] = start
             self.dirty = True
         return self.data["spot"]
 
-    def option(self, typ, strike):
+    def option(self, typ, strike, need_from=None):
         sym = option_symbol(self.u, typ, strike, self.day)
-        if sym not in self.data["opts"]:
-            self.data["opts"][sym] = _candles("MARK:" + sym, self.t0, self.texp + BAR) or None
+        need_from = need_from if need_from is not None else self.t0
+        frm = self.data.setdefault("opt_from", {})
+        if sym not in self.data["opts"] or frm.get(sym, self.t0) > need_from:
+            start = min(need_from, self.t0)
+            self.data["opts"][sym] = _candles("MARK:" + sym, start, self.texp + BAR) or None
+            frm[sym] = start
             self.dirty = True
         return self.data["opts"][sym]
 
@@ -170,7 +182,7 @@ class Day:
         step = STEP[self.u]
         k = (math.ceil(start / step) if direction > 0 else math.floor(start / step)) * step
         for _ in range(tries):
-            s = self.option(typ, k)
+            s = self.option(typ, k, need_from=te)
             if s and te in s:
                 return k, s
             k += direction * step
@@ -191,8 +203,9 @@ def simulate_day(u, day, s):
     """Returns a trade dict (per 1 coin of the underlying) or a skip dict."""
     d = Day(u, day)
     try:
-        sp = d.spot()
         te = d.t0 + int(s["entry_hour_utc"]) * 3600
+        look = max(VOL_DAYS * 24, int(s.get("trend_hours", 24)))
+        sp = d.spot(need_from=te - look * 3600)
         texp = d.texp
         if te >= texp:
             return {"skip": "entry hour is at/after expiry"}
@@ -295,15 +308,17 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
         last_full -= timedelta(days=1)   # today's expiry has not settled yet
     d1 = min(d1, last_full)
     days = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
-    jobs = [(u, d) for d in days for u in unders]
+    hours = sorted({int(h) for h in (s.get("entry_hours_utc") or [s["entry_hour_utc"]])})
+    jobs = [(u, d, h) for d in days for u in unders for h in hours]
     results, done = {}, 0
     lock = threading.Lock()
 
     def one(job):
         nonlocal done
-        u, d = job
+        u, d, h = job
         try:
-            r = simulate_day(u, d, s)
+            r = simulate_day(u, d, {**s, "entry_hour_utc": h})
+            r["entry_hour"] = h
         except Exception as e:
             r = {"skip": f"data error: {e}"}
         with lock:
@@ -319,12 +334,29 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
     trades, skips = [], []
     for d in days:
         for u in unders:
-            r = results[(u, d)]
-            if "skip" in r:
-                skips.append({"day": d.strftime("%Y-%m-%d"), "underlying": u, "reason": r["skip"]})
-            else:
-                trades.append(r)
+            for h in hours:
+                r = results[(u, d, h)]
+                if "skip" in r:
+                    skips.append({"day": d.strftime("%Y-%m-%d"), "underlying": u, "entry_hour": h, "reason": r["skip"]})
+                else:
+                    trades.append(r)
+    trades = one_at_a_time(trades, skips)
     return _report(trades, skips, s, unders, start_capital, from_date, d1.strftime("%Y-%m-%d"))
+
+
+def one_at_a_time(trades, skips=None):
+    """One open trade per coin: a later entry is skipped while the coin's
+    earlier trade (same day) has not been closed yet."""
+    out, busy = [], {}
+    for t in sorted(trades, key=lambda t: (t["entry_time"], t["underlying"])):
+        if busy.get(t["underlying"], "") > t["entry_time"]:
+            if skips is not None:
+                skips.append({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                              "reason": "earlier trade still open"})
+            continue
+        out.append(t)
+        busy[t["underlying"]] = t["exit_time"]
+    return out
 
 
 def _report(trades, skips, s, unders, start_capital, from_date, to_date):
