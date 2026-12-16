@@ -5,6 +5,7 @@ Daily Premium endpoints (daily_premium.py / daily_premium_bt.py)
   PUT  /daily-premium/settings               change settings (body: fields + phrase for live)
   GET  /daily-premium/preview?underlying=BTC today's condor at live prices (no order)
   GET  /daily-premium/trades                 the strategy's trades (newest first)
+  GET  /daily-premium/trades/page            the same, server-paged / sorted / filtered (MUI grid)
   POST /daily-premium/trades/{id}/close      buy the condor back now (body: confirm)
   POST /daily-premium/backtest               start a backtest job -> {job_id}
   GET  /daily-premium/backtest/{job_id}      progress, then the report
@@ -16,7 +17,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -24,6 +25,8 @@ import app_logger
 import daily_premium as dp
 import daily_premium_bt as bt
 import daily_premium_pdf
+from db import dp_trades
+from listing import Col, GridParams, grid_params, query_table, time_range_bar
 
 router = APIRouter(prefix="/daily-premium", tags=["daily premium"])
 MAX_BACKTEST_DAYS = 400
@@ -107,6 +110,57 @@ def preview(underlying: str = Query("BTC")):
 @router.get("/trades", summary="Daily Premium trades, newest first")
 def get_trades(limit: int = Query(200, ge=1, le=2000)):
     return dp.trades(limit)
+
+
+T = dp_trades
+TRADE_COLUMNS = {
+    "id": Col(T.c.id, "number"),
+    "trade_day": Col(T.c.trade_day),
+    "entry_hour": Col(T.c.entry_hour, "number"),
+    "underlying": Col(T.c.underlying),
+    "mode": Col(T.c.mode),
+    "status": Col(T.c.status),
+    "lots": Col(T.c.lots, "number"),
+    "spot": Col(T.c.spot, "number"),
+    "credit": Col(T.c.credit, "number"),
+    "max_profit_usd": Col(T.c.max_profit_usd, "number"),
+    "max_loss_usd": Col(T.c.max_loss_usd, "number"),
+    "fees_usd": Col(T.c.fees_usd, "number"),
+    "pnl_usd": Col(T.c.pnl_usd, "number"),
+    "opened_at": Col(T.c.opened_at, "time"),
+    "closed_at": Col(T.c.closed_at, "time"),
+    "note": Col(T.c.note),
+}
+
+
+def _eq(expr):
+    return lambda v: expr == v
+
+
+def _page_row(r):
+    d = dp._trade_view(r)
+    legs = d.get("legs") or []
+    d["side"] = ("put" if any("put" in l.get("leg", "") for l in legs) else "call") if legs else None
+    short = next((l for l in legs if l.get("action") == "sell"), None)
+    long_ = next((l for l in legs if l.get("action") == "buy"), None)
+    d["short_leg"] = f"{short['strike']:g} @ {short['price']:g}" if short and short.get("price") is not None else (
+        f"{short['strike']:g}" if short else None)
+    d["long_leg"] = f"{long_['strike']:g} @ {long_['price']:g}" if long_ and long_.get("price") is not None else (
+        f"{long_['strike']:g}" if long_ else None)
+    d["pnl_before_fees"] = (d["pnl_usd"] + (d.get("fees_usd") or 0)) if d.get("pnl_usd") is not None else None
+    return d
+
+
+@router.get("/trades/page", summary="Daily Premium trades: server-paged, sorted and filtered")
+def trades_page(p: GridParams = Depends(grid_params)):
+    bar = {
+        "underlying": _eq(T.c.underlying), "mode": _eq(T.c.mode), "status": _eq(T.c.status),
+        "entry_hour": lambda v: T.c.entry_hour == int(v),
+        "result": lambda v: (T.c.pnl_usd > 0) if v == "win" else (T.c.pnl_usd < 0) if v == "loss" else None,
+        **time_range_bar(T.c.opened_at),
+    }
+    return query_table(T, p, TRADE_COLUMNS, search=("underlying", "status", "note", "trade_day"), bar=bar,
+                       default_sort="id", row=_page_row, sums=("pnl_usd", "fees_usd", "max_profit_usd"))
 
 
 @router.post("/trades/{trade_id}/close", summary="Buy an open Daily Premium condor back now")
