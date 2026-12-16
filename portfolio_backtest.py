@@ -71,14 +71,16 @@ class Portfolio:
 def _build(job):
     """One symbol: closed 1H bars and, per strategy, the plan used to test each
     bar - from strategy_core.bars_and_plans (plan_cache), like every backtest."""
-    symbol, data_dir = job
-    df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
-    df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
+    symbol, data_dir, timeframe = job
+    try:
+        df_1h, df_4h = sc._load_pair(data_dir, symbol, timeframe)
+    except FileNotFoundError:
+        return symbol, {}, {}
     if len(df_1h) < 50 or len(df_4h) < 20:
         return symbol, {}, {}
     bars, plans = {}, {}
     for s in live_strategies():
-        analysed = sc.bars_and_plans(s, symbol, df_1h, df_4h)
+        analysed = sc.bars_and_plans(s, symbol, df_1h, df_4h, timeframe=timeframe)
         plans[s.name] = {i + 1: plan for i, (_, plan) in analysed.items()}
         for i, (bar, _) in analysed.items():
             bars.setdefault(pd.Timestamp(bar["datetime"]), (i, bar))
@@ -197,7 +199,7 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
 
 
 def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_positions=None,
-                           daily_loss_pct=None, start_equity=None, symbols=None):
+                           daily_loss_pct=None, start_equity=None, symbols=None, timeframe="1h"):
     """Fetches history, replays the live portfolio and stores the run like the
     other backtests. Settings default to the live Risk Config.
     Returns (summary, trades, equity_curve, data_dir)."""
@@ -214,10 +216,11 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
     symbols = settings["symbols"]
     portfolio = Portfolio(live_strategies(), settings)
     if run_id is None:
-        run_id = f"{portfolio.run_prefix}{from_date}_{to_date}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-    data_dir = fetch_range_for_backtest(from_date, to_date, run_id)
-    sc.warm_cache(live_strategies(), symbols, data_dir)
-    jobs = [(s, data_dir) for s in symbols]
+        tag = "" if timeframe == "1h" else f"{timeframe}_"
+        run_id = f"{portfolio.run_prefix}{tag}{from_date}_{to_date}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+    data_dir = fetch_range_for_backtest(from_date, to_date, run_id, timeframe=timeframe)
+    sc.warm_cache(live_strategies(), symbols, data_dir, timeframe=timeframe)
+    jobs = [(s, data_dir, timeframe) for s in symbols]
     try:
         with ProcessPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 1))) as pool:
             built = list(pool.map(_build, jobs))
@@ -227,7 +230,7 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
     trades, decisions, curve, equity, max_dd = simulate(
         symbol_data, from_date, to_date, settings["risk_per_trade_pct"], settings["max_concurrent_positions"],
         settings["max_daily_loss_pct"], settings["start_equity"], symbols)
-    summary = sc.summarize(portfolio, trades, equity, max_dd)
+    summary = sc.per_hour(sc.summarize(portfolio, trades, equity, max_dd), timeframe)
     start_eq = settings["start_equity"]
     by_strategy = {}
     for name in settings["strategies"]:
@@ -237,6 +240,7 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
                              "total_pnl": round(sum(t["pnl"] for t in st), 2)}
     summary.update({
         "run_id": run_id, "from_date": from_date, "to_date": to_date,
+        "timeframe": timeframe, "timeframe_label": sc.TIMEFRAMES[timeframe]["label"],
         "start_capital": start_eq, "risk_per_trade_pct": settings["risk_per_trade_pct"],
         "total_return_pct": round((equity - start_eq) / start_eq * 100, 2),
         "signals_rejected_by_filters": sum(1 for d in decisions if d["action"] == "NO_SIGNAL"

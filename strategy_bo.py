@@ -347,4 +347,6 @@ class Breakout:
             "confluence_tier": ln["kind"],
             "setup": ln["kind"], "line": ln["label"], "line_value": ln["value"],
             "min_t1_r": self.t1_r,          # our own T1 (may be under the usual 1.5R)
+            # limit entries (research / backtest option): wait for a retest of the broken line
+            **({} if self.fade else {"limit_price": ln["value"]}),
         }, False

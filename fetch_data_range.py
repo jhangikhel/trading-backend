@@ -71,7 +71,13 @@ def fetch_candles_range(symbol, resolution, start_unix, end_unix):
     return df
 
 
-def fetch_range_for_backtest(from_date, to_date, run_id, with_15m=False):
+# Warm-up per resolution (>= 300 candles of the entry timeframe; the higher
+# timeframe gets as much as the old 4H default so its trend has history).
+WARMUP_BY_RES = {"15m": 5, "1h": WARMUP_DAYS, "4h": WARMUP_DAYS_4H, "1d": 320}
+PAIRS = {"15m": ("1h", "15m"), "1h": ("4h", "1h"), "4h": ("1d", "4h")}
+
+
+def fetch_range_for_backtest(from_date, to_date, run_id, with_15m=False, timeframe="1h"):
     """Fetch 1H and 4H candles for [from_date - WARMUP_DAYS, to_date] for all
     5 symbols, writing CSVs into data_backtest/<run_id>/. Returns the output
     directory path."""
@@ -85,8 +91,13 @@ def fetch_range_for_backtest(from_date, to_date, run_id, with_15m=False):
     for symbol in SYMBOLS:
         # 15m only for strategies that confirm entries on it (e.g. SMC "ltf"):
         # same warm-up as 1H (a 15m bar is only ever read for its own hour).
-        for res in ["4h", "1h"] + (["15m"] if with_15m else []):
-            df = fetch_candles_range(symbol, res, warm_start_4h if res == "4h" else warm_start_unix, end_unix)
+        resolutions = list(PAIRS[timeframe]) + (["15m"] if with_15m and timeframe == "1h" else [])
+        for res in resolutions:
+            if timeframe == "1h":
+                start = warm_start_4h if res == "4h" else warm_start_unix
+            else:
+                start = to_unix(from_date) - WARMUP_BY_RES[res] * 86400
+            df = fetch_candles_range(symbol, res, start, end_unix)
             fname = os.path.join(out_dir, f"{symbol}_{res}.csv")
             df.to_csv(fname, index=False)
             print(f"{symbol} {res}: {len(df)} candles -> {fname}")

@@ -32,10 +32,10 @@ DECIMALS = {"BTCUSD": 2, "ETHUSD": 2, "SOLUSD": 3, "XAUTUSD": 2, "SLVONUSD": 3, 
 
 
 def run_backtest(from_date, to_date, run_id=None, use_filters=USE_PRICE_ACTION_FILTERS,
-                 use_volume_filter=USE_VOLUME_FILTER):
+                 use_volume_filter=USE_VOLUME_FILTER, timeframe="1h"):
     """Returns (summary, trades, equity_curve, data_dir) - see strategy_core.run_backtest."""
     summary, trades, curve, out_dir = strategy_core.run_backtest(
-        PriceAction(use_filters, use_volume_filter), from_date, to_date, run_id=run_id)
+        PriceAction(use_filters, use_volume_filter), from_date, to_date, run_id=run_id, timeframe=timeframe)
     print(json.dumps(summary, indent=2, default=str))
     return summary, trades, curve, out_dir
 

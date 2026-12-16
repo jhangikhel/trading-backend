@@ -34,7 +34,8 @@ import analysis_store
 import plan_cache
 from analyze import compute_rsi, compute_volume_ma, ema, find_swings
 from fetch_data_range import DATA_BACKTEST_ROOT, fetch_range_for_backtest, to_unix
-from trade_rules import EXIT_REASONS, TARGET_SPLITS, enforce_min_reward, stop_reason, trade_fees, trailing_stop
+from trade_rules import (EXIT_REASONS, MAKER_FEE, TAKER_FEE, TARGET_SPLITS, enforce_min_reward, stop_reason,
+                         trade_fees, trailing_stop)
 
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD", "GOOGLBUSD", "TSLABUSD", "MSFTBUSD", "AAPLBUSD", "AMZNBUSD", "METABUSD"]
 TRAIL_WINDOW_1H = 300     # closed 1H bars in every analysis window
@@ -45,6 +46,43 @@ RISK_PER_TRADE = 0.05     # backtest: 5% of current equity per trade (live uses 
 VOLUME_MA_PERIOD = 20
 H1 = pd.Timedelta(hours=1)
 H4 = pd.Timedelta(hours=4)
+D1 = pd.Timedelta(days=1)
+
+# Backtest timeframes: the entry ("ltf") candles every strategy is replayed
+# on, and the higher ("htf") candles that stand in for its 4H trend. "1h" is
+# what live trading uses; the others are for comparison. A trade still open
+# after MAX_HOLD_BARS candles of the entry timeframe closes (TIME).
+TIMEFRAMES = {
+    "15m": {"ltf": "15m", "htf": "1h", "htf_len": H1, "label": "15 minutes (trend: 1 hour)"},
+    "1h": {"ltf": "1h", "htf": "4h", "htf_len": H4, "label": "1 hour (trend: 4 hours)"},
+    "4h": {"ltf": "4h", "htf": "1d", "htf_len": D1, "label": "4 hours (trend: 1 day)"},
+}
+LIMIT_BARS = 3            # limit entries: the order waits this many candles for the price to come back
+# 15m runs are ~4x slower (4x the candles): the app caps their date range.
+MAX_DAYS = {"15m": 60, "1h": 400, "4h": 400}
+
+
+def check_timeframe(timeframe, from_date, to_date):
+    """None if the backtest may run, else why not (shown to the user)."""
+    if timeframe not in TIMEFRAMES:
+        return f"timeframe must be one of {', '.join(TIMEFRAMES)}"
+    days = (pd.Timestamp(str(to_date)) - pd.Timestamp(str(from_date))).days
+    if days > MAX_DAYS[timeframe]:
+        return f"{timeframe} backtests cover at most {MAX_DAYS[timeframe]} days - pick a shorter range"
+    return None
+
+
+def per_hour(summary, timeframe):
+    """summarize() counts candles; turn 'hours to win' into real hours."""
+    hours = TIMEFRAMES[timeframe]["htf_len"] / pd.Timedelta(hours=1) / {"15m": 4, "1h": 4, "4h": 6}[timeframe]
+    if hours == 1:
+        return summary
+    if summary.get("avg_hours_to_win") is not None:
+        summary["avg_hours_to_win"] = round(summary["avg_hours_to_win"] * hours, 1)
+    for st in (summary.get("by_symbol") or {}).values():
+        if st.get("avg_bars_to_win") is not None:
+            st["avg_bars_to_win"] = round(st["avg_bars_to_win"] * hours, 1)
+    return summary
 
 
 # ---------------------------------------------------------------- windows
@@ -99,11 +137,11 @@ def prepare_15m(df_15m):
     return out
 
 
-def confirmed_4h(df_4h, as_of):
+def confirmed_4h(df_4h, as_of, htf_len=H4):
     """4H bars that had fully closed by `as_of` (a 1H bar's open time - the
     same convention the backtest has always used). The 4H history is sorted,
     so this is the prefix of bars whose close <= as_of (binary search)."""
-    closes = df_4h["datetime"] + H4
+    closes = df_4h["datetime"] + htf_len
     return df_4h.iloc[:int(closes.searchsorted(as_of, side="right"))]
 
 
@@ -121,16 +159,17 @@ def closed_only(df, bar, now=None):
 class _Windows:
     """Prepared windows ending at each 1H bar, with the 4H window cached."""
 
-    def __init__(self, df_1h, df_4h):
+    def __init__(self, df_1h, df_4h, htf_len=H4):
         self.df_1h = df_1h.reset_index(drop=True)
         self.df_4h = df_4h.reset_index(drop=True)
+        self.htf_len = htf_len          # length of one higher-timeframe candle (4H unless testing other timeframes)
         self._k4, self._w4 = None, None
 
     def h1(self, i):
         return prepare_window(self.df_1h.iloc[max(0, i - TRAIL_WINDOW_1H + 1):i + 1])
 
     def h4(self, as_of):
-        conf = confirmed_4h(self.df_4h, as_of)
+        conf = confirmed_4h(self.df_4h, as_of, self.htf_len)
         key = len(conf)
         if key != self._k4:
             self._k4 = key
@@ -150,19 +189,20 @@ def plan_at(strategy, symbol, windows, i, prepared_h1=None):
         return None
 
 
-def bars_and_plans(strategy, symbol, df_1h, df_4h, start=None, stop=None):
+def bars_and_plans(strategy, symbol, df_1h, df_4h, start=None, stop=None, timeframe="1h"):
     """{i: (prepared bar i, plan for testing bar i+1)} for 1H bars [start, stop)
     - the slow part of every backtest. Served from plan_cache when the exact
     same windows were analysed before by the same strategy code/settings;
     computed (and cached) otherwise. Identical results either way."""
-    win = _Windows(df_1h, df_4h)
+    htf_len = TIMEFRAMES[timeframe]["htf_len"]
+    win = _Windows(df_1h, df_4h, htf_len)
     n = len(win.df_1h)
     start = min(TRAIL_WINDOW_1H, n - 1) if start is None else start
     stop = n if stop is None else stop
     store = keys = None
     if plan_cache.enabled():
-        store = plan_cache.Store(strategy, symbol)
-        keys = plan_cache.WindowKeys(win.df_1h, win.df_4h, TRAIL_WINDOW_1H, TRAIL_WINDOW_4H)
+        store = plan_cache.Store(strategy, symbol, timeframe)
+        keys = plan_cache.WindowKeys(win.df_1h, win.df_4h, TRAIL_WINDOW_1H, TRAIL_WINDOW_4H, htf_len=htf_len)
     out = {}
     for i in range(start, stop):
         if store is not None:
@@ -181,15 +221,21 @@ def bars_and_plans(strategy, symbol, df_1h, df_4h, start=None, stop=None):
     return out
 
 
+def _load_pair(data_dir, symbol, timeframe="1h"):
+    """(entry-timeframe candles, higher-timeframe candles) saved for a run."""
+    tf = TIMEFRAMES[timeframe]
+    return (pd.read_csv(os.path.join(data_dir, f"{symbol}_{tf['ltf']}.csv"), parse_dates=["datetime"]),
+            pd.read_csv(os.path.join(data_dir, f"{symbol}_{tf['htf']}.csv"), parse_dates=["datetime"]))
+
+
 def _warm_job(job):
-    strategy, symbol, data_dir, start, stop = job
-    df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
-    df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
-    bars_and_plans(strategy, symbol, df_1h, df_4h, start, stop)
+    strategy, symbol, data_dir, start, stop, timeframe = job
+    df_1h, df_4h = _load_pair(data_dir, symbol, timeframe)
+    bars_and_plans(strategy, symbol, df_1h, df_4h, start, stop, timeframe=timeframe)
     return symbol
 
 
-def warm_cache(strategies, symbols, data_dir, workers=None):
+def warm_cache(strategies, symbols, data_dir, workers=None, timeframe="1h"):
     """First-time speed-up: analyses every symbol's months in parallel (whole
     months per job, so jobs never share a cache file), filling plan_cache, so
     the per-symbol simulations that follow only replay trades. Skipped when the
@@ -199,7 +245,7 @@ def warm_cache(strategies, symbols, data_dir, workers=None):
         return
     jobs = []
     for symbol in symbols:
-        p = os.path.join(data_dir, f"{symbol}_1h.csv")
+        p = os.path.join(data_dir, f"{symbol}_{TIMEFRAMES[timeframe]['ltf']}.csv")
         if not os.path.exists(p):
             continue
         t = pd.to_datetime(pd.read_csv(p, usecols=["datetime"])["datetime"], utc=True)
@@ -211,7 +257,7 @@ def warm_cache(strategies, symbols, data_dir, workers=None):
         bounds = [first] + [i for i in range(first + 1, n) if months[i] != months[i - 1]] + [n]
         for strategy in strategies:
             for a, b in zip(bounds[:-1], bounds[1:]):
-                jobs.append((strategy, symbol, data_dir, a, b))
+                jobs.append((strategy, symbol, data_dir, a, b, timeframe))
     if len(jobs) <= len(symbols) * len(strategies):
         return                                   # one job per symbol anyway: nothing to gain
     try:
@@ -279,7 +325,7 @@ def lock_stop(side_buy, entry, initial_sl, lock, current_stop, best_price):
     return max(current_stop, new) if side_buy else min(current_stop, new)
 
 
-def step_exits(trade, bar, i, now):
+def step_exits(trade, bar, i, now, hold_bars=MAX_HOLD_BARS):
     """Applies one 1H bar to an open backtest trade. True when it's done.
     The stop is checked first (conservative); a profit lock reached in this bar
     takes effect from the next bar."""
@@ -303,7 +349,7 @@ def step_exits(trade, bar, i, now):
         if trade.get("profit_lock") and trade["targets_hit"] == 0 and trade["remaining"] > 1e-12:
             trade["current_sl"] = lock_stop(up, trade["entry_price"], trade["sl"], trade["profit_lock"],
                                             trade["current_sl"], bar["high"] if up else bar["low"])
-    if trade["remaining"] > 1e-12 and bars_held >= MAX_HOLD_BARS:
+    if trade["remaining"] > 1e-12 and bars_held >= hold_bars:
         _exit_part(trade, "TIME", bar["close"], trade["remaining"], now)
     if trade["remaining"] <= 1e-12:
         _finish(trade, now, bars_held)
@@ -366,21 +412,40 @@ def cooldown_until(strategy, closed):
     return until
 
 
-def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
+def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h", entry="market"):
     """Walk-forward replay of one symbol. Returns (trades, rejected_by_filters,
     decisions): decisions has one row per evaluated bar (decide()) plus one per
-    partial/final exit, worded like the live decision log."""
+    partial/final exit, worded like the live decision log.
+
+    timeframe: "1h" (live: 1H entries, 4H trend), "15m" (15m + 1H) or "4h"
+    (4H + 1D) - df_1h / df_4h then hold that pair. entry: "market" (live: at
+    the confirming candle's close) or "limit" (research: a limit order at the
+    signal level - setup["limit_price"], else its entry level - that fills if
+    the price comes back to it within LIMIT_BARS candles; maker fee)."""
     if hasattr(strategy, "set_ltf"):
         strategy.set_ltf(df_15m)
-    win = _Windows(df_1h, df_4h)
+    win = _Windows(df_1h, df_4h, TIMEFRAMES[timeframe]["htf_len"])
     n = len(win.df_1h)
     trades, rejected, decisions = [], 0, []
     open_trade, plan = None, None
+    pending = None                      # limit entries: {"setup", "limit", "until"}
     pause_until = None
-    analysed = bars_and_plans(strategy, symbol, df_1h, df_4h)
+    analysed = bars_and_plans(strategy, symbol, df_1h, df_4h, timeframe=timeframe)
     # 15-minute entries (strategy.entry_tf == "15m"): the same plan is tested on
     # each 15m candle of the hour; entry at the first confirmed candle's close.
-    by_hour = prepare_15m(df_15m) if getattr(strategy, "entry_tf", "1h") == "15m" and df_15m is not None else None
+    by_hour = (prepare_15m(df_15m) if timeframe == "1h" and getattr(strategy, "entry_tf", "1h") == "15m"
+               and df_15m is not None else None)
+
+    def opened(setup, when, i, order="market"):
+        return {"symbol": symbol, "strategy": strategy.name, "entry_time": str(when), "entry_bar": i, **setup,
+                "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0, "exits": [], "entry_order": order}
+
+    def closed_now():
+        nonlocal open_trade, pause_until
+        trades.append(open_trade)
+        open_trade = None
+        pause_until = cooldown_until(strategy, [(t["exit_reason"], t["exit_time"]) for t in trades])
+
     for i in range(min(TRAIL_WINDOW_1H, n - 1), n):
         bar, next_plan = analysed[i]
         now = bar["datetime"]
@@ -393,9 +458,30 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
                                   "reason": (f"[{strategy.label}] {now}: {ex['reason']} - closed "
                                              f"{ex['fraction'] * 100:.0f}% @ {ex['price']:g}.")})
             if closed:
-                trades.append(open_trade)
-                open_trade = None
-                pause_until = cooldown_until(strategy, [(t["exit_reason"], t["exit_time"]) for t in trades])
+                closed_now()
+        elif pending is not None:
+            st, lim = pending["setup"], pending["limit"]
+            buy = st["side"] == "BUY"
+            if (bar["low"] <= st["sl"]) if buy else (bar["high"] >= st["sl"]):
+                if (bar["low"] <= lim) if buy else (bar["high"] >= lim):
+                    # filled and stopped in the same candle (conservative)
+                    filled, _ = market_entry(st, lim)
+                    if filled:
+                        open_trade = opened(filled, now, i, "limit")
+                        _exit_part(open_trade, "SL", filled["sl"], 1.0, now)
+                        _finish(open_trade, now, 0)
+                        closed_now()
+                pending = None
+            elif (bar["low"] <= lim) if buy else (bar["high"] >= lim):
+                filled, why_not = market_entry(st, lim)
+                pending = None
+                if filled:
+                    open_trade = opened(filled, now, i, "limit")
+                    decisions.append({"bar_time": str(now), "symbol": symbol, "strategy": strategy.name,
+                                      "action": "ENTRY", "side": filled["side"], "price": lim,
+                                      "reason": f"[{strategy.label}] {now}: limit order filled @ {lim:g}."})
+            elif i >= pending["until"]:
+                pending = None          # the price never came back: cancelled
         elif plan is not None and pause_until is not None and pd.Timestamp(now) < pause_until:
             decisions.append({"bar_time": str(now), "symbol": symbol, "strategy": strategy.name,
                               "action": "NO_SIGNAL", "side": None, "price": float(bar["close"]),
@@ -406,11 +492,18 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
                 t_h = pd.Timestamp(now)
                 t_h = t_h.tz_localize("UTC") if t_h.tzinfo is None else t_h.tz_convert("UTC")
                 subs = by_hour.get(t_h)
-            for sub in (subs or [bar]):          # 15m candles of this hour, or the 1H bar itself
+            for sub in (subs or [bar]):          # 15m candles of this hour, or the bar itself
                 d = decide(strategy, plan, sub)
                 rejected += int(d["rejected"])
                 setup = d["setup"]
                 action, reason = d["action"], d["reason"]
+                if setup and entry == "limit" and subs is None:
+                    lim = float(setup.get("limit_price", setup["entry_price"]))
+                    pending = {"setup": setup, "limit": lim, "until": i + LIMIT_BARS}
+                    decisions.append({"bar_time": d["bar_time"], "symbol": symbol, "strategy": strategy.name,
+                                      "action": "LIMIT", "side": setup["side"], "price": lim,
+                                      "reason": f"{reason} Limit order @ {lim:g} for {LIMIT_BARS} candles."})
+                    break
                 if setup:   # filled like live: at market when the confirming candle closes
                     setup, why_not = market_entry(setup, float(sub["close"]))
                     if setup is None:
@@ -422,18 +515,11 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None):
                                       "price": setup["entry_price"] if setup else float(sub["close"]),
                                       "reason": reason})
                 if setup:
-                    open_trade = {
-                        "symbol": symbol, "strategy": strategy.name, "entry_time": str(sub["datetime"]),
-                        "entry_bar": i, **setup, "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0,
-                        "exits": [],
-                    }
+                    open_trade = opened(setup, sub["datetime"], i)
                     if subs is not None:            # rest of the entry hour on its 15m candles
                         for later in subs[subs.index(sub) + 1:]:
                             if step_exits(open_trade, later, i, later["datetime"]):
-                                trades.append(open_trade)
-                                open_trade = None
-                                pause_until = cooldown_until(strategy, [(t["exit_reason"], t["exit_time"])
-                                                                        for t in trades])
+                                closed_now()
                                 break
                     break
         plan = next_plan
@@ -451,28 +537,36 @@ def load_ltf(data_dir, symbol):
 
 
 def _simulate_job(job):
-    strategy, symbol, data_dir = job
-    df_1h = pd.read_csv(os.path.join(data_dir, f"{symbol}_1h.csv"), parse_dates=["datetime"])
-    df_4h = pd.read_csv(os.path.join(data_dir, f"{symbol}_4h.csv"), parse_dates=["datetime"])
+    strategy, symbol, data_dir, timeframe, entry = job
+    try:
+        df_1h, df_4h = _load_pair(data_dir, symbol, timeframe)
+    except FileNotFoundError:
+        return [], 0, []
     if len(df_1h) < 50 or len(df_4h) < 20:
         return [], 0, []
-    df_15m = load_ltf(data_dir, symbol) if getattr(strategy, "needs_ltf", False) else None
-    return simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m)
+    df_15m = (load_ltf(data_dir, symbol) if timeframe == "1h" and getattr(strategy, "needs_ltf", False) else None)
+    return simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m, timeframe=timeframe, entry=entry)
 
 
-def run_backtest(strategy, from_date, to_date, run_id=None):
+def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entry="market"):
     """Fetches history, simulates every symbol, applies compounding sizing and
-    stores the run (analysis_store). Returns (summary, trades, equity_curve, dir)."""
+    stores the run (analysis_store). Returns (summary, trades, equity_curve, dir).
+    timeframe: "1h" (live) / "15m" / "4h" - see TIMEFRAMES. entry: "market"
+    (live) or "limit" (research)."""
+    if timeframe not in TIMEFRAMES:
+        raise ValueError(f"timeframe must be one of {list(TIMEFRAMES)}")
     if run_id is None:
-        run_id = f"{strategy.run_prefix}{from_date}_{to_date}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+        tag = "" if timeframe == "1h" else f"{timeframe}_"
+        run_id = f"{strategy.run_prefix}{tag}{from_date}_{to_date}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
     data_dir = fetch_range_for_backtest(from_date, to_date, run_id,
-                                        with_15m=getattr(strategy, "needs_ltf", False))
+                                        with_15m=timeframe == "1h" and getattr(strategy, "needs_ltf", False),
+                                        timeframe=timeframe)
     from_unix = to_unix(from_date)
     plan_cache.prune()
-    warm_cache([strategy], SYMBOLS, data_dir)
+    warm_cache([strategy], SYMBOLS, data_dir, timeframe=timeframe)
 
     all_trades, rejected = [], 0
-    jobs = [(strategy, symbol, data_dir) for symbol in SYMBOLS]
+    jobs = [(strategy, symbol, data_dir, timeframe, entry) for symbol in SYMBOLS]
     workers = max(1, min(len(jobs), os.cpu_count() or 1))
     results = None
     if workers > 1:
@@ -503,7 +597,8 @@ def run_backtest(strategy, from_date, to_date, run_id=None):
             continue
         size = risk_amount / stop_distance
         direction = 1 if t["side"] == "BUY" else -1
-        fees = trade_fees(size, t["entry_price"], t["exits"])
+        fees = trade_fees(size, t["entry_price"], t["exits"],
+                          entry_rate=MAKER_FEE if t.get("entry_order") == "limit" else TAKER_FEE)
         pnl = size * (t["exit_price"] - t["entry_price"]) * direction - fees      # after fees
         before = equity
         equity += pnl
@@ -515,12 +610,15 @@ def run_backtest(strategy, from_date, to_date, run_id=None):
                   "r_multiple": round(pnl / risk_amount, 2) if risk_amount else 0})
         curve.append({"time": t["exit_time"], "equity": round(equity, 2)})
 
-    summary = summarize(strategy, all_trades, equity, max_dd)
+    summary = per_hour(summarize(strategy, all_trades, equity, max_dd), timeframe)
     summary.update({"run_id": run_id, "from_date": from_date, "to_date": to_date,
+                    "timeframe": timeframe, "timeframe_label": TIMEFRAMES[timeframe]["label"], "entry_type": entry,
                     "signals_rejected_by_filters": rejected,
                     "total_fees": round(sum(t.get("fees", 0) for t in all_trades), 2),
-                    "fees_note": "P&L after estimated fees: 0.05% taker (entries, stops, time exits), "
-                                 "0.02% maker (target exits)."})
+                    "fees_note": ("P&L after estimated fees: 0.02% maker on limit entries and target exits, "
+                                  "0.05% taker on stops and time exits." if entry == "limit" else
+                                  "P&L after estimated fees: 0.05% taker (entries, stops, time exits), "
+                                  "0.02% maker (target exits).")})
     summary["decisions_logged"] = len(all_decisions)
     analysis_store.save_backtest(summary, all_trades, curve, decisions=all_decisions)
     return summary, all_trades, curve, os.path.join(DATA_BACKTEST_ROOT, run_id)

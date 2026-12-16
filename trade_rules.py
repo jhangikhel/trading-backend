@@ -71,10 +71,10 @@ def exit_fee_rate(reason):
     return MAKER_FEE if reason in EXIT_REASONS else TAKER_FEE
 
 
-def trade_fees(units, entry_price, exits):
+def trade_fees(units, entry_price, exits, entry_rate=TAKER_FEE):
     """Estimated fees of a whole trade: the entry (taker) plus every exit part
     (exits: [{"fraction", "price", "reason"}]). In quote currency."""
-    fee = abs(units) * entry_price * TAKER_FEE
+    fee = abs(units) * entry_price * entry_rate        # taker (market) unless a limit entry
     for e in exits:
         fee += abs(units) * e["fraction"] * e["price"] * exit_fee_rate(e["reason"])
     return fee

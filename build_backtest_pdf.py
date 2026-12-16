@@ -98,6 +98,7 @@ def build_summary_table(summary):
     data = [
         ["Metric", "Value"],
         ["Period", f"{summary['from_date']} to {summary['to_date']}"],
+        ["Timeframe", summary.get("timeframe_label") or "1 hour (trend: 4 hours)"],
         ["Starting Capital", f"${summary['start_capital']:,.2f}"],
         ["Risk per Trade", f"{summary['risk_per_trade_pct']:.1f}% of current equity"],
         ["Final Equity", f"${summary['final_equity']:,.2f}"],
@@ -351,7 +352,8 @@ def main(run_id):
     timestamp_tag = gen_dt.strftime("%d%m%Y%H%M")
     out_pdf = os.path.join(
         REPORTS_BACKTEST_DIR,
-        f"{'SMC_' if is_smc else 'Portfolio_' if is_portfolio else 'Breakout_' if is_bo else ''}Backtest_Report_{summary['from_date']}_to_{summary['to_date']}_{timestamp_tag}.pdf"
+        f"{'SMC_' if is_smc else 'Portfolio_' if is_portfolio else 'Breakout_' if is_bo else ''}Backtest_Report_"
+        f"{summary.get('timeframe', '1h')}_{summary['from_date']}_to_{summary['to_date']}_{timestamp_tag}.pdf"
     )
 
     doc = SimpleDocTemplate(out_pdf, pagesize=A4, topMargin=16 * mm, bottomMargin=14 * mm,
@@ -365,6 +367,7 @@ def main(run_id):
     story.append(Paragraph(f"{label} &middot; " + ("14 symbols: crypto, metals and US stocks" if is_bo
                            else "BTC, ETH, Gold, Silver, SOL"), styles["SubTitle"]))
     story.append(Paragraph(f"Period Tested: {summary['from_date']} to {summary['to_date']}", styles["SubTitle"]))
+    story.append(Paragraph(f"Timeframe: {summary.get('timeframe_label') or '1 hour (trend: 4 hours)'}", styles["SubTitle"]))
     story.append(Paragraph(f"Generated: {gen_dt.strftime('%d %b %Y, %H:%M IST')}", styles["SubTitle"]))
     story.append(Spacer(1, 20 * mm))
     story.append(HRFlowable(width="80%", thickness=1, color=colors.HexColor("#cccccc"), hAlign="CENTER"))

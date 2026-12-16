@@ -42,6 +42,7 @@ import iron_condor
 import condor_chart
 import build_pdf
 import backtest
+import strategy_core
 import build_backtest_pdf
 import news
 import trading_scheduler
@@ -56,7 +57,7 @@ from trading_api import router as trading_router
 MAX_BACKTEST_DAYS = 180  # guard rail against accidentally huge/slow requests
 
 
-def _validate_backtest_dates(from_date, to_date):
+def _validate_backtest_dates(from_date, to_date, timeframe="1h"):
     """Shared validation for both the PDF (/backtest) and JSON (/backtest/data)
     backtest endpoints, so the two can never silently drift apart."""
     if to_date <= from_date:
@@ -66,6 +67,9 @@ def _validate_backtest_dates(from_date, to_date):
         raise HTTPException(status_code=400, detail="to_date cannot be in the future.")
     if (to_date - from_date).days > MAX_BACKTEST_DAYS:
         raise HTTPException(status_code=400, detail=f"Date range too large - max {MAX_BACKTEST_DAYS} days per request.")
+    why = strategy_core.check_timeframe(timeframe, from_date, to_date)
+    if why:
+        raise HTTPException(status_code=400, detail=why)
 
 app = FastAPI(
     title="Price Action Trade Plan & Backtest API",
@@ -519,11 +523,12 @@ def get_latest_report():
 def get_backtest(
     from_date: date = Query(..., description="Start date, inclusive, format YYYY-MM-DD"),
     to_date: date = Query(..., description="End date, inclusive, format YYYY-MM-DD"),
+    timeframe: str = Query("1h", pattern="^(15m|1h|4h)$", description="Entry timeframe: 15m (+1H trend), 1h (+4H, live), 4h (+1D)"),
 ):
-    _validate_backtest_dates(from_date, to_date)
+    _validate_backtest_dates(from_date, to_date, timeframe)
 
     try:
-        summary, trades, equity_curve, data_dir = backtest.run_backtest(str(from_date), str(to_date))
+        summary, trades, equity_curve, data_dir = backtest.run_backtest(str(from_date), str(to_date), timeframe=timeframe)
         out_pdf = build_backtest_pdf.main(summary["run_id"])
     except Exception as e:
         traceback.print_exc()
@@ -558,11 +563,12 @@ def get_backtest(
 def get_backtest_data(
     from_date: date = Query(..., description="Start date, inclusive, format YYYY-MM-DD"),
     to_date: date = Query(..., description="End date, inclusive, format YYYY-MM-DD"),
+    timeframe: str = Query("1h", pattern="^(15m|1h|4h)$", description="Entry timeframe: 15m (+1H trend), 1h (+4H, live), 4h (+1D)"),
 ):
-    _validate_backtest_dates(from_date, to_date)
+    _validate_backtest_dates(from_date, to_date, timeframe)
 
     try:
-        summary, trades, equity_curve, data_dir = backtest.run_backtest(str(from_date), str(to_date))
+        summary, trades, equity_curve, data_dir = backtest.run_backtest(str(from_date), str(to_date), timeframe=timeframe)
     except Exception as e:
         traceback.print_exc()
         app_logger.log_error("backtest", f"Backtest failed: {e}",

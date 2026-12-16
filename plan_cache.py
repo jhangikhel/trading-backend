@@ -76,8 +76,9 @@ def fingerprint(strategy):
 class Store:
     """Month shards of {window key: (bar dict, plan)} for one strategy x symbol."""
 
-    def __init__(self, strategy, symbol):
-        self.dir = os.path.join(CACHE_DIR, fingerprint(strategy), symbol)
+    def __init__(self, strategy, symbol, timeframe="1h"):
+        # one folder per timeframe pair (1h keeps the old path, so its cache stays valid)
+        self.dir = os.path.join(CACHE_DIR, fingerprint(strategy), symbol if timeframe == "1h" else f"{symbol}_{timeframe}")
         self.shards, self.dirty = {}, set()
 
     def _path(self, month):
@@ -129,11 +130,11 @@ class WindowKeys:
     """Exact-data keys for the windows ending at each 1H bar (same windows as
     strategy_core._Windows / plan_at: 300 closed 1H bars, confirmed 4H tail)."""
 
-    def __init__(self, df_1h, df_4h, h1_window, h4_window):
+    def __init__(self, df_1h, df_4h, h1_window, h4_window, htf_len=pd.Timedelta(hours=4)):
         self.a1 = np.ascontiguousarray(df_1h[OHLCV].to_numpy(float))
         self.a4 = np.ascontiguousarray(df_4h[OHLCV].to_numpy(float))
         t4 = pd.to_datetime(df_4h["datetime"], utc=True)
-        self.close4 = (t4 + pd.Timedelta(hours=4)).to_numpy(dtype="datetime64[ns]")
+        self.close4 = (t4 + htf_len).to_numpy(dtype="datetime64[ns]")
         self.t1 = pd.to_datetime(df_1h["datetime"], utc=True).to_numpy(dtype="datetime64[ns]")
         self.h1w, self.h4w = h1_window, h4_window
 

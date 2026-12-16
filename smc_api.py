@@ -96,7 +96,7 @@ def candles(symbol: str = Query(...), bars: int = Query(150, ge=20, le=400)):
                        "c": r.close} for r in df.itertuples()]}
 
 
-def _check_dates(from_date, to_date):
+def _check_dates(from_date, to_date, timeframe="1h"):
     if to_date <= from_date:
         raise HTTPException(400, "to_date must be after from_date.")
     # Dates are India days (IST): "today" is today in India, which is a day
@@ -105,13 +105,17 @@ def _check_dates(from_date, to_date):
         raise HTTPException(400, "to_date cannot be in the future.")
     if (to_date - from_date).days > MAX_BACKTEST_DAYS:
         raise HTTPException(400, f"Date range too large - max {MAX_BACKTEST_DAYS} days per request.")
+    why = strategy_core.check_timeframe(timeframe, from_date, to_date)
+    if why:
+        raise HTTPException(400, why)
 
 
 @router.get("/backtest/data", summary="Run the SMC backtest over a date range (JSON)")
-def backtest_data(from_date: date = Query(...), to_date: date = Query(...)):
-    _check_dates(from_date, to_date)
+def backtest_data(from_date: date = Query(...), to_date: date = Query(...),
+                  timeframe: str = Query("1h", pattern="^(15m|1h|4h)$", description="Entry timeframe: 15m (+1H trend), 1h (+4H, live), 4h (+1D)")):
+    _check_dates(from_date, to_date, timeframe)
     try:
-        summary, trades, curve, _ = smc_backtest.run_backtest(str(from_date), str(to_date))
+        summary, trades, curve, _ = smc_backtest.run_backtest(str(from_date), str(to_date), timeframe=timeframe)
     except Exception as e:
         app_logger.log_error("backtest", f"SMC backtest failed: {e}", {"traceback": traceback.format_exc()})
         raise HTTPException(502, f"SMC backtest failed: {e}") from e
@@ -126,13 +130,14 @@ _RUN_ID = re.compile(r"^smc_[0-9A-Za-z_\-]{1,80}$")
 @router.get("/backtest/pdf", summary="SMC backtest PDF report", response_class=FileResponse)
 def backtest_pdf(from_date: date = Query(...), to_date: date = Query(...),
                  run_id: str | None = Query(None, description="An SMC run already computed (from /smc/backtest/data) "
-                                                              "- reused instead of running the backtest again")):
+                                                              "- reused instead of running the backtest again"),
+                 timeframe: str = Query("1h", pattern="^(15m|1h|4h)$", description="Entry timeframe: 15m (+1H trend), 1h (+4H, live), 4h (+1D)")):
     """Summary, equity curve, by-instrument and by-zone-type tables, the
     rules used and the full trade log. With run_id the PDF is built from
     that stored run (what the page shows); otherwise the backtest runs now."""
     import analysis_store
     import build_backtest_pdf
-    _check_dates(from_date, to_date)
+    _check_dates(from_date, to_date, timeframe)
     try:
         if run_id:
             if not _RUN_ID.match(run_id):
@@ -142,7 +147,7 @@ def backtest_pdf(from_date: date = Query(...), to_date: date = Query(...),
             except analysis_store.NoDataError as e:
                 raise HTTPException(404, str(e)) from e
         else:
-            summary = smc_backtest.run_backtest(str(from_date), str(to_date))[0]
+            summary = smc_backtest.run_backtest(str(from_date), str(to_date), timeframe=timeframe)[0]
         out_pdf = build_backtest_pdf.main(summary["run_id"])
     except HTTPException:
         raise
