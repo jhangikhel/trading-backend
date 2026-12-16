@@ -201,6 +201,10 @@ def build_pdf(report, path=None):
               f"close when buying back costs {st['sl_x']}x the premium"],
              ["Size", f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding"
                       + (f", but never more than ${float(st['max_risk_usd']):,.0f} per trade" if st.get("max_risk_usd") else "")]]
+    if st.get("pyramid"):
+        strat.append(["Add lots in profit", "once a trade has kept 50% of its premium, a second credit spread of the same size is "
+                                            "sold on the same side, 1.0x the remaining expected move from the price (once per trade); "
+                                            "take profit then applies to both together"])
     if st.get("usd_stop"):
         strat.append(["Dollar stop", f"close a trade when its open loss reaches ${float(st['usd_stop']):,.0f} "
                                      f"(checked every 5 minutes)"])
