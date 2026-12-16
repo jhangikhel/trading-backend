@@ -105,6 +105,35 @@ def _axes(ax):
     ax.tick_params(colors=MUTED, labelsize=7.5)
 
 
+def _example_table(r, P):
+    side = "put" if r.get("sides") == "P" else "call"
+    short = r["short_put"] if side == "put" else r["short_call"]
+    long_ = r["long_put"] if side == "put" else r["long_call"]
+    L = side[0].upper()
+    cv = 0.001 if r["underlying"] == "BTC" else 0.01
+    lots = r["lots"]
+    entry = datetime.fromisoformat(r["entry_time"]).astimezone(IST).strftime("%d %b %Y %H:%M IST")
+    if r["reason"] == "TAKE_PROFIT":
+        res = (f"take profit at {datetime.fromisoformat(r['exit_time']).astimezone(IST).strftime('%H:%M IST')}: "
+               f"bought back for {r['exit_cost']:.2f} (incl. fees)")
+    else:
+        res = f"held to 17:30, settled at {r['settle']:,.1f}: paid {r['exit_cost']:.2f} of the {r['width']:g} width"
+    trend = (f"{r['trend_avg']:,.1f} - price {'above' if side == 'put' else 'below'} it -> sell a {side} spread"
+             if r.get("trend_avg") else f"sell a {side} spread")
+    rows = [["Step", "Numbers"],
+            ["Coin / entry", f"{r['underlying']}, {entry}, price {r['spot']:,.1f}"],
+            ["24-hour average", trend],
+            ["Expected move", f"+/- {r['expected_move']:,.1f} (straddle / 0.8)"],
+            ["Strikes", f"sell {short:g}{L} ({abs(short - r['spot']):,.0f} away), buy {long_:g}{L} (width {r['width']:g})"],
+            ["Premium", f"{r['leg_prices'].get(f'{L}{short:g}', 0):.2f} sold - {r['leg_prices'].get(f'{L}{long_:g}', 0):.2f} bought "
+                        f"(at mark) = credit {r['credit']:.2f} after the bid/ask spread"],
+            ["Size", f"{lots} lots: max loss {_money(r['max_loss'] * cv * lots)} "
+                     f"({100 * r['max_loss'] * cv * lots / r['equity_before']:.1f}% of {_money(r['equity_before'])})"],
+            ["Result", f"{res} -> P&amp;L {_money(r['pnl_usd'], True)}"]]
+    t = Table([[Paragraph(a, P), Paragraph(b, P)] for a, b in rows], colWidths=[32 * mm, 148 * mm], hAlign="LEFT")
+    return _style_table(t)
+
+
 def _is_default(st):
     import daily_premium_bt as bt
     d = bt.DEFAULTS
@@ -158,7 +187,29 @@ def build_pdf(report, path=None):
                            ("TEXTCOLOR", (0, 0), (0, -1), colors.HexColor(MUTED)),
                            ("TEXTCOLOR", (2, 0), (2, -1), colors.HexColor(MUTED)),
                            ("FONT", (1, 0), (1, -1), "Helvetica-Bold", 9), ("FONT", (3, 0), (3, -1), "Helvetica-Bold", 9)]))
-    story += [t, Spacer(1, 8), Paragraph("Strategy capital over time", H2), Image(eq_png, width=180 * mm, height=70 * mm)]
+    trend_rule = (f"Trend side only: put credit spread when the price is above its {st.get('trend_hours', 24)}-hour "
+                  f"average, call credit spread when below" if st.get("sides", "trend") == "trend" else
+                  "Both sides (iron condor)")
+    strat = [["Strategy used", ""],
+             ["Coins", ", ".join(st["underlyings"]) + " options expiring the same day at 17:30 IST"],
+             ["Entry times (IST)", hours_ist + " - one trade per coin at a time"],
+             ["What is sold", trend_rule],
+             ["Short strike", f"{st['k']}x the expected move (at-the-money straddle) from the price"],
+             ["Protection", f"long option {st['w']}x the move further out - fixes the maximum loss"],
+             ["Take profit", f"when {round(float(st['tp']) * 100)}% of the premium is kept, else settle at 17:30"],
+             ["Stop-loss", "none - the protective option is the stop" if not st.get("sl_x") else
+              f"close when buying back costs {st['sl_x']}x the premium"],
+             ["Size", f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding"]]
+    if st.get("daily_loss_pct"):
+        strat.append(["Daily loss limit", f"no new entries after closed losses of {st['daily_loss_pct']}% in a day"])
+    sb = Table([[Paragraph(f"<b>{a}</b>" if i == 0 else a, P), Paragraph(b, P)] for i, (a, b) in enumerate(strat)],
+               colWidths=[38 * mm, 142 * mm], hAlign="LEFT")
+    sb.setStyle(TableStyle([("SPAN", (0, 0), (1, 0)), ("BACKGROUND", (0, 0), (-1, 0), HEAD_BG),
+                            ("BOX", (0, 0), (-1, -1), 0.5, LINE), ("LINEBELOW", (0, 0), (-1, -1), 0.25, LINE),
+                            ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                            ("TEXTCOLOR", (0, 1), (0, -1), colors.HexColor(MUTED))]))
+    story += [t, Spacer(1, 8), sb, PageBreak(), Paragraph("Strategy capital over time", H2),
+              Image(eq_png, width=180 * mm, height=70 * mm)]
     if months:
         story += [Paragraph("Return by month", H2), Image(mo_png, width=180 * mm, height=65 * mm)]
 
@@ -184,6 +235,15 @@ def build_pdf(report, path=None):
     for i, r in enumerate(rules, 1):
         story.append(Paragraph(f"{i}. {r}", P))
         story.append(Spacer(1, 3))
+
+    # worked examples from this backtest
+    wins = [x for x in trades if x["reason"] == "TAKE_PROFIT" and x.get("leg_prices")]
+    worst = min((x for x in trades if x.get("leg_prices")), key=lambda x: x["pnl_usd"], default=None)
+    for title, ex in (("Example from this backtest - a typical winning trade", wins[len(wins) // 2] if wins else None),
+                      ("Example from this backtest - the worst trade", worst)):
+        if ex is None or (title.endswith("worst trade") and ex["pnl_usd"] >= 0):
+            continue
+        story += [Paragraph(title, H2), _example_table(ex, P)]
 
     # breakdowns
     story.append(Paragraph("By month", H2))

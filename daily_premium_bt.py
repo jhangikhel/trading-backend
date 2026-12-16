@@ -78,6 +78,9 @@ DEFAULTS = {
     "trend_hours": 24,        # moving average of the perp's 5-minute closes for "trend"
     "sl_x": None,             # stop-loss: close when buying back costs sl_x x the credit (None = no stop)
     "size_on_stop": False,    # size by the loss at the stop instead of the full max loss
+    "sl_confirm": 1,          # stop only after this many 5-minute checks in a row at/above the stop
+    "daily_loss_pct": None,   # no new entries for the rest of the day once the day's closed losses
+                              # reach this % of the strategy capital (None = off)
 }
 
 _sess = requests.Session()
@@ -266,6 +269,7 @@ def simulate_day(u, day, s):
         max_loss = width - credit + fees
         tp = float(s["tp"] or 0)
         sl_x = float(s.get("sl_x") or 0)
+        sl_confirm, hits = max(1, int(s.get("sl_confirm") or 1)), 0
         exit_cost, reason, xt = None, "EXPIRY", texp
         for t in range(te + BAR, texp, BAR):
             cost = cfees = 0.0
@@ -283,8 +287,12 @@ def simulate_day(u, day, s):
                 exit_cost, reason, xt = cost + cfees, "TAKE_PROFIT", t + BAR
                 break
             if sl_x and cost >= sl_x * credit:
-                exit_cost, reason, xt = cost + cfees, "STOP_LOSS", t + BAR
-                break
+                hits += 1
+                if hits >= sl_confirm:
+                    exit_cost, reason, xt = cost + cfees, "STOP_LOSS", t + BAR
+                    break
+            else:
+                hits = 0
         settle = sp[texp - BAR]
         if exit_cost is None:
             exit_cost = sum(max(0.0, min(abs(kl - ks), (settle - ks) if typ == "C" else (ks - settle)))
@@ -355,6 +363,7 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
                 else:
                     trades.append(r)
     trades = one_at_a_time(trades, skips)
+    trades = daily_loss_limit(trades, s.get("daily_loss_pct"), float(s["risk_pct"]), skips)
     return _report(trades, skips, s, unders, start_capital, from_date, d1.strftime("%Y-%m-%d"))
 
 
@@ -370,6 +379,23 @@ def one_at_a_time(trades, skips=None):
             continue
         out.append(t)
         busy[t["underlying"]] = t["exit_time"]
+    return out
+
+
+def daily_loss_limit(trades, limit_pct, risk_pct, skips=None):
+    """Skip entries once the same day's CLOSED trades have lost limit_pct of the
+    capital (a trade's loss in % of capital = risk % x its R)."""
+    if not limit_pct:
+        return trades
+    out = []
+    for t in sorted(trades, key=lambda t: (t["entry_time"], t["underlying"])):
+        closed = sum(risk_pct * x["r"] for x in out if x["day"] == t["day"] and x["exit_time"] <= t["entry_time"])
+        if closed <= -float(limit_pct):
+            if skips is not None:
+                skips.append({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                              "reason": "daily loss limit reached"})
+            continue
+        out.append(t)
     return out
 
 
