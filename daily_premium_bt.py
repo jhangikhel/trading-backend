@@ -282,11 +282,12 @@ def simulate_day(u, day, s):
             trend_avg = sum(hist) / len(hist)
             up = spot > trend_avg
             legs = [l for l in legs if l[0] == ("P" if up else "C")]
-        credit = fees = 0.0
+        credit = fees = spread_in = 0.0
         for typ, ks, kl, a, b in legs:
             ps, pl = a[te], b[te]
             credit += (ps - half_spread(u, ps)) - (pl + half_spread(u, pl))
             fees += fee(spot, ps) + fee(spot, pl)
+            spread_in += half_spread(u, ps) + half_spread(u, pl)
         width = max(abs(kl - ks) for typ, ks, kl, a, b in legs)
         if credit <= 0:
             return {"skip": "no credit after the spread"}
@@ -298,8 +299,9 @@ def simulate_day(u, day, s):
         sl_confirm, hits = max(1, int(s.get("sl_confirm") or 1)), 0
         path = []   # (time, cost to close incl. fees) every 5 minutes until the exit
         exit_cost, reason, xt = None, "EXPIRY", texp
+        exit_fees = spread_out = 0.0
         for t in range(te + BAR, texp, BAR):
-            cost = cfees = 0.0
+            cost = cfees = cspread = 0.0
             missing = False
             for typ, ks, kl, a, b in legs:
                 if t not in a or t not in b:
@@ -308,16 +310,19 @@ def simulate_day(u, day, s):
                 ps, pl = a[t], b[t]
                 cost += (ps + half_spread(u, ps)) - max(pl - half_spread(u, pl), 0.0)
                 cfees += fee(spot, ps) + fee(spot, pl)
+                cspread += half_spread(u, ps) + min(half_spread(u, pl), pl)
             if missing:
                 continue
             path.append((t + BAR, cost + cfees))
             if tp and cost <= (1 - tp) * credit:
                 exit_cost, reason, xt = cost + cfees, "TAKE_PROFIT", t + BAR
+                exit_fees, spread_out = cfees, cspread
                 break
             if sl_x and cost >= sl_x * credit:
                 hits += 1
                 if hits >= sl_confirm:
                     exit_cost, reason, xt = cost + cfees, "STOP_LOSS", t + BAR
+                    exit_fees, spread_out = cfees, cspread
                     break
             else:
                 hits = 0
@@ -335,7 +340,8 @@ def simulate_day(u, day, s):
                 "pre_move": pre_move, "credit_ratio": credit / width, "settle": settle, "trend_avg": trend_avg,
                 "leg_prices": {f"{typ}{ks:g}": a[te] for typ, ks, kl, a, b in legs} | {f"{typ}{kl:g}": b[te] for typ, ks, kl, a, b in legs},
                 "short_put": sp_, "long_put": lp, "short_call": sc, "long_call": lc,
-                "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees, "exit_cost": exit_cost, "width": width,
+                "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees,
+                "exit_fees": exit_fees, "spread_cost": spread_in + spread_out, "exit_cost": exit_cost, "width": width,
                 "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason,
                 "path": path}
     finally:
@@ -553,6 +559,8 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
             pnl = t["pnl"] * cv * lots
             day_pnl += pnl
             out.append({**t, "lots": lots, "max_loss_usd": per_lot_loss * lots, "equity_before": start_eq,
+                        "fees_usd": (t.get("fees", 0) + t.get("exit_fees", 0)) * cv * lots,
+                        "spread_usd": t.get("spread_cost", 0) * cv * lots,
                         "balance_after": equity + day_pnl,
                         "credit_usd": t["credit"] * cv * lots, "pnl_usd": pnl,
                         "win": pnl > 0 if lots else t["pnl"] > 0})
@@ -565,13 +573,17 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         m["wins"] += sum(1 for t in by_day[day] if t["pnl"] > 0)
         m["pnl"] += day_pnl
         m["end"] = equity
+    mfees = {}
+    for t in out:
+        mfees[t["day"][:7]] = mfees.get(t["day"][:7], 0.0) + t.get("fees_usd", 0)
     months = []
     for k in sorted(month):
         m = month[k]
         months.append({"month": k, "trades": m["trades"], "wins": m["wins"],
                        "win_rate": round(100 * m["wins"] / m["trades"], 1) if m["trades"] else None,
                        "pnl": round(m["pnl"], 2), "return_pct": round(100 * m["pnl"] / m["start"], 2) if m["start"] else None,
-                       "balance_start": round(m["start"], 2), "balance_end": round(m["end"], 2)})
+                       "balance_start": round(m["start"], 2), "balance_end": round(m["end"], 2),
+                       "fees": round(mfees.get(k, 0.0), 2)})
     r = np.array([t["r"] for t in out]) if out else np.array([])
     gains, losses = r[r > 0].sum() if len(r) else 0, -r[r < 0].sum() if len(r) else 0
     per_u = {}
@@ -599,7 +611,11 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         "expiry_exits": sum(1 for t in out if t["reason"] == "EXPIRY"),
         "worst_trade_pct": round(100 * min((t["pnl_usd"] / t["equity_before"] for t in out if t["equity_before"] > 0), default=0), 2),
         "skipped_days": len(skips),
+        "total_fees": round(sum(t.get("fees_usd", 0) for t in out), 2),
+        "total_spread_cost": round(sum(t.get("spread_usd", 0) for t in out), 2),
+        "net_profit": round(equity - start_capital, 2),
     }
+    summary["gross_profit"] = round(summary["net_profit"] + summary["total_fees"] + summary["total_spread_cost"], 2)
     return {"summary": summary, "settings": s, "by_underlying": per_u, "months": months,
             "equity_curve": curve, "trades": [_round(t) for t in out], "skipped": skips}
 
