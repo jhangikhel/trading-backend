@@ -201,6 +201,8 @@ def build_pdf(report, path=None):
               f"close when buying back costs {st['sl_x']}x the premium"],
              ["Size", f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding"
                       + (f", but never more than ${float(st['max_risk_usd']):,.0f} per trade" if st.get("max_risk_usd") else "")]]
+    if st.get("buy_option"):
+        strat.append(["Extra: buy option", st["buy_option"]])
     if st.get("pyramid"):
         strat.append(["Add lots in profit", "once a trade has kept 50% of its premium, a second credit spread of the same size is "
                                             "sold on the same side, 1.0x the remaining expected move from the price (once per trade); "
@@ -245,8 +247,8 @@ def build_pdf(report, path=None):
         story.append(Spacer(1, 3))
 
     # worked examples from this backtest
-    wins = [x for x in trades if x["reason"] == "TAKE_PROFIT" and x.get("leg_prices")]
-    worst = min((x for x in trades if x.get("leg_prices")), key=lambda x: x["pnl_usd"], default=None)
+    wins = [x for x in trades if x["reason"] == "TAKE_PROFIT" and x.get("leg_prices") and x.get("kind") != "long"]
+    worst = min((x for x in trades if x.get("leg_prices") and x.get("kind") != "long"), key=lambda x: x["pnl_usd"], default=None)
     for title, ex in (("Example from this backtest - a typical winning trade", wins[len(wins) // 2] if wins else None),
                       ("Example from this backtest - the worst trade", worst)):
         if ex is None or (title.endswith("worst trade") and ex["pnl_usd"] >= 0):
@@ -311,11 +313,17 @@ def build_pdf(report, path=None):
     story += [PageBreak(), Paragraph(f"Trade log ({len(trades)} trades)", H2)]
     rows = [["Day", "Entry", "Coin", "Side", "Long / short strike", "Spot", "Settle", "Lots", "Exit", "P&L", "Balance"]]
     for tr in trades:
-        side = {"P": "put", "C": "call"}.get(tr.get("sides"), "both")
-        strikes = (f"{tr['long_call']:g} / {tr['short_call']:g}" if side == "call" else
-                   f"{tr['long_put']:g} / {tr['short_put']:g}" if side == "put" else
-                   f"{tr['long_put']:g}/{tr['short_put']:g} - {tr['short_call']:g}/{tr['long_call']:g}")
+        if tr.get("kind") == "long":
+            side = "buy " + ("call" if tr["opt"] == "C" else "put")
+            strikes = f"{tr['strike']:g} @ {tr['entry_price']:.2f}"
+        else:
+            side = {"P": "put", "C": "call"}.get(tr.get("sides"), "both")
+            strikes = (f"{tr['long_call']:g} / {tr['short_call']:g}" if side == "call" else
+                       f"{tr['long_put']:g} / {tr['short_put']:g}" if side == "put" else
+                       f"{tr['long_put']:g}/{tr['short_put']:g} - {tr['short_call']:g}/{tr['long_call']:g}")
         ext = "expiry"
+        if tr["reason"] == "STOP_LOSS":
+            ext = "SL " + datetime.fromisoformat(tr["exit_time"]).astimezone(IST).strftime("%H:%M")
         if tr["reason"] == "TAKE_PROFIT":
             ext = "TP " + datetime.fromisoformat(tr["exit_time"]).astimezone(IST).strftime("%H:%M")
         rows.append([tr["day"], _ist_hour(tr["entry_hour"]) if tr.get("entry_hour") is not None else "-",

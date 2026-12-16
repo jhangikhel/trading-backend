@@ -437,7 +437,8 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         for t in by_day[day]:
             cv = CONTRACT_VALUE[t["underlying"]]
             per_lot_loss = t.get("size_loss", t["max_loss"]) * cv
-            lots = int((start_eq * risk) // per_lot_loss) if per_lot_loss > 0 else 0
+            risk_t = float(t["risk_pct"]) / 100.0 if t.get("risk_pct") is not None else risk
+            lots = int((start_eq * risk_t) // per_lot_loss) if per_lot_loss > 0 else 0
             if s.get("max_risk_usd") and per_lot_loss > 0:
                 lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
             if s.get("lots_cap"):        # live limit (max option contracts / max lots)
