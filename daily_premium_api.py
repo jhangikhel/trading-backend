@@ -3,6 +3,7 @@ Daily Premium endpoints (daily_premium.py / daily_premium_bt.py)
 
   GET  /daily-premium/status                 settings, next entry, live stats
   PUT  /daily-premium/settings               change settings (body: fields + phrase for live)
+  POST /daily-premium/settings/reset         back to the tested defaults (On/Off, Paper/Live kept)
   GET  /daily-premium/preview?underlying=BTC today's condor at live prices (no order)
   GET  /daily-premium/trades                 the strategy's trades (newest first)
   GET  /daily-premium/trades/page            the same, server-paged / sorted / filtered (MUI grid)
@@ -96,6 +97,11 @@ def put_settings(body: SettingsIn):
         raise HTTPException(400, str(e))
 
 
+@router.post("/settings/reset", summary="All settings back to the tested defaults (On/Off and Paper/Live unchanged)")
+def reset_settings():
+    return dp.reset_to_defaults()
+
+
 @router.get("/preview", summary="Today's iron condor at live prices (no order is placed)")
 def preview(underlying: str = Query("BTC")):
     u = underlying.upper()
@@ -151,8 +157,40 @@ def _page_row(r):
     return d
 
 
+PERIODS = {"today": 0, "7d": 7, "15d": 15, "1m": 30, "3m": 91, "6m": 182, "1y": 365}
+
+
+def _csv(v):
+    return [x.strip() for x in (v or "").split(",") if x.strip()]
+
+
 @router.get("/trades/page", summary="Daily Premium trades: server-paged, sorted and filtered")
-def trades_page(p: GridParams = Depends(grid_params)):
+def trades_page(p: GridParams = Depends(grid_params),
+                coins: Optional[str] = Query(None, description="comma list, e.g. BTC,ETH"),
+                statuses: Optional[str] = Query(None, description="comma list, e.g. take_profit,expired"),
+                results: Optional[str] = Query(None, description="win and/or loss"),
+                modes: Optional[str] = Query(None, description="paper and/or live"),
+                entry_hours: Optional[str] = Query(None, description="comma list of UTC entry hours"),
+                period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y")):
+    from sqlalchemy import and_, or_
+    conds = []
+    if _csv(coins):
+        conds.append(T.c.underlying.in_(_csv(coins)))
+    if _csv(statuses):
+        conds.append(T.c.status.in_(_csv(statuses)))
+    if _csv(modes):
+        conds.append(T.c.mode.in_(_csv(modes)))
+    if _csv(entry_hours):
+        conds.append(T.c.entry_hour.in_([int(x) for x in _csv(entry_hours)]))
+    res = set(_csv(results))
+    if res and res != {"win", "loss"}:
+        conds.append(T.c.pnl_usd > 0 if "win" in res else T.c.pnl_usd < 0)
+    if period:
+        if period not in PERIODS:
+            raise HTTPException(400, f"period must be one of {list(PERIODS)}")
+        start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=PERIODS[period])
+        conds.append(T.c.opened_at >= start)
+    base = and_(*conds) if conds else None
     bar = {
         "underlying": _eq(T.c.underlying), "mode": _eq(T.c.mode), "status": _eq(T.c.status),
         "entry_hour": lambda v: T.c.entry_hour == int(v),
@@ -160,7 +198,7 @@ def trades_page(p: GridParams = Depends(grid_params)):
         **time_range_bar(T.c.opened_at),
     }
     return query_table(T, p, TRADE_COLUMNS, search=("underlying", "status", "note", "trade_day"), bar=bar,
-                       default_sort="id", row=_page_row, sums=("pnl_usd", "fees_usd", "max_profit_usd"))
+                       default_sort="id", base_where=base, row=_page_row, sums=("pnl_usd", "fees_usd", "max_profit_usd"))
 
 
 @router.post("/trades/{trade_id}/close", summary="Buy an open Daily Premium condor back now")

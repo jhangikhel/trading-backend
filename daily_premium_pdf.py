@@ -138,7 +138,7 @@ def _example_table(r, P):
 def _is_default(st):
     import daily_premium_bt as bt
     d = bt.DEFAULTS
-    keys = ("k", "w", "tp", "risk_pct", "sides", "trend_hours", "em_source")
+    keys = ("k", "w", "tp", "risk_pct", "sides", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd")
     return (sorted(st.get("entry_hours_utc") or []) == sorted(d["entry_hours_utc"])
             and all(str(st.get(k)) == str(d[k]) for k in keys) and sorted(st["underlyings"]) == ["BTC", "ETH"])
 
@@ -315,7 +315,7 @@ def build_pdf(report, path=None):
         "data (checked on Dec-Jul and Aug-Dec separately), so live results will very likely be lower than this report.",
         "<b>Tail risk</b>: most trades win small; one loss costs several wins. "
         + ("With these (default) settings, shuffling the order of the trading days 2,000 times gave a median max "
-           "drawdown of about 24% and a 17.5% chance of exceeding 30%." if _is_default(st) else
+           "drawdown of about 19% and a 3% chance of exceeding 30%." if _is_default(st) else
            "The drawdown above is the one this exact sequence of days produced; another order of the same days "
            "can produce a deeper one."),
         "<b>Live differences</b>: fills can be worse than the modelled spread on fast days; lots are capped live "

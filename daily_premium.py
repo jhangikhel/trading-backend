@@ -48,7 +48,7 @@ ENTRY_WINDOW_MIN = 30
 SOURCE = "daily_premium"
 LIVE_PHRASE = "SELL OPTIONS"
 
-SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 50}
+SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 1000}
 LIMITS = {"entry_hour_utc": (0, 10), "k": (0.25, 3.0), "w": (0.25, 4.0), "tp": (0.0, 0.95),
           "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
           "max_trades_per_day": (1, 20)}
@@ -128,6 +128,22 @@ def save_settings(updates, phrase=None):
     if changed:
         rm.log_decision("OPTIONS", "DAILY_PREMIUM_SETTINGS", f"Daily Premium settings changed: {changed}", changed,
                         strategy="daily_premium")
+    return new
+
+
+def reset_to_defaults():
+    """Every setting back to the tested defaults - except On/Off and Paper/Live,
+    which stay as they are (a reset must never start or stop real trading)."""
+    cur = get_settings()
+    new = {**SETTING_DEFAULTS, "enabled": cur["enabled"], "mode": cur["mode"]}
+    with db.begin() as conn:
+        done = conn.execute(dp_settings.update().where(dp_settings.c.id == 1)
+                            .values(settings=new, updated_at=db.now_utc())).rowcount
+        if not done:
+            conn.execute(dp_settings.insert().values(id=1, settings=new, updated_at=db.now_utc()))
+    changed = {k: new[k] for k in new if new[k] != cur.get(k)}
+    rm.log_decision("OPTIONS", "DAILY_PREMIUM_SETTINGS", f"Daily Premium settings reset to defaults: {changed or 'no change'}",
+                    changed, strategy="daily_premium")
     return new
 
 
