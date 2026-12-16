@@ -81,6 +81,7 @@ DEFAULTS = {
     "sl_confirm": 1,          # stop only after this many 5-minute checks in a row at/above the stop
     "usd_stop": None,         # close a trade when its open loss reaches this many USD (checked every 5 min)
     "max_risk_usd": None,     # size cap: a trade's maximum possible loss never above this many USD
+    "max_trades_per_day": 5,  # at most this many trades open in one day (all coins together)
     "daily_loss_pct": None,   # no new entries for the rest of the day once the day's closed losses
                               # reach this % of the strategy capital (None = off)
 }
@@ -369,6 +370,7 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
                     trades.append(r)
     trades = one_at_a_time(trades, skips)
     trades = daily_loss_limit(trades, s.get("daily_loss_pct"), float(s["risk_pct"]), skips)
+    trades = max_per_day(trades, s.get("max_trades_per_day"), skips)
     return _report(trades, skips, s, unders, start_capital, from_date, d1.strftime("%Y-%m-%d"))
 
 
@@ -400,6 +402,22 @@ def _apply_usd_stop(t, usd_stop, cv, lots):
             return {**t, "pnl": pnl, "r": pnl / t.get("size_loss", t["max_loss"]), "reason": "STOP_LOSS",
                     "exit_time": _iso(ts), "exit_cost": cost}
     return t
+
+
+def max_per_day(trades, n, skips=None):
+    """Keep only the first n trades of each day (by entry time)."""
+    if not n:
+        return trades
+    out, count = [], {}
+    for t in sorted(trades, key=lambda t: (t["entry_time"], t["underlying"])):
+        if count.get(t["day"], 0) >= int(n):
+            if skips is not None:
+                skips.append({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                              "reason": f"{n} trades already today"})
+            continue
+        count[t["day"]] = count.get(t["day"], 0) + 1
+        out.append(t)
+    return out
 
 
 def daily_loss_limit(trades, limit_pct, risk_pct, skips=None):

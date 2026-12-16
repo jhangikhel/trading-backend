@@ -50,7 +50,8 @@ LIVE_PHRASE = "SELL OPTIONS"
 
 SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 50}
 LIMITS = {"entry_hour_utc": (0, 10), "k": (0.25, 3.0), "w": (0.25, 4.0), "tp": (0.0, 0.95),
-          "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000)}
+          "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
+          "max_trades_per_day": (1, 20)}
 
 _lock = threading.Lock()
 _last = {"at": 0.0, "error": None, "checked_at": None}
@@ -77,7 +78,7 @@ def save_settings(updates, phrase=None):
             v = float(v)
             if not lo <= v <= hi:
                 raise ValueError(f"{k} must be between {lo} and {hi}")
-            v = int(v) if k in ("entry_hour_utc", "max_lots", "trend_hours") else v
+            v = int(v) if k in ("entry_hour_utc", "max_lots", "trend_hours", "max_trades_per_day") else v
         elif k == "mode":
             if v not in ("paper", "live"):
                 raise ValueError("mode must be paper or live")
@@ -443,6 +444,15 @@ def _pass():
                     dp_trades.c.status.in_(("open", "opening")))).first()
             if seen is not None:
                 continue
+            limit = int(s.get("max_trades_per_day") or 0)
+            if limit:
+                with db.begin() as conn:
+                    opened = conn.execute(select(dp_trades.c.id).where(
+                        dp_trades.c.trade_day == day, dp_trades.c.mode == s["mode"],
+                        dp_trades.c.status.in_(("open", "opening", "take_profit", "expired", "closed")))).all()
+                if len(opened) >= limit:
+                    _insert_trade(u, day, s["mode"], "skipped", {}, note=f"{limit} trades already today.", hour=h)
+                    continue
             if busy is not None:   # one trade per coin at a time
                 _insert_trade(u, day, s["mode"], "skipped", {}, note="Earlier trade on this coin is still open.", hour=h)
                 continue

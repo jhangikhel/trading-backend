@@ -49,6 +49,7 @@ class SettingsIn(BaseModel):
     sides: Optional[str] = None
     trend_hours: Optional[int] = None
     max_risk_usd: Optional[float] = None
+    max_trades_per_day: Optional[int] = None
     phrase: Optional[str] = None
 
 
@@ -72,6 +73,7 @@ class BacktestIn(BaseModel):
     sides: Optional[str] = None
     trend_hours: Optional[int] = Field(None, ge=2, le=66)
     max_risk_usd: Optional[float] = Field(None, gt=0)
+    max_trades_per_day: Optional[int] = Field(None, ge=1, le=20)
 
 
 @router.get("/status", summary="Daily Premium settings, next entry and results so far")
