@@ -1,7 +1,8 @@
 """
 Daily Premium - same-day option credit spread: rules + backtest
 ===============================================================
-At each entry time (default 02:00 and 06:00 UTC = 07:30 and 11:30 IST; one
+At each entry time (default 02:00, 04:00, 05:00, 06:00, 07:00 UTC = 07:30,
+09:30, 10:30, 11:30, 12:30 IST; one
 trade per coin at a time - a later entry is skipped while the coin's earlier
 trade is still open) sell ONE credit spread on the option that expires the
 same day at 12:00 UTC (17:30 IST):
@@ -61,12 +62,12 @@ VOL_DAYS = 3
 BAR = 300
 
 DEFAULTS = {
-    "entry_hours_utc": [2, 6],  # 07:30 and 11:30 IST; one trade per coin at a time
+    "entry_hours_utc": [2, 4, 5, 6, 7],  # 07:30, 09:30, 10:30, 11:30, 12:30 IST; one trade per coin at a time
     "entry_hour_utc": 6,     # (single entry, used per trade inside simulate_day)
     "k": 1.0,                # short strike at K x expected move
     "w": 1.0,                # wing W x expected move beyond the short
     "tp": 0.7,               # take profit when 70% of the credit is kept
-    "risk_pct": 13.0,        # max loss of one trade, % of the strategy capital (per coin)
+    "risk_pct": 11.0,        # max loss of one trade, % of the strategy capital (per coin)
     "capital_pct": 20.0,     # share of the account the strategy uses
     "underlyings": ["BTC", "ETH"],
     "em_source": "straddle",  # expected move from the ATM straddle (market) or "realized" volatility

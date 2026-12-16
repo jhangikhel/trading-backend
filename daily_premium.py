@@ -13,7 +13,7 @@ Each pass (at most every CHECK_SECONDS):
      longs) costs <= (1 - TP) x the credit received, the shorts are bought
      back first, then the longs sold.
   3. Entry: if enabled, between ENTRY_HOUR:00 and ENTRY_HOUR:ENTRY_WINDOW_MIN
-     UTC for each entry hour (default 02:00 and 06:00), one credit spread per
+     UTC for each entry hour (default 02:00, 04:00, 05:00, 06:00, 07:00), one credit spread per
      underlying - skipped while that coin's earlier trade is still open (the side away from the
      24-hour trend; or a full iron condor with sides=both) on the option
      expiring at 12:00 UTC the same day. Lots: max loss <= risk_pct of the strategy capital
@@ -90,8 +90,8 @@ def save_settings(updates, phrase=None):
                 v = sorted({int(x) for x in v})
             except (TypeError, ValueError):
                 raise ValueError("entry_hours_utc must be a list of hours")
-            if not v or len(v) > 4 or any(not 0 <= x <= 10 for x in v):
-                raise ValueError("choose 1 to 4 entry hours between 0 and 10 UTC")
+            if not v or len(v) > 6 or any(not 0 <= x <= 10 for x in v):
+                raise ValueError("choose 1 to 6 entry hours between 0 and 10 UTC")
         elif k == "sides":
             if v not in ("trend", "both"):
                 raise ValueError("sides must be trend or both")

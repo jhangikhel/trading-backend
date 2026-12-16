@@ -32,10 +32,14 @@ if __name__ == "__main__":
     configs = [dict(BASE, entry_hour_utc=h, underlyings=["BTC", "ETH"]) for h in HOURS]
     with ProcessPoolExecutor(6) as ex:
         per_hour = {g["entry_hour_utc"]: tr for g, tr in ex.map(dp_opt.trades_for, configs)}
-    for n in range(1, len(HOURS) + 1):
+    sizes = [int(x) for x in os.environ.get("SIZES", ",".join(str(i) for i in range(1, len(HOURS) + 1))).split(",")]
+    for n in sizes:
         for combo in itertools.combinations(HOURS, n):
             allt = [dict(t, stream=h) for h in combo for t in per_hour[h]]
-            for mode, tr in (("indep", allt), ("1-at-a-time", one_at_a_time(allt))):
+            modes = (("indep", allt), ("1-at-a-time", one_at_a_time(allt)))
+            if os.environ.get("ONLY_ONE"):
+                modes = modes[1:]
+            for mode, tr in modes:
                 b = dp_opt.best_risk(tr, ["BTC", "ETH"])
                 if not b:
                     continue

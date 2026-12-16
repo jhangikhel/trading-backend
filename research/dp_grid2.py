@@ -9,6 +9,8 @@ import daily_premium_bt as bt
 HOURS = [int(x) for x in os.environ.get("HOURS", "-12,0,3,8,10,-6,6").split(",")]
 GRID = [dict(entry_hour_utc=h, em_source="straddle", k=k, w=w, tp=tp, sides=sd, trend_hours=24)
         for h in HOURS for sd in ("trend", "both") for k in (1.0, 0.75, 1.25, 1.5) for w in (1.0, 1.5) for tp in (0.7, 0.5)]
+if os.environ.get("ONLY_BASE"):
+    GRID = [dict(entry_hour_utc=h, em_source="straddle", k=1.0, w=1.0, tp=0.7, sides="trend", trend_hours=24) for h in HOURS]
 OUT = os.path.join(bt.CACHE, "grid2.pkl")
 
 if __name__ == "__main__":
