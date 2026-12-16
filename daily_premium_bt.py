@@ -79,6 +79,8 @@ DEFAULTS = {
     "sl_x": None,             # stop-loss: close when buying back costs sl_x x the credit (None = no stop)
     "size_on_stop": False,    # size by the loss at the stop instead of the full max loss
     "sl_confirm": 1,          # stop only after this many 5-minute checks in a row at/above the stop
+    "usd_stop": None,         # close a trade when its open loss reaches this many USD (checked every 5 min)
+    "max_risk_usd": None,     # size cap: a trade's maximum possible loss never above this many USD
     "daily_loss_pct": None,   # no new entries for the rest of the day once the day's closed losses
                               # reach this % of the strategy capital (None = off)
 }
@@ -270,6 +272,7 @@ def simulate_day(u, day, s):
         tp = float(s["tp"] or 0)
         sl_x = float(s.get("sl_x") or 0)
         sl_confirm, hits = max(1, int(s.get("sl_confirm") or 1)), 0
+        path = []   # (time, cost to close incl. fees) every 5 minutes until the exit
         exit_cost, reason, xt = None, "EXPIRY", texp
         for t in range(te + BAR, texp, BAR):
             cost = cfees = 0.0
@@ -283,6 +286,7 @@ def simulate_day(u, day, s):
                 cfees += fee(spot, ps) + fee(spot, pl)
             if missing:
                 continue
+            path.append((t + BAR, cost + cfees))
             if tp and cost <= (1 - tp) * credit:
                 exit_cost, reason, xt = cost + cfees, "TAKE_PROFIT", t + BAR
                 break
@@ -308,7 +312,8 @@ def simulate_day(u, day, s):
                 "leg_prices": {f"{typ}{ks:g}": a[te] for typ, ks, kl, a, b in legs} | {f"{typ}{kl:g}": b[te] for typ, ks, kl, a, b in legs},
                 "short_put": sp_, "long_put": lp, "short_call": sc, "long_call": lc,
                 "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees, "exit_cost": exit_cost, "width": width,
-                "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason}
+                "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason,
+                "path": path}
     finally:
         d.save()
 
@@ -382,6 +387,21 @@ def one_at_a_time(trades, skips=None):
     return out
 
 
+def _apply_usd_stop(t, usd_stop, cv, lots):
+    """Dollar stop on a sized trade: the first 5-minute check whose open loss
+    is >= usd_stop closes it at that check's buy-back cost."""
+    if not usd_stop or lots <= 0:
+        return t
+    per_coin = float(usd_stop) / (cv * lots)
+    open_cost = t["credit"] - t["fees"]   # pnl per coin = open_cost - cost
+    for ts, cost in t.get("path") or []:
+        if open_cost - cost <= -per_coin:
+            pnl = open_cost - cost
+            return {**t, "pnl": pnl, "r": pnl / t.get("size_loss", t["max_loss"]), "reason": "STOP_LOSS",
+                    "exit_time": _iso(ts), "exit_cost": cost}
+    return t
+
+
 def daily_loss_limit(trades, limit_pct, risk_pct, skips=None):
     """Skip entries once the same day's CLOSED trades have lost limit_pct of the
     capital (a trade's loss in % of capital = risk % x its R)."""
@@ -418,6 +438,9 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
             cv = CONTRACT_VALUE[t["underlying"]]
             per_lot_loss = t.get("size_loss", t["max_loss"]) * cv
             lots = int((start_eq * risk) // per_lot_loss) if per_lot_loss > 0 else 0
+            if s.get("max_risk_usd") and per_lot_loss > 0:
+                lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
+            t = _apply_usd_stop(t, s.get("usd_stop"), cv, lots)
             pnl = t["pnl"] * cv * lots
             day_pnl += pnl
             out.append({**t, "lots": lots, "max_loss_usd": per_lot_loss * lots, "equity_before": start_eq,
@@ -473,4 +496,4 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
 
 
 def _round(t):
-    return {k: (round(v, 6) if isinstance(v, float) else v) for k, v in t.items()}
+    return {k: (round(v, 6) if isinstance(v, float) else v) for k, v in t.items() if k != "path"}

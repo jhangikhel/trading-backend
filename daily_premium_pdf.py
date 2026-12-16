@@ -197,9 +197,13 @@ def build_pdf(report, path=None):
              ["Short strike", f"{st['k']}x the expected move (at-the-money straddle) from the price"],
              ["Protection", f"long option {st['w']}x the move further out - fixes the maximum loss"],
              ["Take profit", f"when {round(float(st['tp']) * 100)}% of the premium is kept, else settle at 17:30"],
-             ["Stop-loss", "none - the protective option is the stop" if not st.get("sl_x") else
+             ["Stop-loss", ("dollar stop (below)" if st.get("usd_stop") else "none - the protective option is the stop") if not st.get("sl_x") else
               f"close when buying back costs {st['sl_x']}x the premium"],
-             ["Size", f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding"]]
+             ["Size", f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding"
+                      + (f", but never more than ${float(st['max_risk_usd']):,.0f} per trade" if st.get("max_risk_usd") else "")]]
+    if st.get("usd_stop"):
+        strat.append(["Dollar stop", f"close a trade when its open loss reaches ${float(st['usd_stop']):,.0f} "
+                                     f"(checked every 5 minutes)"])
     if st.get("daily_loss_pct"):
         strat.append(["Daily loss limit", f"no new entries after closed losses of {st['daily_loss_pct']}% in a day"])
     sb = Table([[Paragraph(f"<b>{a}</b>" if i == 0 else a, P), Paragraph(b, P)] for i, (a, b) in enumerate(strat)],
