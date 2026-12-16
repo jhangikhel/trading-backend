@@ -395,6 +395,7 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
             pnl = t["pnl"] * cv * lots
             day_pnl += pnl
             out.append({**t, "lots": lots, "max_loss_usd": per_lot_loss * lots, "equity_before": start_eq,
+                        "balance_after": equity + day_pnl,
                         "credit_usd": t["credit"] * cv * lots, "pnl_usd": pnl,
                         "win": pnl > 0 if lots else t["pnl"] > 0})
         equity += day_pnl
@@ -405,12 +406,14 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         m["trades"] += len(by_day[day])
         m["wins"] += sum(1 for t in by_day[day] if t["pnl"] > 0)
         m["pnl"] += day_pnl
+        m["end"] = equity
     months = []
     for k in sorted(month):
         m = month[k]
         months.append({"month": k, "trades": m["trades"], "wins": m["wins"],
                        "win_rate": round(100 * m["wins"] / m["trades"], 1) if m["trades"] else None,
-                       "pnl": round(m["pnl"], 2), "return_pct": round(100 * m["pnl"] / m["start"], 2) if m["start"] else None})
+                       "pnl": round(m["pnl"], 2), "return_pct": round(100 * m["pnl"] / m["start"], 2) if m["start"] else None,
+                       "balance_start": round(m["start"], 2), "balance_end": round(m["end"], 2)})
     r = np.array([t["r"] for t in out]) if out else np.array([])
     gains, losses = r[r > 0].sum() if len(r) else 0, -r[r < 0].sum() if len(r) else 0
     per_u = {}

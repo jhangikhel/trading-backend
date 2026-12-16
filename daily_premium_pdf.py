@@ -137,6 +137,11 @@ def build_pdf(report, path=None):
              Paragraph(f"Same-day BTC / ETH option credit spreads &nbsp;|&nbsp; {s['from_date']} to {s['to_date']} "
                        f"&nbsp;|&nbsp; generated {datetime.now(IST).strftime('%d %b %Y %H:%M')} IST", SUB),
              Spacer(1, 8)]
+    d0 = datetime.strptime(s["from_date"], "%Y-%m-%d").strftime("%d %b %Y")
+    d1 = datetime.strptime(s["to_date"], "%Y-%m-%d").strftime("%d %b %Y")
+    HERO = ParagraphStyle("hero", parent=P, fontSize=13, leading=18, alignment=TA_CENTER)
+    story += [Paragraph(f"<b>{_money(s['start_capital'])}</b> invested on {d0} &rarr; <b>{_money(s['end_capital'])}</b> "
+                        f"on {d1} &nbsp;({_pct(s['total_return_pct'], 1, True)})", HERO), Spacer(1, 8)]
 
     # headline
     kpis = [["Win rate", _pct(s["win_rate"]), "Total return", _pct(s["total_return_pct"], 1, True)],
@@ -182,11 +187,11 @@ def build_pdf(report, path=None):
 
     # breakdowns
     story.append(Paragraph("By month", H2))
-    rows = [["Month", "Trades", "Wins", "Win rate", "P&L", "Return"]]
+    rows = [["Month", "Trades", "Wins", "Win rate", "P&L", "Return", "Balance at end"]]
     for m in months:
         rows.append([m["month"], m["trades"], m["wins"], _pct(m["win_rate"]), _money(m["pnl"], True),
-                     _pct(m["return_pct"], 2, True)])
-    story.append(_style_table(Table(rows, colWidths=[28 * mm, 22 * mm, 22 * mm, 24 * mm, 34 * mm, 26 * mm], hAlign="LEFT")))
+                     _pct(m["return_pct"], 2, True), _money(m.get("balance_end"))])
+    story.append(_style_table(Table(rows, colWidths=[24 * mm, 18 * mm, 18 * mm, 22 * mm, 30 * mm, 24 * mm, 32 * mm], hAlign="LEFT")))
 
     by_u = report.get("by_underlying") or {}
     rows = [["Coin", "Trades", "Win rate", "Profit factor", "Take profits", "P&L"]]
@@ -236,7 +241,7 @@ def build_pdf(report, path=None):
 
     # trade log
     story += [PageBreak(), Paragraph(f"Trade log ({len(trades)} trades)", H2)]
-    rows = [["Day", "Entry", "Coin", "Side", "Long / short strike", "Spot", "Settle", "Lots", "Exit", "R", "P&L"]]
+    rows = [["Day", "Entry", "Coin", "Side", "Long / short strike", "Spot", "Settle", "Lots", "Exit", "P&L", "Balance"]]
     for tr in trades:
         side = {"P": "put", "C": "call"}.get(tr.get("sides"), "both")
         strikes = (f"{tr['long_call']:g} / {tr['short_call']:g}" if side == "call" else
@@ -247,12 +252,12 @@ def build_pdf(report, path=None):
             ext = "TP " + datetime.fromisoformat(tr["exit_time"]).astimezone(IST).strftime("%H:%M")
         rows.append([tr["day"], _ist_hour(tr["entry_hour"]) if tr.get("entry_hour") is not None else "-",
                      tr["underlying"], side, strikes, f"{tr['spot']:,.1f}", f"{tr['settle']:,.1f}", tr["lots"], ext,
-                     f"{tr['r']:+.2f}", _money(tr["pnl_usd"], True)])
-    log = Table(rows, repeatRows=1, colWidths=[18 * mm, 11 * mm, 10 * mm, 9 * mm, 30 * mm, 17 * mm, 17 * mm, 10 * mm,
-                                               15 * mm, 11 * mm, 18 * mm])
+                     _money(tr["pnl_usd"], True), _money(tr.get("balance_after"))])
+    log = Table(rows, repeatRows=1, colWidths=[17 * mm, 10 * mm, 10 * mm, 8 * mm, 29 * mm, 16 * mm, 16 * mm, 10 * mm,
+                                               15 * mm, 18 * mm, 20 * mm])
     _style_table(log, font=6.8)
     neg = [i for i, tr in enumerate(trades, 1) if tr["pnl_usd"] < 0]
-    log.setStyle(TableStyle([("TEXTCOLOR", (10, i), (10, i), colors.HexColor(LOSS)) for i in neg]))
+    log.setStyle(TableStyle([("TEXTCOLOR", (9, i), (9, i), colors.HexColor(LOSS)) for i in neg]))
     story.append(log)
 
     def footer(canvas, doc):
