@@ -76,6 +76,8 @@ DEFAULTS = {
     "sides": "trend",         # trend: only the credit spread on the side away from the trend (put spread
                               # above the moving average, call spread below) / both: iron condor
     "trend_hours": 24,        # moving average of the perp's 5-minute closes for "trend"
+    "sl_x": None,             # stop-loss: close when buying back costs sl_x x the credit (None = no stop)
+    "size_on_stop": False,    # size by the loss at the stop instead of the full max loss
 }
 
 _sess = requests.Session()
@@ -242,12 +244,14 @@ def simulate_day(u, day, s):
         if lc is None or lp is None:
             return {"skip": "wing strikes not listed"}
         legs = [("C", sc, lc, sc_s, lc_s), ("P", sp_, lp, sp_s, lp_s)]
+        trend_avg = None
         if s.get("sides", "both") == "trend":
             th = int(s.get("trend_hours", 72))
             hist = [sp[t] for t in sorted(sp) if te - th * 3600 <= t < te]
             if len(hist) < th * 6:
                 return {"skip": "not enough history for the trend"}
-            up = spot > sum(hist) / len(hist)
+            trend_avg = sum(hist) / len(hist)
+            up = spot > trend_avg
             legs = [l for l in legs if l[0] == ("P" if up else "C")]
         credit = fees = 0.0
         for typ, ks, kl, a, b in legs:
@@ -261,6 +265,7 @@ def simulate_day(u, day, s):
             return {"skip": "credit too rich (market expects a big move)"}
         max_loss = width - credit + fees
         tp = float(s["tp"] or 0)
+        sl_x = float(s.get("sl_x") or 0)
         exit_cost, reason, xt = None, "EXPIRY", texp
         for t in range(te + BAR, texp, BAR):
             cost = cfees = 0.0
@@ -277,17 +282,25 @@ def simulate_day(u, day, s):
             if tp and cost <= (1 - tp) * credit:
                 exit_cost, reason, xt = cost + cfees, "TAKE_PROFIT", t + BAR
                 break
+            if sl_x and cost >= sl_x * credit:
+                exit_cost, reason, xt = cost + cfees, "STOP_LOSS", t + BAR
+                break
         settle = sp[texp - BAR]
         if exit_cost is None:
             exit_cost = sum(max(0.0, min(abs(kl - ks), (settle - ks) if typ == "C" else (ks - settle)))
                             for typ, ks, kl, a, b in legs)
         pnl = credit - fees - exit_cost
+        # loss used for sizing: the full max loss, or (size_on_stop) the loss at the stop
+        size_loss = max_loss
+        if sl_x and s.get("size_on_stop"):
+            size_loss = min(max_loss, (sl_x - 1) * credit + 2 * fees)
         return {"underlying": u, "day": day.strftime("%Y-%m-%d"), "entry_time": _iso(te), "exit_time": _iso(xt),
                 "spot": spot, "sigma": sigma, "expected_move": em, "em_realized": em_real, "em_market": em_mkt,
-                "pre_move": pre_move, "credit_ratio": credit / width, "settle": settle,
+                "pre_move": pre_move, "credit_ratio": credit / width, "settle": settle, "trend_avg": trend_avg,
+                "leg_prices": {f"{typ}{ks:g}": a[te] for typ, ks, kl, a, b in legs} | {f"{typ}{kl:g}": b[te] for typ, ks, kl, a, b in legs},
                 "short_put": sp_, "long_put": lp, "short_call": sc, "long_call": lc,
                 "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees, "exit_cost": exit_cost, "width": width,
-                "max_loss": max_loss, "pnl": pnl, "r": pnl / max_loss, "reason": reason}
+                "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason}
     finally:
         d.save()
 
@@ -377,7 +390,7 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         start_eq, day_pnl = equity, 0.0
         for t in by_day[day]:
             cv = CONTRACT_VALUE[t["underlying"]]
-            per_lot_loss = t["max_loss"] * cv
+            per_lot_loss = t.get("size_loss", t["max_loss"]) * cv
             lots = int((start_eq * risk) // per_lot_loss) if per_lot_loss > 0 else 0
             pnl = t["pnl"] * cv * lots
             day_pnl += pnl
