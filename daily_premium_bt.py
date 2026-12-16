@@ -300,6 +300,7 @@ def simulate_day(u, day, s):
         path = []   # (time, cost to close incl. fees) every 5 minutes until the exit
         exit_cost, reason, xt = None, "EXPIRY", texp
         exit_fees = spread_out = 0.0
+        exit_t = None
         for t in range(te + BAR, texp, BAR):
             cost = cfees = cspread = 0.0
             missing = False
@@ -317,12 +318,14 @@ def simulate_day(u, day, s):
             if tp and cost <= (1 - tp) * credit:
                 exit_cost, reason, xt = cost + cfees, "TAKE_PROFIT", t + BAR
                 exit_fees, spread_out = cfees, cspread
+                exit_t = t
                 break
             if sl_x and cost >= sl_x * credit:
                 hits += 1
                 if hits >= sl_confirm:
                     exit_cost, reason, xt = cost + cfees, "STOP_LOSS", t + BAR
                     exit_fees, spread_out = cfees, cspread
+                    exit_t = t
                     break
             else:
                 hits = 0
@@ -331,6 +334,18 @@ def simulate_day(u, day, s):
             exit_cost = sum(max(0.0, min(abs(kl - ks), (settle - ks) if typ == "C" else (ks - settle)))
                             for typ, ks, kl, a, b in legs)
         pnl = credit - fees - exit_cost
+        # per-leg fills: short sold / long bought at entry; short bought back / long sold at exit
+        fills = []
+        for typ, ks, kl, a, b in legs:
+            name = "put" if typ == "P" else "call"
+            ps, pl = a[te], b[te]
+            if exit_t is not None:
+                xs, xl = a[exit_t] + half_spread(u, a[exit_t]), max(b[exit_t] - half_spread(u, b[exit_t]), 0.0)
+            else:
+                xs = max(0.0, (settle - ks) if typ == "C" else (ks - settle))
+                xl = max(0.0, (settle - kl) if typ == "C" else (kl - settle))
+            fills.append({"leg": f"short_{name}", "strike": ks, "action": "sell", "entry": ps - half_spread(u, ps), "exit": xs})
+            fills.append({"leg": f"long_{name}", "strike": kl, "action": "buy", "entry": pl + half_spread(u, pl), "exit": xl})
         # loss used for sizing: the full max loss, or (size_on_stop) the loss at the stop
         size_loss = max_loss
         if sl_x and s.get("size_on_stop"):
@@ -341,7 +356,7 @@ def simulate_day(u, day, s):
                 "leg_prices": {f"{typ}{ks:g}": a[te] for typ, ks, kl, a, b in legs} | {f"{typ}{kl:g}": b[te] for typ, ks, kl, a, b in legs},
                 "short_put": sp_, "long_put": lp, "short_call": sc, "long_call": lc,
                 "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees,
-                "exit_fees": exit_fees, "spread_cost": spread_in + spread_out, "exit_cost": exit_cost, "width": width,
+                "exit_fees": exit_fees, "spread_cost": spread_in + spread_out, "fills": fills, "exit_cost": exit_cost, "width": width,
                 "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason,
                 "path": path}
     finally:

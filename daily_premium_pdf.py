@@ -327,29 +327,38 @@ def build_pdf(report, path=None):
 
     # trade log
     story += [PageBreak(), Paragraph(f"Trade log ({len(trades)} trades)", H2)]
-    rows = [["Day", "Entry", "Coin", "Side", "Long / short strike", "Lots", "Exit", "Fees", "P&L", "Balance"]]
+    story.append(Paragraph("Prices are per 1 coin (BTC / ETH), as Delta quotes them; amounts in USD are for the lots "
+                           "traded. SELL = option sold (premium received), BUY = protective option bought. At the exit "
+                           "the sold option is bought back and the protective one sold; held to 17:30 IST they settle at "
+                           "their value at expiry. P&amp;L is after fees and the bid/ask spread.", SMALL))
+    rows = [["Day", "Entry", "Exit", "Coin", "SELL strike:\nsold -> bought back", "BUY strike:\nbought -> sold",
+             "Lots", "P&L before\nfees", "Fees", "P&L after\nfees", "Balance"]]
     for tr in trades:
+        entry_t = datetime.fromisoformat(tr["entry_time"]).astimezone(IST).strftime("%H:%M")
+        exit_t = datetime.fromisoformat(tr["exit_time"]).astimezone(IST).strftime("%H:%M")
+        tag = {"TAKE_PROFIT": "TP", "STOP_LOSS": "SL", "EXPIRY": "exp", "DAILY_STOP": "DS"}.get(tr["reason"], "")
+        fl = tr.get("fills") or []
+        short = next((f for f in fl if f["action"] == "sell"), None)
+        long_ = next((f for f in fl if f["action"] == "buy"), None)
+        def fmt(f, kind):
+            if not f:
+                return "-"
+            cp = "C" if "call" in f["leg"] else "P"
+            return f"{f['strike']:g}{cp}: {f['entry']:.2f} -> {f['exit']:.2f}"
         if tr.get("kind") == "long":
-            side = "buy " + ("call" if tr["opt"] == "C" else "put")
-            strikes = f"{tr['strike']:g} @ {tr['entry_price']:.2f}"
+            sell_txt = "-"
+            buy_txt = f"{tr['strike']:g}{tr['opt']}: {tr['entry_price']:.2f} -> {tr['exit_price']:.2f}"
         else:
-            side = {"P": "put", "C": "call"}.get(tr.get("sides"), "both")
-            strikes = (f"{tr['long_call']:g} / {tr['short_call']:g}" if side == "call" else
-                       f"{tr['long_put']:g} / {tr['short_put']:g}" if side == "put" else
-                       f"{tr['long_put']:g}/{tr['short_put']:g} - {tr['short_call']:g}/{tr['long_call']:g}")
-        ext = "expiry"
-        if tr["reason"] == "STOP_LOSS":
-            ext = "SL " + datetime.fromisoformat(tr["exit_time"]).astimezone(IST).strftime("%H:%M")
-        if tr["reason"] == "TAKE_PROFIT":
-            ext = "TP " + datetime.fromisoformat(tr["exit_time"]).astimezone(IST).strftime("%H:%M")
-        rows.append([tr["day"], _ist_hour(tr["entry_hour"]) if tr.get("entry_hour") is not None else "-",
-                     tr["underlying"], side, strikes, tr["lots"], ext, _money(-(tr.get("fees_usd") or 0), True),
-                     _money(tr["pnl_usd"], True), _money(tr.get("balance_after"))])
-    log = Table(rows, repeatRows=1, colWidths=[18 * mm, 11 * mm, 11 * mm, 10 * mm, 32 * mm, 12 * mm, 17 * mm,
-                                               17 * mm, 20 * mm, 22 * mm])
-    _style_table(log, font=6.8)
+            sell_txt, buy_txt = fmt(short, "sell"), fmt(long_, "buy")
+        fees = tr.get("fees_usd") or 0
+        rows.append([tr["day"], entry_t, f"{exit_t} {tag}", tr["underlying"], sell_txt, buy_txt, tr["lots"],
+                     _money(tr["pnl_usd"] + fees, True), _money(-fees, True), _money(tr["pnl_usd"], True),
+                     _money(tr.get("balance_after"))])
+    log = Table(rows, repeatRows=1, colWidths=[15 * mm, 9 * mm, 14 * mm, 9 * mm, 33 * mm, 30 * mm, 9 * mm,
+                                               16 * mm, 13 * mm, 16 * mm, 17 * mm])
+    _style_table(log, font=6.0)
     neg = [i for i, tr in enumerate(trades, 1) if tr["pnl_usd"] < 0]
-    log.setStyle(TableStyle([("TEXTCOLOR", (8, i), (8, i), colors.HexColor(LOSS)) for i in neg]))
+    log.setStyle(TableStyle([("TEXTCOLOR", (9, i), (9, i), colors.HexColor(LOSS)) for i in neg]))
     story.append(log)
 
     def footer(canvas, doc):
