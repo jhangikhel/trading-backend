@@ -88,6 +88,7 @@ DEFAULTS = {
     "usd_stop": None,         # close a trade when its open loss reaches this many USD (checked every 5 min)
     "max_risk_usd": None,     # size cap: a trade's maximum possible loss never above this many USD
     "max_trades_per_day": 5,  # at most this many trades open in one day (all coins together)
+    "one_per_coin": True,     # skip an entry while the same coin's earlier trade is still open
     "k_by_coin": {},          # per-coin short-strike distance, e.g. {"XAUT": 1.0}
     "w_by_coin": {"XAUT": 0.5},  # per-coin protection gap: Gold strikes are listed only ~+/-110 USD around the price
     "daily_limit_usd": None,  # daily loss limit = the higher of this USD amount ...
@@ -389,7 +390,8 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
                     skips.append({"day": d.strftime("%Y-%m-%d"), "underlying": u, "entry_hour": h, "reason": r["skip"]})
                 else:
                     trades.append(r)
-    trades = one_at_a_time(trades, skips)
+    if s.get("one_per_coin", True):
+        trades = one_at_a_time(trades, skips)
     trades = daily_loss_limit(trades, s.get("daily_loss_pct"), float(s["risk_pct"]), skips)
     trades = max_per_day(trades, s.get("max_trades_per_day"), skips)
     return _report(trades, skips, s, unders, start_capital, from_date, d1.strftime("%Y-%m-%d"))
