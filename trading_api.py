@@ -86,6 +86,10 @@ class ConfigIn(BaseModel):
     breakout_trend: bool | None = Field(None, description="Breakouts only with the 4H trend")
     breakout_break_min: float | None = Field(None, ge=0.05, le=2.0,
                                              description="How far (ATR) a close must be through the line")
+    breakout_t1_r: float | None = Field(None, ge=0.25, le=4.0, description="Breakout first target, x the risk")
+    breakout_stop_atr: float | None = Field(None, ge=0.1, le=3.0, description="Breakout stop, x ATR across the line")
+    breakout_vol_mult: float | None = Field(None, ge=0.0, le=5.0,
+                                            description="Breakout candle volume >= this x average (0 = off)")
 
 
 # ---------------- Credentials ----------------

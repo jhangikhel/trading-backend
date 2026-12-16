@@ -73,6 +73,7 @@ def levels(symbol: str = Query(...), bars: int = Query(300, ge=60, le=600),
                     "entry": setup["entry_price"], "sl": setup["sl"], "t1": setup["t1"], "t2": setup["t2"],
                     "t3": setup["t3"], "bar_time": sig["bar_time"]} if setup else None),
         "strategy": strat.label,
-        "trades": {"signals": sorted(strat.signals), "trend": strat.trend, "break_min": strat.break_min},
+        "trades": {"signals": sorted(strat.signals), "trend": strat.trend, "break_min": strat.break_min,
+                   "t1_r": strat.t1_r, "stop_atr": strat.stop_atr, "vol_mult": strat.vol_mult},
         "ts": datetime.now(timezone.utc).isoformat(),
     }

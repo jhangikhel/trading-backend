@@ -60,6 +60,9 @@ DEFAULT_CONFIG = {
     "breakout_signals": ["ma200"],
     "breakout_trend": True,
     "breakout_break_min": 0.5,
+    "breakout_t1_r": 0.75,       # first target, x the risk (65% closes there, stop -> breakeven)
+    "breakout_stop_atr": 1.0,    # stop, x ATR back across the broken line
+    "breakout_vol_mult": 1.5,    # breakout candle volume >= this x its average (0 = off)
 }
 
 MAX_LEVERAGE = 100

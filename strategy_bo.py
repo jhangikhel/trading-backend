@@ -40,9 +40,13 @@ T1_R = 2.0
 RANGE_MIN_BARS = 20
 RANGE_MAX_ATR = 8.0
 PRIORITY = {"pattern": 4, "range": 3, "trendline": 3, "level": 2, "ma200": 1}
-# Best-tested settings (14 symbols, fees, 15d / 6m / 12m): only the 200 MA,
-# only with the 4H trend, close >= 0.5 ATR through it. Everything else lost.
-BEST = {"signals": ["ma200"], "trend": True, "break_min": 0.5}
+# Default (chosen for a high win rate with a small profit; 14 symbols, fees):
+# only the 200 MA, only with the 4H trend, close >= 0.5 ATR through it on a
+# high-volume candle (>= 1.5x its average), stop 1 ATR back across the line,
+# T1 = 0.75 x the risk. Wins 62% / 69% / 66%, +0.10R per trade over 12
+# months. (T1 2R / stop 0.5 ATR / no volume made more per trade, +0.11R,
+# but won only 40%.) Everything else lost.
+BEST = {"signals": ["ma200"], "trend": True, "break_min": 0.5, "t1_r": 0.75, "stop_atr": 1.0, "vol_mult": 1.5}
 
 
 def _atr(h, l, c, n=ATR_N):
@@ -164,7 +168,7 @@ class Breakout:
     tiers = ("HIGH", "MEDIUM", "LOW/RANGE")
 
     def __init__(self, signals=None, trend=False, vol_mult=None, break_min=BREAK_MIN, stop="line", t1_r=T1_R,
-                 fade=False):
+                 fade=False, stop_atr=STOP_ATR):
         """signals: which line kinds may trade (all are drawn). Research knobs:
         trend - only with the 4H trend (close vs its EMA50); vol_mult - breakout
         candle volume >= vol_mult x its 20-candle average; break_min - how far
@@ -176,7 +180,7 @@ class Breakout:
         if unknown:
             raise ValueError(f"unknown breakout signals: {sorted(unknown)}")
         self.trend, self.vol_mult, self.break_min = trend, vol_mult, break_min
-        self.stop, self.t1_r, self.fade = stop, t1_r, fade
+        self.stop, self.t1_r, self.fade, self.stop_atr = stop, t1_r, fade, stop_atr
 
     @classmethod
     def configured(cls):
@@ -189,8 +193,12 @@ class Breakout:
         except Exception:
             cfg = {}
         signals = [s for s in (cfg.get("breakout_signals") or BEST["signals"]) if s in SIGNALS] or BEST["signals"]
+        vol = float(cfg.get("breakout_vol_mult", BEST["vol_mult"]) or 0)
         return cls(signals=signals, trend=bool(cfg.get("breakout_trend", BEST["trend"])),
-                   break_min=float(cfg.get("breakout_break_min", BEST["break_min"])))
+                   break_min=float(cfg.get("breakout_break_min", BEST["break_min"])),
+                   t1_r=float(cfg.get("breakout_t1_r", BEST["t1_r"])),
+                   stop_atr=float(cfg.get("breakout_stop_atr", BEST["stop_atr"])),
+                   vol_mult=vol or None)
 
     def summary_flags(self):
         return {"breakout_signals": [s for s in SIGNALS if s in self.signals]}
@@ -320,11 +328,14 @@ class Breakout:
         elif self.stop == "candle":
             sl = lo - 0.1 * a if buy else hi + 0.1 * a
         else:
-            sl = ln["value"] - STOP_ATR * a if buy else ln["value"] + STOP_ATR * a
+            sl = ln["value"] - self.stop_atr * a if buy else ln["value"] + self.stop_atr * a
         risk = abs(c - sl)
         if risk <= 0:
             return None, True
-        move = self.t1_r * risk if self.fade else max(self.t1_r * risk, ln["target_height"] or 0)
+        # A quick T1 (under the default 2R) is used as is; otherwise the
+        # pattern's measured move when that is further.
+        quick = self.fade or self.t1_r < T1_R
+        move = self.t1_r * risk if quick else max(self.t1_r * risk, ln["target_height"] or 0)
         t1 = c + move if buy else c - move
         t2 = t1 + risk if buy else t1 - risk
         t3 = t1 + 2 * risk if buy else t1 - 2 * risk
@@ -333,4 +344,5 @@ class Breakout:
             "bias": "BREAKOUT" if buy else "BREAKDOWN", "confluence": ln["label"],
             "confluence_tier": "HIGH" if ln["kind"] == "pattern" else "MEDIUM" if ln["kind"] in ("range", "trendline") else "LOW/RANGE",
             "setup": ln["kind"], "line": ln["label"], "line_value": ln["value"],
+            "min_t1_r": self.t1_r,          # our own T1 (may be under the usual 1.5R)
         }, False

@@ -234,7 +234,10 @@ def market_entry(setup, price):
     sl, t1 = setup["sl"], setup["t1"]
     if not ((sl < price < t1) if buy else (t1 < price < sl)):
         return None, f"price {price:g} is already past the stop {sl:g} / T1 {t1:g} - no entry."
-    t1, t2, t3, moved = enforce_min_reward("buy" if buy else "sell", price, sl, t1, setup["t2"], setup["t3"])
+    # A strategy may set its own minimum T1 (setup["min_t1_r"], e.g. the
+    # Breakout strategy's quick first target); everything else keeps 1.5R.
+    t1, t2, t3, moved = enforce_min_reward("buy" if buy else "sell", price, sl, t1, setup["t2"], setup["t3"],
+                                           **({"min_r": setup["min_t1_r"]} if setup.get("min_t1_r") else {}))
     return {**setup, "signal_level": setup["entry_price"], "entry_price": float(price),
             "t1": t1, "t2": t2, "t3": t3, "targets_moved": moved}, None
 
