@@ -1,0 +1,401 @@
+"""
+Daily Premium - same-day option credit spread: rules + backtest
+===============================================================
+Every day at ENTRY_HOUR UTC (06:00 UTC = 11:30 IST) sell ONE credit spread on
+the option that expires the same day at 12:00 UTC (17:30 IST):
+  expected move EM = at-the-money straddle price / 0.8 (what the market prices)
+  trend: perp price vs its average of the last 24 hours (5-minute closes)
+    above -> sell a PUT spread: short put = first listed strike <= spot - K x EM,
+             long put = first listed strike <= short - W x EM
+    below -> sell a CALL spread (mirrored)
+  Exit: buy it back once it costs <= (1 - TP) x the credit (TP 0.7 = 70% of the
+  credit kept), else it settles at expiry. No stop-loss: the long leg caps the
+  loss (stops on option prices lost money in every test).
+  Size: lots so that the spread's max loss = RISK % of the strategy capital
+  (per coin; BTC and ETH trade the same day).
+
+Research (research/opt0dte_*.py, research/dp_*.py; real Delta 5-minute marks
+of every expired contract, Dec 2025 - Dec 2026, tuned Dec-Jul / checked
+Aug-Dec): selling both sides (iron condor) lost money once every listed strike
+was available; the trend side alone made money in both periods for BTC and
+ETH (K 1.0, W 1.0-1.5, TP 0.7; 24 h or 72 h trend), and still with 1.5x the
+measured spreads (BTC also with 2x).
+
+Backtest fills: sell at mark - half spread, buy at mark + half spread, the
+half spread fitted to Delta's live same-day quotes (see SPREAD); Delta's
+option fee (0.01% of the underlying, capped at 3.5% of the premium) on every
+leg, in and out; expiry settles at the perp's price at 12:00 UTC. Prices are
+Delta's 5-minute MARK candles of the actual (expired) option contracts.
+
+Data is fetched from Delta on demand and cached per day under
+data_backtest/daily_premium/<U>/<YYYY-MM-DD>.pkl.
+"""
+import math
+import os
+import pickle
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import requests
+
+BASE = "https://api.india.delta.exchange/v2"
+CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_backtest", "daily_premium")
+
+UNDERLYINGS = ("BTC", "ETH")
+PERP = {"BTC": "BTCUSD", "ETH": "ETHUSD"}
+STEP = {"BTC": 200, "ETH": 10}            # finest listed strike spacing
+CONTRACT_VALUE = {"BTC": 0.001, "ETH": 0.01}
+# Half the bid/ask spread, fitted to Delta's live same-day quotes (75th
+# percentile per price band, Dec 2026): cheap wings ~0.25 USD (BTC), mid
+# premiums ~1 USD, then ~0.7% of the price. SPREAD_MULT scales it (stress tests).
+SPREAD = {"BTC": (0.25, 0.08, 1.0, 60.0, 1.5, 0.007), "ETH": (0.05, 0.08, 0.1, 3.0, 0.15, 0.008)}
+SPREAD_MULT = 1.0
+FEE_RATE, FEE_CAP = 0.0001, 0.035
+EXPIRY_HOUR = 12
+VOL_DAYS = 3
+BAR = 300
+
+DEFAULTS = {
+    "entry_hour_utc": 6,     # 11:30 IST
+    "k": 1.0,                # short strike at K x expected move
+    "w": 1.0,                # wing W x expected move beyond the short
+    "tp": 0.7,               # take profit when 70% of the credit is kept
+    "risk_pct": 5.0,         # max loss of one trade, % of the strategy capital (per coin)
+    "capital_pct": 50.0,     # share of the account the strategy uses
+    "underlyings": ["BTC", "ETH"],
+    "em_source": "straddle",  # expected move from the ATM straddle (market) or "realized" volatility
+    "max_credit_ratio": None, # skip when credit / wing width is above this (market expects a big move)
+    "max_pre_move": None,     # skip when price moved more than this x EM since 00:00 UTC
+    "sides": "trend",         # trend: only the credit spread on the side away from the trend (put spread
+                              # above the moving average, call spread below) / both: iron condor
+    "trend_hours": 24,        # moving average of the perp's 5-minute closes for "trend"
+}
+
+_sess = requests.Session()
+
+
+# ---------------------------------------------------------------- shared rules (backtest + live)
+def realized_sigma(closes):
+    """Annualized volatility of 5-minute closes (list/array, oldest first)."""
+    c = np.asarray([x for x in closes if x and x > 0], dtype=float)
+    if len(c) < 100:
+        return None
+    r = np.diff(np.log(c))
+    return float(r.std(ddof=1) * math.sqrt(365 * 288))
+
+
+def expected_move(spot, sigma, hours):
+    return spot * sigma * math.sqrt(max(hours, 0) / 8760)
+
+
+def pick_strikes(spot, em, calls, puts, k, w, step):
+    """calls / puts: sorted lists of available strikes. Returns
+    {short_call, long_call, short_put, long_put} or None if the chain is too short."""
+    sc = [x for x in calls if x >= spot + k * em]
+    sp = [x for x in puts if x <= spot - k * em]
+    if not sc or not sp:
+        return None
+    short_call, short_put = sc[0], sp[-1]
+    lc = [x for x in calls if x >= short_call + max(step, w * em)]
+    lp = [x for x in puts if x <= short_put - max(step, w * em)]
+    if not lc or not lp:
+        return None
+    return {"short_call": short_call, "long_call": lc[0], "short_put": short_put, "long_put": lp[-1]}
+
+
+def half_spread(u, px):
+    floor, rel, cap, band, mid, big = SPREAD[u]
+    h = max(floor, min(rel * px, cap)) if px < band else max(mid, big * px)
+    return h * SPREAD_MULT
+
+
+def fee(spot, premium):
+    return min(FEE_RATE * spot, FEE_CAP * max(premium, 0.0))
+
+
+def option_symbol(u, typ, strike, day):
+    return f"{typ}-{u}-{int(strike)}-{day.strftime('%d%m%y')}"
+
+
+# ---------------------------------------------------------------- data
+def _candles(sym, a, b):
+    for k in range(4):
+        try:
+            r = _sess.get(f"{BASE}/history/candles", params={"resolution": "5m", "symbol": sym, "start": a, "end": b},
+                          timeout=30)
+            r.raise_for_status()
+            rows = r.json().get("result") or []
+            return {int(x["time"]): float(x["close"]) for x in rows if x.get("close") is not None}
+        except Exception:
+            time.sleep(1 + 2 * k)
+    raise RuntimeError(f"Delta candles unavailable for {sym}")
+
+
+class Day:
+    """One UTC day's data for one underlying, fetched lazily and cached."""
+
+    def __init__(self, u, day):
+        self.u, self.day = u, day
+        self.path = os.path.join(CACHE, u, day.strftime("%Y-%m-%d") + ".pkl")
+        self.data = {"spot": None, "opts": {}}
+        if os.path.exists(self.path):
+            try:
+                with open(self.path, "rb") as f:
+                    self.data = pickle.load(f)
+            except Exception:
+                pass
+        self.dirty = False
+        self.t0 = int(day.timestamp())
+        self.texp = self.t0 + EXPIRY_HOUR * 3600
+
+    def spot(self):
+        if self.data["spot"] is None:
+            self.data["spot"] = _candles(PERP[self.u], self.t0 - VOL_DAYS * 86400, self.texp + BAR)
+            self.dirty = True
+        return self.data["spot"]
+
+    def option(self, typ, strike):
+        sym = option_symbol(self.u, typ, strike, self.day)
+        if sym not in self.data["opts"]:
+            self.data["opts"][sym] = _candles("MARK:" + sym, self.t0, self.texp + BAR) or None
+            self.dirty = True
+        return self.data["opts"][sym]
+
+    def first_listed(self, typ, start, direction, te, tries=12):
+        """First strike from `start` (on the STEP grid) moving `direction`
+        (+1 up / -1 down) whose mark exists at the entry time."""
+        step = STEP[self.u]
+        k = (math.ceil(start / step) if direction > 0 else math.floor(start / step)) * step
+        for _ in range(tries):
+            s = self.option(typ, k)
+            if s and te in s:
+                return k, s
+            k += direction * step
+        return None, None
+
+    def save(self):
+        if self.dirty:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "wb") as f:
+                pickle.dump(self.data, f)
+            os.replace(tmp, self.path)
+            self.dirty = False
+
+
+# ---------------------------------------------------------------- one day
+def simulate_day(u, day, s):
+    """Returns a trade dict (per 1 coin of the underlying) or a skip dict."""
+    d = Day(u, day)
+    try:
+        sp = d.spot()
+        te = d.t0 + int(s["entry_hour_utc"]) * 3600
+        texp = d.texp
+        if te >= texp:
+            return {"skip": "entry hour is at/after expiry"}
+        if te not in sp or (texp - BAR) not in sp:
+            return {"skip": "no perp price"}
+        spot = sp[te]
+        sigma = realized_sigma([sp[t] for t in sorted(sp) if te - VOL_DAYS * 86400 <= t < te])
+        if not sigma:
+            return {"skip": "not enough history for volatility"}
+        em_real = expected_move(spot, sigma, (texp - te) / 3600)
+        k, w, step = float(s["k"]), float(s["w"]), STEP[u]
+        atm = round(spot / step) * step
+        ac, ac_s = d.first_listed("C", atm, +1, te, tries=3)
+        ap, ap_s = d.first_listed("P", atm, -1, te, tries=3)
+        straddle = (ac_s[te] + ap_s[te]) if ac is not None and ap is not None and ac == ap else None
+        em_mkt = straddle / 0.8 if straddle else None   # E|move| = 0.8 sigma sqrt(T) S  ->  sigma sqrt(T) S
+        if s.get("em_source", "straddle") == "straddle":
+            if not em_mkt:
+                return {"skip": "no at-the-money straddle"}
+            em = em_mkt
+        else:
+            em = em_real
+        t0_px = sp.get(d.t0)
+        pre_move = abs(spot - t0_px) / em if t0_px else 0.0
+        if s.get("max_pre_move") and pre_move > float(s["max_pre_move"]):
+            return {"skip": "big move before entry"}
+        sc, sc_s = d.first_listed("C", spot + k * em, +1, te)
+        sp_, sp_s = d.first_listed("P", spot - k * em, -1, te)
+        if sc is None or sp_ is None:
+            return {"skip": "short strikes not listed"}
+        lc, lc_s = d.first_listed("C", sc + max(step, w * em), +1, te)
+        lp, lp_s = d.first_listed("P", sp_ - max(step, w * em), -1, te)
+        if lc is None or lp is None:
+            return {"skip": "wing strikes not listed"}
+        legs = [("C", sc, lc, sc_s, lc_s), ("P", sp_, lp, sp_s, lp_s)]
+        if s.get("sides", "both") == "trend":
+            th = int(s.get("trend_hours", 72))
+            hist = [sp[t] for t in sorted(sp) if te - th * 3600 <= t < te]
+            if len(hist) < th * 6:
+                return {"skip": "not enough history for the trend"}
+            up = spot > sum(hist) / len(hist)
+            legs = [l for l in legs if l[0] == ("P" if up else "C")]
+        credit = fees = 0.0
+        for typ, ks, kl, a, b in legs:
+            ps, pl = a[te], b[te]
+            credit += (ps - half_spread(u, ps)) - (pl + half_spread(u, pl))
+            fees += fee(spot, ps) + fee(spot, pl)
+        width = max(abs(kl - ks) for typ, ks, kl, a, b in legs)
+        if credit <= 0:
+            return {"skip": "no credit after the spread"}
+        if s.get("max_credit_ratio") and credit / width > float(s["max_credit_ratio"]):
+            return {"skip": "credit too rich (market expects a big move)"}
+        max_loss = width - credit + fees
+        tp = float(s["tp"] or 0)
+        exit_cost, reason, xt = None, "EXPIRY", texp
+        for t in range(te + BAR, texp, BAR):
+            cost = cfees = 0.0
+            missing = False
+            for typ, ks, kl, a, b in legs:
+                if t not in a or t not in b:
+                    missing = True
+                    break
+                ps, pl = a[t], b[t]
+                cost += (ps + half_spread(u, ps)) - max(pl - half_spread(u, pl), 0.0)
+                cfees += fee(spot, ps) + fee(spot, pl)
+            if missing:
+                continue
+            if tp and cost <= (1 - tp) * credit:
+                exit_cost, reason, xt = cost + cfees, "TAKE_PROFIT", t + BAR
+                break
+        settle = sp[texp - BAR]
+        if exit_cost is None:
+            exit_cost = sum(max(0.0, min(abs(kl - ks), (settle - ks) if typ == "C" else (ks - settle)))
+                            for typ, ks, kl, a, b in legs)
+        pnl = credit - fees - exit_cost
+        return {"underlying": u, "day": day.strftime("%Y-%m-%d"), "entry_time": _iso(te), "exit_time": _iso(xt),
+                "spot": spot, "sigma": sigma, "expected_move": em, "em_realized": em_real, "em_market": em_mkt,
+                "pre_move": pre_move, "credit_ratio": credit / width, "settle": settle,
+                "short_put": sp_, "long_put": lp, "short_call": sc, "long_call": lc,
+                "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees, "exit_cost": exit_cost, "width": width,
+                "max_loss": max_loss, "pnl": pnl, "r": pnl / max_loss, "reason": reason}
+    finally:
+        d.save()
+
+
+def _iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------- backtest
+def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None):
+    """from/to: 'YYYY-MM-DD' (UTC days, inclusive). Returns the report dict.
+    start_capital = the strategy's capital (already the account share)."""
+    s = {**DEFAULTS, **(settings or {})}
+    unders = [u for u in s["underlyings"] if u in UNDERLYINGS] or list(UNDERLYINGS)
+    d0 = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    d1 = datetime.strptime(to_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    last_full = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    if datetime.now(timezone.utc).hour < EXPIRY_HOUR + 1:
+        last_full -= timedelta(days=1)   # today's expiry has not settled yet
+    d1 = min(d1, last_full)
+    days = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
+    jobs = [(u, d) for d in days for u in unders]
+    results, done = {}, 0
+    lock = threading.Lock()
+
+    def one(job):
+        nonlocal done
+        u, d = job
+        try:
+            r = simulate_day(u, d, s)
+        except Exception as e:
+            r = {"skip": f"data error: {e}"}
+        with lock:
+            done += 1
+            if progress:
+                progress(done, len(jobs))
+        return job, r
+
+    with ThreadPoolExecutor(4) as ex:
+        for job, r in ex.map(one, jobs):
+            results[job] = r
+
+    trades, skips = [], []
+    for d in days:
+        for u in unders:
+            r = results[(u, d)]
+            if "skip" in r:
+                skips.append({"day": d.strftime("%Y-%m-%d"), "underlying": u, "reason": r["skip"]})
+            else:
+                trades.append(r)
+    return _report(trades, skips, s, unders, start_capital, from_date, d1.strftime("%Y-%m-%d"))
+
+
+def _report(trades, skips, s, unders, start_capital, from_date, to_date):
+    """Sizes every condor (lots: max loss <= risk% of current capital),
+    compounds, and summarizes."""
+    equity = float(start_capital)
+    peak, max_dd = equity, 0.0
+    risk = float(s["risk_pct"]) / 100.0
+    curve = [{"time": from_date + "T00:00:00+00:00", "equity": round(equity, 2)}]
+    month = {}
+    out = []
+    # both underlyings trade at the same time: size each from the same capital
+    by_day = {}
+    for t in trades:
+        by_day.setdefault(t["day"], []).append(t)
+    for day in sorted(by_day):
+        start_eq, day_pnl = equity, 0.0
+        for t in by_day[day]:
+            cv = CONTRACT_VALUE[t["underlying"]]
+            per_lot_loss = t["max_loss"] * cv
+            lots = int((start_eq * risk) // per_lot_loss) if per_lot_loss > 0 else 0
+            pnl = t["pnl"] * cv * lots
+            day_pnl += pnl
+            out.append({**t, "lots": lots, "max_loss_usd": per_lot_loss * lots, "equity_before": start_eq,
+                        "credit_usd": t["credit"] * cv * lots, "pnl_usd": pnl,
+                        "win": pnl > 0 if lots else t["pnl"] > 0})
+        equity += day_pnl
+        peak = max(peak, equity)
+        max_dd = max(max_dd, (peak - equity) / peak if peak > 0 else 0)
+        curve.append({"time": day + "T12:00:00+00:00", "equity": round(equity, 2)})
+        m = month.setdefault(day[:7], {"month": day[:7], "start": start_eq, "trades": 0, "wins": 0, "pnl": 0.0})
+        m["trades"] += len(by_day[day])
+        m["wins"] += sum(1 for t in by_day[day] if t["pnl"] > 0)
+        m["pnl"] += day_pnl
+    months = []
+    for k in sorted(month):
+        m = month[k]
+        months.append({"month": k, "trades": m["trades"], "wins": m["wins"],
+                       "win_rate": round(100 * m["wins"] / m["trades"], 1) if m["trades"] else None,
+                       "pnl": round(m["pnl"], 2), "return_pct": round(100 * m["pnl"] / m["start"], 2) if m["start"] else None})
+    r = np.array([t["r"] for t in out]) if out else np.array([])
+    gains, losses = r[r > 0].sum() if len(r) else 0, -r[r < 0].sum() if len(r) else 0
+    per_u = {}
+    for u in unders:
+        tu = [t for t in out if t["underlying"] == u]
+        if tu:
+            ru = np.array([t["r"] for t in tu])
+            per_u[u] = {"trades": len(tu), "win_rate": round(100 * float((ru > 0).mean()), 1),
+                        "profit_factor": round(float(ru[ru > 0].sum() / -ru[ru < 0].sum()), 2) if (ru < 0).any() else None,
+                        "pnl": round(sum(t["pnl_usd"] for t in tu), 2),
+                        "take_profit": sum(1 for t in tu if t["reason"] == "TAKE_PROFIT")}
+    mret = [m["return_pct"] for m in months if m["return_pct"] is not None]
+    summary = {
+        "from_date": from_date, "to_date": to_date, "start_capital": round(start_capital, 2),
+        "end_capital": round(equity, 2), "total_return_pct": round(100 * (equity / start_capital - 1), 2) if start_capital else None,
+        "trades": len(out), "wins": int((r > 0).sum()) if len(r) else 0,
+        "win_rate": round(100 * float((r > 0).mean()), 1) if len(r) else None,
+        "profit_factor": round(float(gains / losses), 2) if losses else None,
+        "max_drawdown_pct": round(100 * max_dd, 2),
+        "avg_month_pct": round(float(np.mean(mret)), 2) if mret else None,
+        "worst_month_pct": round(min(mret), 2) if mret else None,
+        "best_month_pct": round(max(mret), 2) if mret else None,
+        "losing_months": sum(1 for x in mret if x < 0), "months": len(mret),
+        "take_profit_exits": sum(1 for t in out if t["reason"] == "TAKE_PROFIT"),
+        "expiry_exits": sum(1 for t in out if t["reason"] == "EXPIRY"),
+        "worst_trade_pct": round(100 * min((t["pnl_usd"] / t["equity_before"] for t in out if t["equity_before"] > 0), default=0), 2),
+        "skipped_days": len(skips),
+    }
+    return {"summary": summary, "settings": s, "by_underlying": per_u, "months": months,
+            "equity_curve": curve, "trades": [_round(t) for t in out], "skipped": skips}
+
+
+def _round(t):
+    return {k: (round(v, 6) if isinstance(v, float) else v) for k, v in t.items()}

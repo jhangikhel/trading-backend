@@ -601,6 +601,39 @@ backtest_equity_points = Table(
 )
 
 
+# Daily Premium (daily_premium.py): same-day option iron condors on BTC/ETH.
+dp_settings = Table(
+    "dp_settings", metadata,
+    Column("id", Integer, primary_key=True),                 # always 1
+    Column("settings", JSONText, nullable=False),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+)
+
+dp_trades = Table(
+    "dp_trades", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("underlying", String(8), nullable=False),          # BTC / ETH
+    Column("trade_day", String(10), nullable=False),          # UTC date (expiry day)
+    Column("mode", String(10), nullable=False),               # paper / live
+    Column("status", String(12), nullable=False),             # open / take_profit / expired / closed / failed / skipped
+    Column("expiry", UtcDateTime, nullable=True),
+    Column("lots", Integer, nullable=True),
+    Column("spot", Money, nullable=True),
+    Column("expected_move", Money, nullable=True),
+    Column("legs", JSONText, nullable=True),                  # [{leg, symbol, strike, action, price, position_id}]
+    Column("credit", Money, nullable=True),                   # per 1 coin, after the spread (fill prices)
+    Column("max_loss_usd", Money, nullable=True),
+    Column("max_profit_usd", Money, nullable=True),
+    Column("fees_usd", Money, nullable=True),
+    Column("pnl_usd", Money, nullable=True),
+    Column("note", Text, nullable=True),
+    Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("closed_at", UtcDateTime, nullable=True),
+    Index("ix_dp_trades_day", "underlying", "trade_day", "mode"),
+    Index("ix_dp_trades_status", "status"),
+)
+
+
 # ---------------------------------------------------------------- engine
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 _engine = None

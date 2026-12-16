@@ -67,6 +67,38 @@ CREATE INDEX ix_decisions_symbol ON decisions (symbol);
 CREATE INDEX ix_decisions_symbol_bar ON decisions (symbol, bar_time);
 CREATE INDEX ix_decisions_ts ON decisions (ts);
 
+CREATE TABLE IF NOT EXISTS dp_settings (
+	id INTEGER NOT NULL AUTO_INCREMENT, 
+	settings LONGTEXT NOT NULL, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS dp_trades (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	underlying VARCHAR(8) NOT NULL, 
+	trade_day VARCHAR(10) NOT NULL, 
+	mode VARCHAR(10) NOT NULL, 
+	status VARCHAR(12) NOT NULL, 
+	expiry DATETIME(6), 
+	lots INTEGER, 
+	spot FLOAT(53), 
+	expected_move FLOAT(53), 
+	legs LONGTEXT, 
+	credit FLOAT(53), 
+	max_loss_usd FLOAT(53), 
+	max_profit_usd FLOAT(53), 
+	fees_usd FLOAT(53), 
+	pnl_usd FLOAT(53), 
+	note TEXT, 
+	opened_at DATETIME(6) NOT NULL, 
+	closed_at DATETIME(6), 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_dp_trades_day ON dp_trades (underlying, trade_day, mode);
+CREATE INDEX ix_dp_trades_status ON dp_trades (status);
+
 CREATE TABLE IF NOT EXISTS iron_condors (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	batch_id VARCHAR(32) NOT NULL, 

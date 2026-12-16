@@ -1,0 +1,164 @@
+"""
+Daily Premium endpoints (daily_premium.py / daily_premium_bt.py)
+
+  GET  /daily-premium/status                 settings, next entry, live stats
+  PUT  /daily-premium/settings               change settings (body: fields + phrase for live)
+  GET  /daily-premium/preview?underlying=BTC today's condor at live prices (no order)
+  GET  /daily-premium/trades                 the strategy's trades (newest first)
+  POST /daily-premium/trades/{id}/close      buy the condor back now (body: confirm)
+  POST /daily-premium/backtest               start a backtest job -> {job_id}
+  GET  /daily-premium/backtest/{job_id}      progress, then the report
+"""
+import threading
+import traceback
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from typing import List, Optional
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+import app_logger
+import daily_premium as dp
+import daily_premium_bt as bt
+
+router = APIRouter(prefix="/daily-premium", tags=["daily premium"])
+MAX_BACKTEST_DAYS = 400
+_jobs = {}
+_jobs_lock = threading.Lock()
+
+
+class SettingsIn(BaseModel):
+    enabled: Optional[bool] = None
+    mode: Optional[str] = None
+    underlyings: Optional[List[str]] = None
+    entry_hour_utc: Optional[int] = None
+    k: Optional[float] = None
+    w: Optional[float] = None
+    tp: Optional[float] = None
+    risk_pct: Optional[float] = None
+    capital_pct: Optional[float] = None
+    max_lots: Optional[int] = None
+    em_source: Optional[str] = None
+    max_credit_ratio: Optional[float] = None
+    max_pre_move: Optional[float] = None
+    sides: Optional[str] = None
+    trend_hours: Optional[int] = None
+    phrase: Optional[str] = None
+
+
+class CloseIn(BaseModel):
+    confirm: bool = False
+
+
+class BacktestIn(BaseModel):
+    from_date: date
+    to_date: date
+    start_capital: Optional[float] = Field(None, gt=0)
+    underlyings: Optional[List[str]] = None
+    entry_hour_utc: Optional[int] = Field(None, ge=0, le=10)
+    k: Optional[float] = Field(None, ge=0.25, le=3)
+    w: Optional[float] = Field(None, ge=0.25, le=4)
+    tp: Optional[float] = Field(None, ge=0, le=0.95)
+    risk_pct: Optional[float] = Field(None, ge=0.5, le=50)
+    em_source: Optional[str] = None
+    max_credit_ratio: Optional[float] = None
+    sides: Optional[str] = None
+    trend_hours: Optional[int] = Field(None, ge=2, le=66)
+
+
+@router.get("/status", summary="Daily Premium settings, next entry and results so far")
+def get_status():
+    return dp.status()
+
+
+@router.put("/settings", summary="Change Daily Premium settings (switching live on needs the phrase)")
+def put_settings(body: SettingsIn):
+    data = body.model_dump(exclude_unset=True)
+    phrase = data.pop("phrase", None)
+    try:
+        return dp.save_settings(data, phrase)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/preview", summary="Today's iron condor at live prices (no order is placed)")
+def preview(underlying: str = Query("BTC")):
+    u = underlying.upper()
+    if u not in bt.UNDERLYINGS:
+        raise HTTPException(400, f"underlying must be one of {list(bt.UNDERLYINGS)}")
+    try:
+        return dp.plan(u)
+    except Exception as e:
+        raise HTTPException(502, f"Could not price today's condor: {e}")
+
+
+@router.get("/trades", summary="Daily Premium trades, newest first")
+def get_trades(limit: int = Query(200, ge=1, le=2000)):
+    return dp.trades(limit)
+
+
+@router.post("/trades/{trade_id}/close", summary="Buy an open Daily Premium condor back now")
+def close(trade_id: int, body: CloseIn):
+    if not body.confirm:
+        raise HTTPException(400, "Confirm the close first (confirm=true).")
+    try:
+        return dp.close_trade(trade_id, "manual close")
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+def _run_job(job_id, body, settings, capital):
+    def progress(done, total):
+        with _jobs_lock:
+            _jobs[job_id].update(done=done, total=total)
+    try:
+        rep = bt.run_backtest(body.from_date.isoformat(), body.to_date.isoformat(), settings, capital, progress)
+        with _jobs_lock:
+            _jobs[job_id].update(status="done", report=rep)
+    except Exception as e:
+        app_logger.log_error("daily_premium", f"Daily Premium backtest failed: {e}", {"traceback": traceback.format_exc()})
+        with _jobs_lock:
+            _jobs[job_id].update(status="error", error=str(e))
+
+
+@router.post("/backtest", summary="Start a Daily Premium backtest (runs in the background)")
+def start_backtest(body: BacktestIn):
+    if body.to_date < body.from_date:
+        raise HTTPException(400, "to_date must not be before from_date.")
+    if body.to_date > datetime.now(timezone.utc).date():
+        raise HTTPException(400, "to_date cannot be in the future.")
+    if (body.to_date - body.from_date).days > MAX_BACKTEST_DAYS:
+        raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")
+    if body.from_date < date(2025, 1, 1):
+        raise HTTPException(400, "Option history starts in 2025.")
+    s = dp.get_settings()
+    over = body.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "start_capital"})
+    settings = {k: s[k] for k in bt.DEFAULTS if k in s}
+    settings.update({k: v for k, v in over.items() if v is not None or k == "max_credit_ratio"})
+    if body.start_capital:
+        capital = body.start_capital
+    else:
+        eq, _ = dp.account_equity("paper")
+        capital = (eq or 1000.0) * float(settings.get("capital_pct", 50)) / 100
+    job_id = uuid.uuid4().hex[:12]
+    with _jobs_lock:
+        for k in [k for k, j in _jobs.items() if j["started"] < datetime.now(timezone.utc) - timedelta(hours=6)]:
+            _jobs.pop(k, None)
+        _jobs[job_id] = {"status": "running", "done": 0, "total": 0, "started": datetime.now(timezone.utc),
+                         "settings": settings, "start_capital": capital}
+    threading.Thread(target=_run_job, args=(job_id, body, settings, capital), daemon=True).start()
+    return {"job_id": job_id}
+
+
+@router.get("/backtest/{job_id}", summary="Backtest progress, then the report")
+def get_backtest(job_id: str):
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+        if j is None:
+            raise HTTPException(404, "Unknown or expired backtest job.")
+        return {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in j.items()}

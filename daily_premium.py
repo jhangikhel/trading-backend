@@ -1,0 +1,468 @@
+"""
+Daily Premium - live/paper trading of the same-day option credit spread
+=======================================================================
+Rules and backtest: daily_premium_bt.py (strike selection is the same
+function in both). This module runs inside the price-monitor loop (api.py
+adds monitor_pass to price_triggers.EXTRA_PASSES), so it works whenever the
+API is up - independent of the futures strategy scheduler.
+
+Each pass (at most every CHECK_SECONDS):
+  1. Bookkeeping: a trade whose leg positions are all closed/expired is
+     finished; its P&L = the legs' realized P&L - fees.
+  2. Take profit: when buying the spread back (ask of the short - bid of the
+     longs) costs <= (1 - TP) x the credit received, the shorts are bought
+     back first, then the longs sold.
+  3. Entry: if enabled, between ENTRY_HOUR:00 and ENTRY_HOUR:ENTRY_WINDOW_MIN
+     UTC, one credit spread per underlying per day (the side away from the
+     24-hour trend; or a full iron condor with sides=both) on the option
+     expiring at 12:00 UTC the same day. Lots: max loss <= risk_pct of the strategy capital
+     (capital_pct of the account equity), capped by max_lots and the risk
+     config's max_option_contracts. Longs (protection) are bought first,
+     then the shorts sold; if any leg fails every filled leg is undone.
+Expired legs are settled by options_trading.settle_expired (same loop).
+
+The strategy has its OWN mode (paper / live), independent of the futures
+account mode. Live needs the phrase "SELL OPTIONS" when switched on.
+"""
+import math
+import threading
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import select
+
+import app_logger
+import credential_store as cs
+import daily_premium_bt as bt
+import db
+import options_market as om
+import options_trading as ot
+import risk_manager as rm
+from db import dp_settings, dp_trades, option_positions
+from delta_broker import DeltaBroker
+
+CHECK_SECONDS = 15
+ENTRY_WINDOW_MIN = 30
+SOURCE = "daily_premium"
+LIVE_PHRASE = "SELL OPTIONS"
+
+SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 50}
+LIMITS = {"entry_hour_utc": (0, 10), "k": (0.25, 3.0), "w": (0.25, 4.0), "tp": (0.0, 0.95),
+          "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000)}
+
+_lock = threading.Lock()
+_last = {"at": 0.0, "error": None, "checked_at": None}
+
+
+# ---------------------------------------------------------------- settings
+def get_settings():
+    with db.begin() as conn:
+        row = conn.execute(select(dp_settings.c.settings).where(dp_settings.c.id == 1)).first()
+    s = dict(SETTING_DEFAULTS)
+    if row and isinstance(row.settings, dict):
+        s.update({k: v for k, v in row.settings.items() if k in SETTING_DEFAULTS})
+    return s
+
+
+def save_settings(updates, phrase=None):
+    cur = get_settings()
+    new = dict(cur)
+    for k, v in (updates or {}).items():
+        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move"):
+            continue
+        if k in LIMITS:
+            lo, hi = LIMITS[k]
+            v = float(v)
+            if not lo <= v <= hi:
+                raise ValueError(f"{k} must be between {lo} and {hi}")
+            v = int(v) if k in ("entry_hour_utc", "max_lots", "trend_hours") else v
+        elif k == "mode":
+            if v not in ("paper", "live"):
+                raise ValueError("mode must be paper or live")
+        elif k == "underlyings":
+            v = [u for u in v if u in bt.UNDERLYINGS]
+            if not v:
+                raise ValueError("choose at least one of BTC, ETH")
+        elif k == "sides":
+            if v not in ("trend", "both"):
+                raise ValueError("sides must be trend or both")
+        elif k == "em_source":
+            if v not in ("straddle", "realized"):
+                raise ValueError("em_source must be straddle or realized")
+        elif k in ("max_credit_ratio", "max_pre_move"):
+            if v in (None, "", 0):
+                v = None
+            else:
+                v = float(v)
+                if v <= 0:
+                    raise ValueError(f"{k} must be positive (or empty for off)")
+        elif k == "enabled":
+            v = bool(v)
+        new[k] = v
+    going_live = new["mode"] == "live" and new["enabled"] and not (cur["mode"] == "live" and cur["enabled"])
+    if going_live:
+        if (phrase or "").strip().upper() != LIVE_PHRASE:
+            raise PermissionError(f"Live trading sells real options. Type '{LIVE_PHRASE}' to confirm.")
+        if not cs.load_credentials():
+            raise ValueError("No exchange API key saved - add it on the Exchange settings page first.")
+    with db.begin() as conn:
+        done = conn.execute(dp_settings.update().where(dp_settings.c.id == 1)
+                            .values(settings=new, updated_at=db.now_utc())).rowcount
+        if not done:
+            conn.execute(dp_settings.insert().values(id=1, settings=new, updated_at=db.now_utc()))
+    changed = {k: new[k] for k in new if new[k] != cur.get(k)}
+    if changed:
+        rm.log_decision("OPTIONS", "DAILY_PREMIUM_SETTINGS", f"Daily Premium settings changed: {changed}", changed,
+                        strategy="daily_premium")
+    return new
+
+
+# ---------------------------------------------------------------- equity
+def account_equity(mode):
+    cfg = rm.get_config()
+    if mode == "paper":
+        return float(cfg["paper_starting_equity"]) + rm.total_paper_pnl(), "paper"
+    creds = cs.load_credentials()
+    if not creds:
+        return None, "no API key"
+    try:
+        broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+        for b in broker.get_balances():
+            if b.get("asset_symbol") in ("USD", "USDT"):
+                return float(b.get("available_balance") or b.get("balance") or 0), "live"
+        return None, "no USD balance"
+    except Exception as e:
+        return None, f"balance error: {e}"
+
+
+# ---------------------------------------------------------------- planning
+def _today_expiry(u, now=None):
+    now = now or datetime.now(timezone.utc)
+    exp = now.replace(hour=bt.EXPIRY_HOUR, minute=0, second=0, microsecond=0)
+    for e in om.expiries(u):
+        t = datetime.fromisoformat(e["expiry"].replace("Z", "+00:00"))
+        if t == exp:
+            return e["expiry"], t
+    return None, exp
+
+
+def _recent_closes(u, hours=bt.VOL_DAYS * 24):
+    end = int(time.time())
+    rows = bt._candles(bt.PERP[u], end - hours * 3600, end)
+    return [rows[t] for t in sorted(rows)]
+
+
+def plan(u, s=None, mode=None):
+    """Today's condor at live prices (no orders). Returns a dict with
+    `ok`, legs, credit, lots and the reasons when it can't trade."""
+    s = s or get_settings()
+    mode = mode or s["mode"]
+    out = {"underlying": u, "ok": False, "problems": [], "mode": mode}
+    expiry, exp_t = _today_expiry(u)
+    out["expiry"] = expiry or exp_t.isoformat()
+    if not expiry:
+        out["problems"].append("No option expiring today at 12:00 UTC is listed.")
+        return out
+    hours = (exp_t - datetime.now(timezone.utc)).total_seconds() / 3600
+    out["hours_to_expiry"] = round(hours, 2)
+    if hours < 0.75:
+        out["problems"].append("Less than 45 minutes to expiry.")
+        return out
+    ch = om.chain(u, expiry)
+    spot = ch.get("spot")
+    out["spot"] = spot
+    calls = {r["strike"]: r["call"] for r in ch["rows"] if r.get("call") and r["call"].get("bid") and r["call"].get("ask")}
+    puts = {r["strike"]: r["put"] for r in ch["rows"] if r.get("put") and r["put"].get("bid") and r["put"].get("ask")}
+    closes = _recent_closes(u)
+    sigma = bt.realized_sigma(closes)
+    em_real = bt.expected_move(spot, sigma, hours) if sigma else None
+    atm = min((k for k in calls if k in puts), key=lambda k: abs(k - spot), default=None)
+    em_mkt = ((calls[atm]["mark"] or 0) + (puts[atm]["mark"] or 0)) / 0.8 if atm is not None else None
+    em = em_mkt if s.get("em_source", "straddle") == "straddle" else em_real
+    out.update(sigma=sigma, expected_move=em, em_market=em_mkt, em_realized=em_real)
+    if not em:
+        out["problems"].append("Can't measure the expected move (no at-the-money quotes / no price history).")
+        return out
+    k = bt.pick_strikes(spot, em, sorted(calls), sorted(puts), float(s["k"]), float(s["w"]), bt.STEP[u])
+    if not k:
+        out["problems"].append("The option chain doesn't reach the needed strikes.")
+        return out
+    legs = [("long_put", puts[k["long_put"]], "buy", k["long_put"]), ("long_call", calls[k["long_call"]], "buy", k["long_call"]),
+            ("short_put", puts[k["short_put"]], "sell", k["short_put"]), ("short_call", calls[k["short_call"]], "sell", k["short_call"])]
+    widths = {"put": k["short_put"] - k["long_put"], "call": k["long_call"] - k["short_call"]}
+    if s.get("sides", "trend") == "trend":
+        n = int(s.get("trend_hours", 24)) * 12
+        if len(closes) < n:
+            out["problems"].append("Not enough price history for the trend.")
+            return out
+        avg = sum(closes[-n:]) / n
+        side = "put" if spot > avg else "call"
+        out.update(trend="up" if side == "put" else "down", trend_average=avg, side=side)
+        legs = [l for l in legs if l[0].endswith(side)]
+        widths = {side: widths[side]}
+    else:
+        out["side"] = "both"
+    credit = sum(q["bid"] if a == "sell" else -q["ask"] for _, q, a, _ in legs)
+    width = max(widths.values())
+    cv = bt.CONTRACT_VALUE[u]
+    fees = sum(bt.fee(spot, q["bid"] if a == "sell" else q["ask"]) for _, q, a, _ in legs)
+    out["legs"] = [{"leg": n, "symbol": q["symbol"], "strike": st, "action": a, "bid": q["bid"], "ask": q["ask"],
+                    "mark": q.get("mark")} for n, q, a, st in legs]
+    out.update(credit=credit, width=width, credit_ratio=credit / width if width else None,
+               pre_move=None, fees_per_lot=fees * cv)
+    if credit <= 0:
+        out["problems"].append("No net credit at the current bid/ask.")
+        return out
+    if s.get("max_credit_ratio") and credit / width > float(s["max_credit_ratio"]):
+        out["problems"].append("Credit too rich: the market expects a big move today - skipped.")
+        return out
+    equity, source = account_equity(mode)
+    out.update(equity=equity, equity_source=source)
+    if equity is None:
+        out["problems"].append(f"Account equity unavailable ({source}).")
+        return out
+    capital = equity * float(s["capital_pct"]) / 100
+    per_lot = (width - credit) * cv + fees * cv
+    lots = int(capital * float(s["risk_pct"]) / 100 // per_lot) if per_lot > 0 else 0
+    cap = min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
+    out.update(capital=capital, max_loss_per_lot=per_lot, lots_by_risk=lots, lots_cap=cap)
+    lots = min(lots, cap)
+    out["lots"] = lots
+    if lots < 1:
+        out["problems"].append(f"One lot risks {per_lot:.2f} USD - more than {s['risk_pct']}% of the strategy capital "
+                               f"({capital:.2f} USD).")
+        return out
+    out.update(max_profit_usd=credit * cv * lots, max_loss_usd=per_lot * lots, ok=True)
+    return out
+
+
+# ---------------------------------------------------------------- orders
+def _insert_trade(u, day, mode, status, p, note=None):
+    with db.begin() as conn:
+        r = conn.execute(dp_trades.insert().values(
+            underlying=u, trade_day=day, mode=mode, status=status,
+            expiry=datetime.fromisoformat(p["expiry"].replace("Z", "+00:00")) if p.get("expiry") else None,
+            lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
+            legs=p.get("legs"), credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
+            max_profit_usd=p.get("max_profit_usd"), note=note, opened_at=db.now_utc()))
+        return r.inserted_primary_key[0]
+
+
+def _update_trade(tid, **values):
+    with db.begin() as conn:
+        conn.execute(dp_trades.update().where(dp_trades.c.id == tid).values(**values))
+
+
+def open_today(u, s=None):
+    s = s or get_settings()
+    mode, day = s["mode"], datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    p = plan(u, s, mode)
+    if not p["ok"]:
+        text = f"Daily Premium {u} {day}: no trade - " + "; ".join(p["problems"])
+        _insert_trade(u, day, mode, "skipped", p, note="; ".join(p["problems"]))
+        rm.log_decision(u, "DAILY_PREMIUM_SKIP", text, {"plan": _brief(p)}, strategy="daily_premium")
+        return {"ok": False, "message": text, "plan": p}
+    tid = _insert_trade(u, day, mode, "opening", p)
+    filled, failure = [], None
+    for leg in p["legs"]:   # longs first: a short is never held uncovered
+        try:
+            r = ot.place_order(leg["symbol"], leg["action"], p["lots"], source=SOURCE, mode=mode,
+                               note=f"Daily Premium {u} {leg['leg']}", skip_confirmation=True, slippage_pct=10)
+        except ot.OptionsError as e:
+            failure = f"{leg['leg']} {leg['symbol']}: {e}"
+            break
+        f = r.get("fill")
+        got = int((f or {}).get("contracts") or 0)
+        if got:
+            filled.append({**leg, "contracts": got, "price": f.get("price"),
+                           "position_id": (r.get("position") or {}).get("id")})
+        if got < p["lots"]:
+            failure = f"{leg['leg']} {leg['symbol']}: {got} of {p['lots']} filled"
+            break
+    if failure is None:
+        credit = sum(l["price"] if l["action"] == "sell" else -l["price"] for l in filled)
+        cv = bt.CONTRACT_VALUE[u]
+        _update_trade(tid, status="open", legs=filled, credit=credit, max_profit_usd=credit * cv * p["lots"],
+                      max_loss_usd=(p["width"] - credit) * cv * p["lots"])
+        legs_txt = ", ".join(f"{l['action']} {l['strike']:g}{'P' if 'put' in l['leg'] else 'C'}" for l in p["legs"])
+        text = (f"{mode.upper()} Daily Premium {u} x{p['lots']} ({p.get('side')} spread): {legs_txt} "
+                f"(expires {p['expiry']}) - credit {credit * cv * p['lots']:.2f} USD, "
+                f"max loss {(p['width'] - credit) * cv * p['lots']:.2f} USD")
+        rm.log_decision(u, "DAILY_PREMIUM_OPENED", text, {"trade_id": tid, "plan": _brief(p)}, strategy="daily_premium")
+        app_logger.log_info("daily_premium", text)
+        return {"ok": True, "message": text, "trade_id": tid}
+    undone, errs = _close_legs(list(reversed(filled)), mode, why="undo")
+    text = (f"Daily Premium {u} not opened - {failure}. Undid {len(undone)} leg(s)."
+            + (f" COULD NOT UNDO: {'; '.join(errs)} - close these on the Options page." if errs else ""))
+    _update_trade(tid, status="failed", legs=filled, note=text, closed_at=db.now_utc())
+    rm.log_decision(u, "DAILY_PREMIUM_FAILED", text, {"trade_id": tid}, strategy="daily_premium")
+    (app_logger.log_error if errs else app_logger.log_warning)("daily_premium", text)
+    return {"ok": False, "message": text}
+
+
+def _close_legs(legs, mode, why):
+    done, errs = [], []
+    for leg in legs:
+        back = "sell" if leg["action"] == "buy" else "buy"
+        n = int(leg.get("contracts") or 0)
+        if n <= 0:
+            continue
+        try:
+            r = ot.place_order(leg["symbol"], back, n, source=SOURCE, mode=mode, skip_confirmation=True,
+                               note=f"Daily Premium {why} {leg['leg']}", slippage_pct=20)
+            if (r.get("fill") or {}).get("contracts"):
+                done.append(leg["symbol"])
+            else:
+                errs.append(f"{leg['symbol']}: {r.get('message')}")
+        except ot.OptionsError as e:
+            errs.append(f"{leg['symbol']}: {e}")
+    return done, errs
+
+
+def _brief(p):
+    keys = ("underlying", "expiry", "spot", "expected_move", "credit", "width", "lots", "capital",
+            "max_profit_usd", "max_loss_usd", "problems")
+    return {k: p.get(k) for k in keys}
+
+
+def _leg_positions(t):
+    ids = [l.get("position_id") for l in (t.legs or []) if l.get("position_id")]
+    if not ids:
+        return []
+    with db.begin() as conn:
+        return conn.execute(select(option_positions).where(option_positions.c.id.in_(ids))).all()
+
+
+def close_trade(tid, why="manual"):
+    with db.begin() as conn:
+        t = conn.execute(select(dp_trades).where(dp_trades.c.id == tid)).first()
+    if t is None:
+        raise LookupError(f"Daily Premium trade #{tid} not found")
+    if t.status != "open":
+        raise ValueError(f"Trade #{tid} is {t.status}")
+    pos = {p.id: p for p in _leg_positions(t)}
+    legs = []
+    # shorts first (buy back), then longs
+    for l in sorted(t.legs or [], key=lambda l: 0 if l["action"] == "sell" else 1):
+        p = pos.get(l.get("position_id"))
+        if p is not None and p.status == "open" and p.contracts > 0:
+            legs.append({**l, "contracts": p.contracts})
+    done, errs = _close_legs(legs, t.mode, why)
+    text = f"Daily Premium {t.underlying} #{tid} {why}: closed {len(done)} leg(s)" + (f"; errors: {'; '.join(errs)}" if errs else "")
+    rm.log_decision(t.underlying, "DAILY_PREMIUM_CLOSE", text, {"trade_id": tid, "why": why}, strategy="daily_premium")
+    _finish_if_done(tid, "take_profit" if why == "take profit" else "closed")
+    return {"ok": not errs, "message": text}
+
+
+def _finish_if_done(tid, status_if_closed="closed"):
+    with db.begin() as conn:
+        t = conn.execute(select(dp_trades).where(dp_trades.c.id == tid)).first()
+    if t is None or t.status != "open":
+        return
+    ps = _leg_positions(t)
+    if not ps or any(p.status == "open" and p.contracts > 0 for p in ps):
+        return
+    pnl = sum((p.realized_pnl or 0) - (p.fees or 0) for p in ps)
+    fees = sum(p.fees or 0 for p in ps)
+    status = "expired" if all(p.status == "expired" for p in ps) else status_if_closed
+    _update_trade(tid, status=status, pnl_usd=pnl, fees_usd=fees, closed_at=db.now_utc())
+    rm.log_decision(t.underlying, "DAILY_PREMIUM_DONE", f"Daily Premium {t.underlying} #{tid} {status}: P&L {pnl:.2f} USD",
+                    {"trade_id": tid, "pnl": pnl}, strategy="daily_premium")
+
+
+def _cost_to_close(t):
+    q = om.tickers(t.underlying)
+    cost = 0.0
+    for l in t.legs or []:
+        x = q.get(l["symbol"]) or {}
+        if l["action"] == "sell":
+            if not x.get("ask"):
+                return None
+            cost += x["ask"]
+        else:
+            cost -= x.get("bid") or 0.0
+    return cost
+
+
+# ---------------------------------------------------------------- loop
+def monitor_pass(prices_for=None):
+    if time.time() - _last["at"] < CHECK_SECONDS or not _lock.acquire(blocking=False):
+        return
+    try:
+        _last["at"] = time.time()
+        _pass()
+        _last.update(error=None, checked_at=datetime.now(timezone.utc).isoformat())
+    except Exception as e:
+        _last["error"] = str(e)
+        app_logger.log_error("daily_premium", f"Daily Premium pass failed: {e}", {"traceback": traceback.format_exc()})
+    finally:
+        _lock.release()
+
+
+def _pass():
+    with db.begin() as conn:
+        open_rows = conn.execute(select(dp_trades).where(dp_trades.c.status == "open")).all()
+    s = get_settings()
+    for t in open_rows:
+        _finish_if_done(t.id)
+    with db.begin() as conn:
+        open_rows = conn.execute(select(dp_trades).where(dp_trades.c.status == "open")).all()
+    for t in open_rows:
+        if t.expiry and t.expiry <= datetime.now(timezone.utc) + timedelta(minutes=2):
+            continue  # settles at expiry
+        cost = _cost_to_close(t)
+        tp = float(s.get("tp") or 0)
+        if tp and cost is not None and t.credit and cost <= (1 - tp) * t.credit:
+            close_trade(t.id, "take profit")
+    if not s["enabled"]:
+        return
+    now = datetime.now(timezone.utc)
+    start = now.replace(hour=int(s["entry_hour_utc"]), minute=0, second=0, microsecond=0)
+    if not start <= now < start + timedelta(minutes=ENTRY_WINDOW_MIN):
+        return
+    day = now.strftime("%Y-%m-%d")
+    for u in s["underlyings"]:
+        with db.begin() as conn:
+            seen = conn.execute(select(dp_trades.c.id).where(dp_trades.c.underlying == u, dp_trades.c.trade_day == day,
+                                                             dp_trades.c.mode == s["mode"])).first()
+        if seen is None:
+            open_today(u, s)
+
+
+def recover_interrupted():
+    with db.begin() as conn:
+        conn.execute(dp_trades.update().where(dp_trades.c.status == "opening").values(
+            status="failed", note="Interrupted by a restart while opening - check option positions",
+            closed_at=db.now_utc()))
+
+
+# ---------------------------------------------------------------- views
+def _trade_view(r):
+    d = dict(r._mapping)
+    for k in ("expiry", "opened_at", "closed_at"):
+        d[k] = db.iso(d[k])
+    return d
+
+
+def trades(limit=200):
+    with db.begin() as conn:
+        rows = conn.execute(select(dp_trades).order_by(dp_trades.c.id.desc()).limit(limit)).all()
+    return [_trade_view(r) for r in rows]
+
+
+def status():
+    s = get_settings()
+    now = datetime.now(timezone.utc)
+    nxt = now.replace(hour=int(s["entry_hour_utc"]), minute=0, second=0, microsecond=0)
+    if nxt + timedelta(minutes=ENTRY_WINDOW_MIN) <= now:
+        nxt += timedelta(days=1)
+    with db.begin() as conn:
+        done = conn.execute(select(dp_trades).where(dp_trades.c.status.in_(("take_profit", "expired", "closed")),
+                                                    dp_trades.c.mode == s["mode"])).all()
+    pnls = [r.pnl_usd or 0 for r in done]
+    return {"settings": s, "next_entry": nxt.isoformat(), "last_check": _last.get("checked_at"),
+            "last_error": _last.get("error"), "account_mode": rm.get_mode(),
+            "stats": {"trades": len(pnls), "wins": sum(1 for x in pnls if x > 0),
+                      "win_rate": round(100 * sum(1 for x in pnls if x > 0) / len(pnls), 1) if pnls else None,
+                      "pnl": round(sum(pnls), 2)}}

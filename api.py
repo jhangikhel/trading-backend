@@ -25,6 +25,8 @@ import db
 import users_api
 import smc_api
 import portfolio_api
+import daily_premium
+import daily_premium_api
 import options_api
 import options_tables_api
 import condor_manager_api
@@ -290,6 +292,7 @@ app.include_router(condor_trade_api.router)  # /options/condor/... (Charts page 
 app.include_router(options_api.router)
 app.include_router(smc_api.router)
 app.include_router(portfolio_api.router)
+app.include_router(daily_premium_api.router)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
 app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Charts page text)
@@ -376,6 +379,10 @@ def _resume_trading_scheduler():
     options_trading.recover_interrupted()
     if options_trading.monitor_pass not in price_triggers.EXTRA_PASSES:
         price_triggers.EXTRA_PASSES.append(options_trading.monitor_pass)
+    # Daily Premium (same-day option condors) runs in the same price loop.
+    daily_premium.recover_interrupted()
+    if daily_premium.monitor_pass not in price_triggers.EXTRA_PASSES:
+        price_triggers.EXTRA_PASSES.append(daily_premium.monitor_pass)
     price_triggers.ensure_monitor_running()
 
 
