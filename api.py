@@ -24,6 +24,7 @@ import auth
 import db
 import users_api
 import smc_api
+import breakout_api
 import portfolio_api
 import daily_premium
 import daily_premium_api
@@ -291,6 +292,7 @@ app.include_router(options_dashboard_api.router)  # Dashboard option grids (SL/T
 app.include_router(condor_trade_api.router)  # /options/condor/... (Charts page condor button)
 app.include_router(options_api.router)
 app.include_router(smc_api.router)
+app.include_router(breakout_api.router)  # /breakout/levels (Breakouts chart)
 app.include_router(portfolio_api.router)
 app.include_router(daily_premium_api.router)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends

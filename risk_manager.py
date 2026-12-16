@@ -53,6 +53,13 @@ DEFAULT_CONFIG = {
     "smc_vol_min_pct": 0.55,
     # Marker for the one-time "switch the volatility check on" (init_db).
     "vol_regime_rollout_done": True,
+    # Breakout strategy (strategy_bo.py, Breakouts page): off by default and
+    # paper only - in live mode its signals are logged, never placed. Defaults
+    # = the rule that tested best (200 MA, with the 4H trend, strong close).
+    "breakout_enabled": False,
+    "breakout_signals": ["ma200"],
+    "breakout_trend": True,
+    "breakout_break_min": 0.5,
 }
 
 MAX_LEVERAGE = 100

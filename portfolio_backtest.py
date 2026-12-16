@@ -41,8 +41,17 @@ from strategy_pa import PriceAction
 
 
 def live_strategies():
-    """The strategies the scheduler trades, in its order (trading_scheduler.STRATEGIES)."""
-    return [PriceAction(), SMC()]
+    """The strategies the scheduler trades, in its order (trading_scheduler.STRATEGIES):
+    the Breakout strategy only when it is switched on."""
+    out = [PriceAction(), SMC()]
+    try:
+        import risk_manager as rm
+        from strategy_bo import Breakout
+        if rm.get_config().get("breakout_enabled"):
+            out.append(Breakout.configured())
+    except Exception:
+        pass
+    return out
 
 
 class Portfolio:

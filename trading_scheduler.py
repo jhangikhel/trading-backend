@@ -33,6 +33,7 @@ import exit_manager
 import strategy_core
 from smc import SMC
 from strategy_pa import PriceAction
+from strategy_bo import Breakout
 from trade_rules import split_contracts
 import db
 from db import scheduler_state
@@ -144,8 +145,15 @@ STRATEGIES = [PriceAction(), SMC()]   # checked in this order; the first signal 
 
 def refresh_strategies():
     """Rebuild the strategies in place (same list object, so importers see it):
-    PriceAction() re-reads the configured entry window."""
-    STRATEGIES[:] = [PriceAction(), SMC()]
+    PriceAction() re-reads the configured entry window; the Breakout strategy
+    is added only when switched on (Breakouts page)."""
+    strategies = [PriceAction(), SMC()]
+    try:
+        if rm.get_config().get("breakout_enabled"):
+            strategies.append(Breakout.configured())
+    except Exception:
+        pass
+    STRATEGIES[:] = strategies
 
 
 def _load_candles(symbol):
@@ -281,6 +289,15 @@ def run_cycle():
                                     strategy=strategy.name, bar_time=bar_time)
                     results.append({"symbol": symbol, "action": "no_signal", "strategy": strategy.name})
                     _snapshot(symbol, "NO_SIGNAL", f"[{strategy.label}] {why}", float(sig["bar"]["close"]), bias)
+                    continue
+                if strategy.name == "breakout" and mode != "paper":
+                    # Paper only: in live mode a breakout is logged, never placed.
+                    s = sig["setup"]
+                    rm.log_decision(symbol, "SKIP",
+                                    f"[{strategy.label}] {bar_time}: {s['side']} signal ({s.get('line')}) @ "
+                                    f"{s['entry_price']:g} - paper only, the site is in LIVE mode: no order placed.",
+                                    {"strategy": strategy.name}, strategy=strategy.name, bar_time=bar_time)
+                    results.append({"symbol": symbol, "action": "skip", "strategy": strategy.name})
                     continue
                 allowed, deny_reason = rm.can_open_new_position(symbol)
                 if not allowed:

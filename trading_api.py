@@ -80,6 +80,12 @@ class ConfigIn(BaseModel):
                                          description="Price Action: max 1H ATR percentile (calm markets)")
     smc_vol_min_pct: float | None = Field(None, ge=0.05, le=0.95,
                                           description="SMC: min 1H ATR percentile (lively markets)")
+    breakout_enabled: bool | None = Field(None, description="Breakout strategy on/off (paper only)")
+    breakout_signals: list[str] | None = Field(None, min_length=1, max_length=5,
+                                               description="Line kinds that trade: trendline, level, range, ma200, pattern")
+    breakout_trend: bool | None = Field(None, description="Breakouts only with the 4H trend")
+    breakout_break_min: float | None = Field(None, ge=0.05, le=2.0,
+                                             description="How far (ATR) a close must be through the line")
 
 
 # ---------------- Credentials ----------------
@@ -219,7 +225,10 @@ def set_config(body: ConfigIn):
     if start and start == end:
         raise HTTPException(400, "The entry window's start and end must differ.")
     rm.set_config(updates)
-    if any(k.startswith(("pa_entry_window", "vol_regime", "pa_vol", "smc_vol")) for k in updates):
+    bad = set(updates.get("breakout_signals") or []) - {"trendline", "level", "range", "ma200", "pattern"}
+    if bad:
+        raise HTTPException(400, f"Unknown breakout signals: {sorted(bad)}")
+    if any(k.startswith(("pa_entry_window", "vol_regime", "pa_vol", "smc_vol", "breakout")) for k in updates):
         ts.refresh_strategies()  # Next signal / run-once use the new window at once
     rm.log_decision("SYSTEM", "CONFIG_CHANGE", f"Config updated: {updates}")
     app_logger.log_info("config", f"Config updated: {updates}")
