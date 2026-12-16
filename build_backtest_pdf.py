@@ -271,6 +271,61 @@ def _smc_methodology(story, styles, summary):
     story.append(PageBreak())
 
 
+BO_NAMES = {"ma200": "200 moving average", "trendline": "Trendline", "level": "Support / resistance",
+            "range": "Range edge", "pattern": "Chart pattern"}
+
+
+def _breakout_sections(story, styles, summary, trades):
+    """Breakout report: results by line type, the rules used, the trade log."""
+    by = summary.get("by_confluence_tier") or {}
+    story.append(Paragraph("Breakdown by Line Type", styles["SectionHeading"]))
+    story.append(Paragraph(
+        "Each trade comes from one kind of line the candle closed through. Only the kinds switched on for "
+        "trading appear with trades.", styles["Body"]))
+    story.append(build_by_tier_table({BO_NAMES[k]: v for k, v in by.items() if k in BO_NAMES},
+                                     tiers=[BO_NAMES[k] for k in BO_NAMES], heading="Line type"))
+    story.append(PageBreak())
+    s = summary
+    kinds = ", ".join(BO_NAMES[k].lower() for k in (s.get("breakout_signals") or []) if k in BO_NAMES) or "-"
+    vol = s.get("breakout_vol_mult")
+    t1 = s.get("breakout_t1_r") or 2
+    story.append(Paragraph("Methodology &amp; Assumptions", styles["SectionHeading"]))
+    for p_ in [
+        "<b>Capital &amp; position sizing:</b> starts at $1,000. Each new trade risks 5% of the CURRENT equity "
+        "(compounding), sized by the distance between entry and stop-loss. All symbols share one combined, "
+        "chronologically-ordered equity curve; one open trade per symbol.",
+        "<b>Lines (1-Hour chart, last 150 candles):</b> rising trendlines through 2+ pivot lows and falling ones "
+        "through 2+ pivot highs, still unbroken; horizontal support / resistance where 2+ pivots meet; the top and "
+        "bottom of a range price has stayed inside for 20+ candles; the 200-candle moving average; head and "
+        "shoulders (and the inverse) necklines and ascending / descending triangle flat sides. A pivot is the "
+        "highest high / lowest low of 3 candles either side.",
+        f"<b>Lines that trade in this run:</b> {kinds}. The others are drawn on the Breakouts page but never trade.",
+        f"<b>Signal:</b> a 1-Hour candle that opened on one side of a line CLOSES at least "
+        f"{s.get('breakout_break_min', 0.1):g}x ATR through it - above a line is a BUY, below a SELL"
+        + ("; only in the direction of the 4-Hour trend (close vs its 50-candle EMA, which must slope the same way)"
+           if s.get("breakout_trend") else "")
+        + (f"; only when that candle's volume is at least {vol:g}x its 20-candle average" if vol else "") + ".",
+        "<b>Entry:</b> the signal is only known when the candle closes, so - exactly like live trading - the "
+        "trade opens at market at that close (no trade if the price is already past the stop or T1).",
+        f"<b>Stop &amp; targets:</b> stop {s.get('breakout_stop_atr', 0.5):g}x ATR back on the other side of the "
+        f"line; T1 = {t1:g}x the risk"
+        + (" (or a pattern's measured move when that is further)" if t1 >= 2 else "")
+        + ", T2 = T1 + 1x the risk, T3 = T1 + 2x the risk.",
+        "<b>Exits (same as live):</b> 65% of the position exits at T1, 25% at T2 and the rest at T3. After T1 the "
+        "stop moves to breakeven, after T2 to T1. If a stop and a target are touched within the same candle the "
+        f"stop is assumed hit first. A trade still open after {s['max_hold_bars']} candles is closed at the "
+        "prevailing price (TIME). A trade counts as a win once T1 is reached.",
+        "<b>Fees (included):</b> every trade's P&amp;L is after estimated exchange fees - 0.05% taker on the entry "
+        "and on stop / time exits, 0.02% maker on target exits.",
+        "<b>Not modeled:</b> funding rates and slippage. Live, the strategy is paper only: in LIVE mode its "
+        "signals are written to the decision log and no order is placed.",
+    ]:
+        story.append(Paragraph(p_, styles["Body"]))
+    story.append(PageBreak())
+    story.append(Paragraph(f"Full Trade Log ({len(trades)} trades)", styles["SectionHeading"]))
+    story.append(build_trade_log_table(trades))
+
+
 def main(run_id):
     data_dir = os.path.join(DATA_BACKTEST_ROOT, run_id)
     os.makedirs(data_dir, exist_ok=True)
@@ -291,11 +346,12 @@ def main(run_id):
 
     is_smc = summary.get("strategy") == "smc"
     is_portfolio = summary.get("strategy") == "portfolio"
+    is_bo = summary.get("strategy") == "breakout"
     gen_dt = datetime.now(IST)
     timestamp_tag = gen_dt.strftime("%d%m%Y%H%M")
     out_pdf = os.path.join(
         REPORTS_BACKTEST_DIR,
-        f"{'SMC_' if is_smc else 'Portfolio_' if is_portfolio else ''}Backtest_Report_{summary['from_date']}_to_{summary['to_date']}_{timestamp_tag}.pdf"
+        f"{'SMC_' if is_smc else 'Portfolio_' if is_portfolio else 'Breakout_' if is_bo else ''}Backtest_Report_{summary['from_date']}_to_{summary['to_date']}_{timestamp_tag}.pdf"
     )
 
     doc = SimpleDocTemplate(out_pdf, pagesize=A4, topMargin=16 * mm, bottomMargin=14 * mm,
@@ -306,7 +362,8 @@ def main(run_id):
     story.append(Spacer(1, 30 * mm))
     story.append(Paragraph("Strategy Backtest Report", styles["TitleBig"]))
     label = summary.get("strategy_label") or "MTF-TASR Price-Action Strategy"
-    story.append(Paragraph(f"{label} &middot; BTC, ETH, Gold, Silver, SOL", styles["SubTitle"]))
+    story.append(Paragraph(f"{label} &middot; " + ("14 symbols: crypto, metals and US stocks" if is_bo
+                           else "BTC, ETH, Gold, Silver, SOL"), styles["SubTitle"]))
     story.append(Paragraph(f"Period Tested: {summary['from_date']} to {summary['to_date']}", styles["SubTitle"]))
     story.append(Paragraph(f"Generated: {gen_dt.strftime('%d %b %Y, %H:%M IST')}", styles["SubTitle"]))
     story.append(Spacer(1, 20 * mm))
@@ -319,6 +376,15 @@ def main(run_id):
             "before SMC), one position per symbol, the maximum number of open positions, the daily loss limit and the "
             "risk per trade from the Risk Config. Entries fill at market when the confirmation bar closes, exactly as "
             "live. Results are hypothetical, based on historical data, and are not a guarantee of future performance.",
+            ParagraphStyle(name="disc", parent=styles["Body"], alignment=TA_CENTER, fontSize=9,
+                           textColor=colors.HexColor("#555555"))))
+    elif is_bo:
+        story.append(Paragraph(
+            "This backtest replays the Breakout strategy with the SAME engine the live scheduler trades with "
+            "(strategy_core), bar-by-bar with NO lookahead bias: the trendlines, support / resistance levels, range "
+            "edges, the 200-candle moving average and the chart patterns are found only from 1-Hour candles that had "
+            "closed before the candle being tested, and a trade opens when that candle CLOSES through a line. "
+            "Results are hypothetical, based on historical data, and are not a guarantee of future performance.",
             ParagraphStyle(name="disc", parent=styles["Body"], alignment=TA_CENTER, fontSize=9,
                            textColor=colors.HexColor("#555555"))))
     elif is_smc:
@@ -394,6 +460,12 @@ def main(run_id):
         story.append(PageBreak())
         story.append(Paragraph(f"Full Trade Log ({len(trades)} trades)", styles["SectionHeading"]))
         story.append(build_trade_log_table(trades))
+        doc.build(story)
+        print(f"Backtest PDF generated: {out_pdf}")
+        return out_pdf
+
+    if is_bo:
+        _breakout_sections(story, styles, summary, trades)
         doc.build(story)
         print(f"Backtest PDF generated: {out_pdf}")
         return out_pdf

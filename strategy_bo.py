@@ -165,7 +165,7 @@ class Breakout:
     name = "breakout"
     label = "Breakout (trendlines, levels, 200 MA, patterns)"
     run_prefix = "bo_"
-    tiers = ("HIGH", "MEDIUM", "LOW/RANGE")
+    tiers = SIGNALS        # backtest breakdown by line type (setup["confluence_tier"] = the line kind)
 
     def __init__(self, signals=None, trend=False, vol_mult=None, break_min=BREAK_MIN, stop="line", t1_r=T1_R,
                  fade=False, stop_atr=STOP_ATR):
@@ -201,7 +201,9 @@ class Breakout:
                    vol_mult=vol or None)
 
     def summary_flags(self):
-        return {"breakout_signals": [s for s in SIGNALS if s in self.signals]}
+        return {"breakout_signals": [s for s in SIGNALS if s in self.signals], "breakout_trend": self.trend,
+                "breakout_break_min": self.break_min, "breakout_t1_r": self.t1_r,
+                "breakout_stop_atr": self.stop_atr, "breakout_vol_mult": self.vol_mult}
 
     def plan(self, symbol, w1h, w4h=None):
         h = w1h["high"].to_numpy(float)
@@ -342,7 +344,7 @@ class Breakout:
         return {
             "side": "BUY" if buy else "SELL", "entry_price": c, "sl": sl, "t1": t1, "t2": t2, "t3": t3,
             "bias": "BREAKOUT" if buy else "BREAKDOWN", "confluence": ln["label"],
-            "confluence_tier": "HIGH" if ln["kind"] == "pattern" else "MEDIUM" if ln["kind"] in ("range", "trendline") else "LOW/RANGE",
+            "confluence_tier": ln["kind"],
             "setup": ln["kind"], "line": ln["label"], "line_value": ln["value"],
             "min_t1_r": self.t1_r,          # our own T1 (may be under the usual 1.5R)
         }, False
