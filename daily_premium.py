@@ -70,7 +70,7 @@ def save_settings(updates, phrase=None):
     cur = get_settings()
     new = dict(cur)
     for k, v in (updates or {}).items():
-        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move"):
+        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd"):
             continue
         if k in LIMITS:
             lo, hi = LIMITS[k]
@@ -98,7 +98,7 @@ def save_settings(updates, phrase=None):
         elif k == "em_source":
             if v not in ("straddle", "realized"):
                 raise ValueError("em_source must be straddle or realized")
-        elif k in ("max_credit_ratio", "max_pre_move"):
+        elif k in ("max_credit_ratio", "max_pre_move", "max_risk_usd"):
             if v in (None, "", 0):
                 v = None
             else:
@@ -234,12 +234,14 @@ def plan(u, s=None, mode=None):
     per_lot = (width - credit) * cv + fees * cv
     lots = int(capital * float(s["risk_pct"]) / 100 // per_lot) if per_lot > 0 else 0
     cap = min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
+    if s.get("max_risk_usd") and per_lot > 0:   # $ cap: the trade's max loss never above max_risk_usd
+        cap = min(cap, int(float(s["max_risk_usd"]) // per_lot))
     out.update(capital=capital, max_loss_per_lot=per_lot, lots_by_risk=lots, lots_cap=cap)
     lots = min(lots, cap)
     out["lots"] = lots
     if lots < 1:
         out["problems"].append(f"One lot risks {per_lot:.2f} USD - more than {s['risk_pct']}% of the strategy capital "
-                               f"({capital:.2f} USD).")
+                               f"({capital:.2f} USD)" + (f" or the {float(s['max_risk_usd']):g} USD cap" if s.get("max_risk_usd") else "") + ".")
         return out
     out.update(max_profit_usd=credit * cv * lots, max_loss_usd=per_lot * lots, ok=True)
     return out
