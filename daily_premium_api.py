@@ -8,6 +8,7 @@ Daily Premium endpoints (daily_premium.py / daily_premium_bt.py)
   POST /daily-premium/trades/{id}/close      buy the condor back now (body: confirm)
   POST /daily-premium/backtest               start a backtest job -> {job_id}
   GET  /daily-premium/backtest/{job_id}      progress, then the report
+  GET  /daily-premium/backtest/{job_id}/pdf  that report as a PDF
 """
 import threading
 import traceback
@@ -16,11 +17,13 @@ from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 import app_logger
 import daily_premium as dp
 import daily_premium_bt as bt
+import daily_premium_pdf
 
 router = APIRouter(prefix="/daily-premium", tags=["daily premium"])
 MAX_BACKTEST_DAYS = 400
@@ -164,3 +167,22 @@ def get_backtest(job_id: str):
         if j is None:
             raise HTTPException(404, "Unknown or expired backtest job.")
         return {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in j.items()}
+
+
+@router.get("/backtest/{job_id}/pdf", summary="The finished backtest as a PDF report")
+def backtest_pdf(job_id: str):
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+        rep = j.get("report") if j else None
+    if j is None:
+        raise HTTPException(404, "Unknown or expired backtest job - run the backtest again.")
+    if rep is None:
+        raise HTTPException(409, "The backtest has not finished yet.")
+    try:
+        path = daily_premium_pdf.build_pdf(rep)
+    except Exception as e:
+        app_logger.log_error("daily_premium", f"Daily Premium PDF failed: {e}", {"traceback": traceback.format_exc()})
+        raise HTTPException(500, f"Could not build the PDF: {e}")
+    s = rep["summary"]
+    return FileResponse(path, media_type="application/pdf",
+                        filename=f"Daily_Premium_Backtest_{s['from_date']}_{s['to_date']}.pdf")

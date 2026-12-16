@@ -1,0 +1,274 @@
+"""
+Daily Premium backtest report (PDF) built from a daily_premium_bt.run_backtest
+report: headline results, equity curve, monthly returns, the rules and
+settings, breakdowns (month / coin / entry time), costs and risk notes, and
+the full trade log. Written to reports/daily_premium/.
+"""
+import os
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import (Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table,
+                                TableStyle)
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+OUT_DIR = os.path.join(BASE, "reports", "daily_premium")
+IST = timezone(timedelta(hours=5, minutes=30))
+
+# Chart colours (validated pair: blue = gain, red = loss; text/grid neutral).
+GAIN, LOSS, TEXT, MUTED, GRID = "#257de0", "#dc3c3d", "#191919", "#666666", "#e7e7e7"
+HEAD_BG = colors.HexColor("#f2f4f7")
+LINE = colors.HexColor("#d9dde3")
+
+
+def _ist_hour(h):
+    m = (int(h) * 60 + 330) % 1440
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def _money(v, signed=False):
+    if v is None:
+        return "-"
+    s = f"{abs(v):,.2f}"
+    return (("+" if v >= 0 else "-") if signed else ("-" if v < 0 else "")) + "$" + s
+
+
+def _pct(v, d=1, signed=False):
+    if v is None:
+        return "-"
+    return f"{v:+.{d}f}%" if signed else f"{v:.{d}f}%"
+
+
+def _style_table(t, header=True, zebra=True, font=8):
+    st = [("FONT", (0, 0), (-1, -1), "Helvetica", font),
+          ("TEXTCOLOR", (0, 0), (-1, -1), colors.HexColor(TEXT)),
+          ("LINEBELOW", (0, 0), (-1, -1), 0.25, LINE),
+          ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+          ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]
+    if header:
+        st += [("FONT", (0, 0), (-1, 0), "Helvetica-Bold", font), ("BACKGROUND", (0, 0), (-1, 0), HEAD_BG),
+               ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor(MUTED))]
+    t.setStyle(TableStyle(st))
+    return t
+
+
+def _equity_png(curve, path):
+    xs = [datetime.fromisoformat(p["time"]) for p in curve]
+    ys = [p["equity"] for p in curve]
+    fig, ax = plt.subplots(figsize=(7.2, 2.8), dpi=160)
+    ax.plot(xs, ys, color=GAIN, linewidth=1.6)
+    ax.fill_between(xs, ys, min(ys), color=GAIN, alpha=0.08, linewidth=0)
+    ax.set_ylabel("Strategy capital (USD)", color=MUTED, fontsize=8)
+    _axes(ax)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %y"))
+    ax.annotate(f"${ys[-1]:,.0f}", (xs[-1], ys[-1]), textcoords="offset points", xytext=(-4, 6), ha="right",
+                fontsize=8, color=TEXT)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def _months_png(months, path):
+    labels = [datetime.strptime(m["month"], "%Y-%m").strftime("%b %y") for m in months]
+    vals = [m["return_pct"] or 0 for m in months]
+    fig, ax = plt.subplots(figsize=(7.2, 2.6), dpi=160)
+    bars = ax.bar(labels, vals, color=[GAIN if v >= 0 else LOSS for v in vals], width=0.62, edgecolor="white",
+                  linewidth=1)
+    for b, v in zip(bars, vals):
+        ax.annotate(f"{v:+.1f}%", (b.get_x() + b.get_width() / 2, max(v, 0)), textcoords="offset points",
+                    xytext=(0, 3), ha="center", fontsize=6.5, color=TEXT)
+    ax.axhline(0, color=MUTED, linewidth=0.6)
+    ax.set_ylabel("Return in the month", color=MUTED, fontsize=8)
+    _axes(ax)
+    ax.tick_params(axis="x", labelsize=7)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def _axes(ax):
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+    for s in ("left", "bottom"):
+        ax.spines[s].set_color(GRID)
+    ax.grid(axis="y", color=GRID, linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.tick_params(colors=MUTED, labelsize=7.5)
+
+
+def _is_default(st):
+    import daily_premium_bt as bt
+    d = bt.DEFAULTS
+    keys = ("k", "w", "tp", "risk_pct", "sides", "trend_hours", "em_source")
+    return (sorted(st.get("entry_hours_utc") or []) == sorted(d["entry_hours_utc"])
+            and all(str(st.get(k)) == str(d[k]) for k in keys) and sorted(st["underlyings"]) == ["BTC", "ETH"])
+
+
+def build_pdf(report, path=None):
+    os.makedirs(OUT_DIR, exist_ok=True)
+    s, st, trades, months = report["summary"], report["settings"], report["trades"], report["months"]
+    stamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
+    path = path or os.path.join(OUT_DIR, f"Daily_Premium_Backtest_{s['from_date']}_{s['to_date']}_{stamp}.pdf")
+    eq_png, mo_png = path + ".equity.png", path + ".months.png"
+    _equity_png(report["equity_curve"], eq_png)
+    if months:
+        _months_png(months, mo_png)
+
+    ss = getSampleStyleSheet()
+    H1 = ParagraphStyle("h1", parent=ss["Title"], fontSize=18, leading=22, spaceAfter=4, textColor=colors.HexColor(TEXT))
+    H2 = ParagraphStyle("h2", parent=ss["Heading2"], fontSize=12, spaceBefore=10, spaceAfter=5, keepWithNext=1,
+                        textColor=colors.HexColor(TEXT))
+    P = ParagraphStyle("p", parent=ss["BodyText"], fontSize=8.8, leading=12.5, textColor=colors.HexColor(TEXT))
+    SMALL = ParagraphStyle("s", parent=P, fontSize=7.8, leading=10.5, textColor=colors.HexColor(MUTED))
+    SUB = ParagraphStyle("sub", parent=P, alignment=TA_CENTER, textColor=colors.HexColor(MUTED))
+
+    hours = st.get("entry_hours_utc") or [st.get("entry_hour_utc")]
+    hours_ist = ", ".join(_ist_hour(h) for h in sorted(hours))
+    story = [Paragraph("Daily Premium - Backtest Report", H1),
+             Paragraph(f"Same-day BTC / ETH option credit spreads &nbsp;|&nbsp; {s['from_date']} to {s['to_date']} "
+                       f"&nbsp;|&nbsp; generated {datetime.now(IST).strftime('%d %b %Y %H:%M')} IST", SUB),
+             Spacer(1, 8)]
+
+    # headline
+    kpis = [["Win rate", _pct(s["win_rate"]), "Total return", _pct(s["total_return_pct"], 1, True)],
+            ["Trades", f"{s['trades']} ({s['take_profit_exits']} take profit, {s['expiry_exits']} expiry)",
+             "Average month", _pct(s["avg_month_pct"], 2, True)],
+            ["Profit factor", f"{s['profit_factor']}", "Max drawdown", _pct(s["max_drawdown_pct"], 1)],
+            ["Capital", f"{_money(s['start_capital'])} -> {_money(s['end_capital'])}", "Worst month",
+             _pct(s["worst_month_pct"], 2, True)],
+            ["Losing months", f"{s['losing_months']} of {s['months']}", "Worst trade (of capital)",
+             _pct(s["worst_trade_pct"], 2, True)]]
+    t = Table(kpis, colWidths=[30 * mm, 58 * mm, 40 * mm, 40 * mm])
+    _style_table(t, header=False, font=9)
+    t.setStyle(TableStyle([("FONT", (0, 0), (0, -1), "Helvetica", 8.5), ("FONT", (2, 0), (2, -1), "Helvetica", 8.5),
+                           ("TEXTCOLOR", (0, 0), (0, -1), colors.HexColor(MUTED)),
+                           ("TEXTCOLOR", (2, 0), (2, -1), colors.HexColor(MUTED)),
+                           ("FONT", (1, 0), (1, -1), "Helvetica-Bold", 9), ("FONT", (3, 0), (3, -1), "Helvetica-Bold", 9)]))
+    story += [t, Spacer(1, 8), Paragraph("Strategy capital over time", H2), Image(eq_png, width=180 * mm, height=70 * mm)]
+    if months:
+        story += [Paragraph("Return by month", H2), Image(mo_png, width=180 * mm, height=65 * mm)]
+
+    # rules
+    trend = st.get("sides", "trend") == "trend"
+    story += [PageBreak(), Paragraph("How the strategy trades", H2)]
+    rules = [
+        f"Entries every day at <b>{hours_ist} IST</b> on {', '.join(st['underlyings'])} options that expire the "
+        f"<b>same day at 17:30 IST</b> (12:00 UTC). Nothing is held overnight. <b>One trade per coin at a time</b>: "
+        f"an entry is skipped while that coin's earlier trade is still open.",
+        (f"<b>Trend side only</b>: price vs its {st.get('trend_hours', 24)}-hour average. Above it a <b>put credit "
+         f"spread</b> is sold below the price; below it a <b>call credit spread</b> above the price.") if trend else
+        "Both sides: an <b>iron condor</b> (put spread below and call spread above the price).",
+        f"Expected move = the at-the-money straddle price (what the option market expects). Short strike "
+        f"<b>{st['k']}x</b> that move from the price; protective long strike <b>{st['w']}x</b> further out, so the "
+        f"maximum loss of every trade is fixed when it opens.",
+        f"Take profit when <b>{round(float(st['tp']) * 100)}%</b> of the credit is kept (checked every 5 minutes "
+        f"in the backtest, every 15 seconds live); otherwise the options settle at expiry. No stop-loss.",
+        f"Size: lots so that one trade's maximum loss = <b>{st['risk_pct']}%</b> of the strategy capital (per coin), "
+        f"compounding. Strategy capital = <b>{st.get('capital_pct', 50)}%</b> of the account. Lots are not capped in "
+        f"the backtest; live trades are capped by Max lots and the risk config's max option contracts.",
+    ]
+    for i, r in enumerate(rules, 1):
+        story.append(Paragraph(f"{i}. {r}", P))
+        story.append(Spacer(1, 3))
+
+    # breakdowns
+    story.append(Paragraph("By month", H2))
+    rows = [["Month", "Trades", "Wins", "Win rate", "P&L", "Return"]]
+    for m in months:
+        rows.append([m["month"], m["trades"], m["wins"], _pct(m["win_rate"]), _money(m["pnl"], True),
+                     _pct(m["return_pct"], 2, True)])
+    story.append(_style_table(Table(rows, colWidths=[28 * mm, 22 * mm, 22 * mm, 24 * mm, 34 * mm, 26 * mm], hAlign="LEFT")))
+
+    by_u = report.get("by_underlying") or {}
+    rows = [["Coin", "Trades", "Win rate", "Profit factor", "Take profits", "P&L"]]
+    for u, x in by_u.items():
+        rows.append([u, x["trades"], _pct(x["win_rate"]), x["profit_factor"] or "-", x["take_profit"], _money(x["pnl"], True)])
+    story += [Paragraph("By coin", H2),
+              _style_table(Table(rows, colWidths=[22 * mm, 22 * mm, 24 * mm, 28 * mm, 26 * mm, 34 * mm], hAlign="LEFT"))]
+
+    agg = defaultdict(lambda: {"n": 0, "w": 0, "pnl": 0.0, "g": 0.0, "l": 0.0})
+    for tr in trades:
+        a = agg[tr.get("entry_hour")]
+        a["n"] += 1
+        a["w"] += tr["r"] > 0
+        a["pnl"] += tr["pnl_usd"]
+        a["g" if tr["r"] > 0 else "l"] += abs(tr["r"])
+    rows = [["Entry (IST)", "Trades", "Win rate", "Profit factor", "P&L"]]
+    for h in sorted(agg, key=lambda x: -1 if x is None else x):
+        a = agg[h]
+        rows.append([_ist_hour(h) if h is not None else "-", a["n"], _pct(100 * a["w"] / a["n"]),
+                     f"{a['g'] / a['l']:.2f}" if a["l"] else "-", _money(a["pnl"], True)])
+    story += [Paragraph("By entry time", H2),
+              _style_table(Table(rows, colWidths=[26 * mm, 22 * mm, 24 * mm, 28 * mm, 34 * mm], hAlign="LEFT")),
+              Paragraph(f"{s['skipped_days']} planned entries were skipped (earlier trade still open, strike not "
+                        f"listed, or no credit after the spread).", SMALL)]
+
+    # costs and risks
+    story += [Paragraph("Costs, data and risks", H2)]
+    notes = [
+        "<b>Prices</b>: Delta Exchange 5-minute MARK candles of every expired option contract; the perpetual's price "
+        "at 12:00 UTC for settlement.",
+        "<b>Costs</b>: every leg sold at the mark minus half the bid/ask spread and bought at the mark plus half "
+        "(spreads measured on Delta's live same-day quotes: about $0.25-1.50 per BTC option, $0.05-0.50 per ETH "
+        "option); Delta's option fee (0.01% of the underlying, capped at 3.5% of the premium) on every leg, in and out.",
+        "<b>Tuned on this year</b>: the entry times, strike distances and risk size were chosen on Dec 2025 - Dec 2026 "
+        "data (checked on Dec-Jul and Aug-Dec separately), so live results will very likely be lower than this report.",
+        "<b>Tail risk</b>: most trades win small; one loss costs several wins. "
+        + ("With these (default) settings, shuffling the order of the trading days 2,000 times gave a median max "
+           "drawdown of about 24% and a 17.5% chance of exceeding 30%." if _is_default(st) else
+           "The drawdown above is the one this exact sequence of days produced; another order of the same days "
+           "can produce a deeper one."),
+        "<b>Live differences</b>: fills can be worse than the modelled spread on fast days; lots are capped live "
+        "(max option contracts), which lowers both profit and risk versus this report.",
+        "Past results do not guarantee future returns. This report is a simulation, not trading advice.",
+    ]
+    for n in notes:
+        story += [Paragraph("- " + n, P), Spacer(1, 2)]
+
+    # trade log
+    story += [PageBreak(), Paragraph(f"Trade log ({len(trades)} trades)", H2)]
+    rows = [["Day", "Entry", "Coin", "Side", "Long / short strike", "Spot", "Settle", "Lots", "Exit", "R", "P&L"]]
+    for tr in trades:
+        side = {"P": "put", "C": "call"}.get(tr.get("sides"), "both")
+        strikes = (f"{tr['long_call']:g} / {tr['short_call']:g}" if side == "call" else
+                   f"{tr['long_put']:g} / {tr['short_put']:g}" if side == "put" else
+                   f"{tr['long_put']:g}/{tr['short_put']:g} - {tr['short_call']:g}/{tr['long_call']:g}")
+        ext = "expiry"
+        if tr["reason"] == "TAKE_PROFIT":
+            ext = "TP " + datetime.fromisoformat(tr["exit_time"]).astimezone(IST).strftime("%H:%M")
+        rows.append([tr["day"], _ist_hour(tr["entry_hour"]) if tr.get("entry_hour") is not None else "-",
+                     tr["underlying"], side, strikes, f"{tr['spot']:,.1f}", f"{tr['settle']:,.1f}", tr["lots"], ext,
+                     f"{tr['r']:+.2f}", _money(tr["pnl_usd"], True)])
+    log = Table(rows, repeatRows=1, colWidths=[18 * mm, 11 * mm, 10 * mm, 9 * mm, 30 * mm, 17 * mm, 17 * mm, 10 * mm,
+                                               15 * mm, 11 * mm, 18 * mm])
+    _style_table(log, font=6.8)
+    neg = [i for i, tr in enumerate(trades, 1) if tr["pnl_usd"] < 0]
+    log.setStyle(TableStyle([("TEXTCOLOR", (10, i), (10, i), colors.HexColor(LOSS)) for i in neg]))
+    story.append(log)
+
+    def footer(canvas, doc):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(colors.HexColor(MUTED))
+        canvas.drawString(15 * mm, 10 * mm, "Daily Premium backtest - simulation on historical Delta Exchange data")
+        canvas.drawRightString(195 * mm, 10 * mm, f"Page {doc.page}")
+        canvas.restoreState()
+
+    doc = SimpleDocTemplate(path, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=14 * mm,
+                            bottomMargin=16 * mm, title="Daily Premium - Backtest Report")
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    for p in (eq_png, mo_png):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return path
