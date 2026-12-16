@@ -89,6 +89,7 @@ DEFAULTS = {
     "max_risk_usd": None,     # size cap: a trade's maximum possible loss never above this many USD
     "max_trades_per_day": 5,  # at most this many trades open in one day (all coins together)
     "one_per_coin": True,     # skip an entry while the same coin's earlier trade is still open
+    "one_open_total": False,  # skip an entry while ANY trade (either coin) is still open
     "k_by_coin": {},          # per-coin short-strike distance, e.g. {"XAUT": 1.0}
     "w_by_coin": {"XAUT": 0.5},  # per-coin protection gap: Gold strikes are listed only ~+/-110 USD around the price
     "daily_limit_usd": None,  # daily loss limit = the higher of this USD amount ...
@@ -390,11 +391,27 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
                     skips.append({"day": d.strftime("%Y-%m-%d"), "underlying": u, "entry_hour": h, "reason": r["skip"]})
                 else:
                     trades.append(r)
-    if s.get("one_per_coin", True):
+    if s.get("one_open_total"):
+        trades = one_open_total(trades, skips)
+    elif s.get("one_per_coin", True):
         trades = one_at_a_time(trades, skips)
     trades = daily_loss_limit(trades, s.get("daily_loss_pct"), float(s["risk_pct"]), skips)
     trades = max_per_day(trades, s.get("max_trades_per_day"), skips)
     return _report(trades, skips, s, unders, start_capital, from_date, d1.strftime("%Y-%m-%d"))
+
+
+def one_open_total(trades, skips=None):
+    """One open trade at a time across all coins."""
+    out, busy = [], ""
+    for t in sorted(trades, key=lambda t: (t["entry_time"], t["underlying"])):
+        if busy > t["entry_time"]:
+            if skips is not None:
+                skips.append({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                              "reason": "another trade still open"})
+            continue
+        out.append(t)
+        busy = t["exit_time"]
+    return out
 
 
 def one_at_a_time(trades, skips=None):
