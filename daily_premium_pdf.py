@@ -110,7 +110,8 @@ def _example_table(r, P):
     short = r["short_put"] if side == "put" else r["short_call"]
     long_ = r["long_put"] if side == "put" else r["long_call"]
     L = side[0].upper()
-    cv = 0.001 if r["underlying"] == "BTC" else 0.01
+    import daily_premium_bt as bt
+    cv = bt.CONTRACT_VALUE[r["underlying"]]
     lots = r["lots"]
     entry = datetime.fromisoformat(r["entry_time"]).astimezone(IST).strftime("%d %b %Y %H:%M IST")
     if r["reason"] == "TAKE_PROFIT":
@@ -202,6 +203,8 @@ def build_pdf(report, path=None):
               f"close when buying back costs {st['sl_x']}x the premium"],
              ["Size", f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding"
                       + (f", but never more than ${float(st['max_risk_usd']):,.0f} per trade" if st.get("max_risk_usd") else "")]]
+    for k_, v_ in (st.get("extra_rows") or []):
+        strat.append([k_, v_])
     if st.get("buy_option"):
         strat.append(["Extra: buy option", st["buy_option"]])
     if st.get("pyramid"):

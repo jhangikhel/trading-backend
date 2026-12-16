@@ -47,14 +47,15 @@ import requests
 BASE = "https://api.india.delta.exchange/v2"
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_backtest", "daily_premium")
 
-UNDERLYINGS = ("BTC", "ETH")
-PERP = {"BTC": "BTCUSD", "ETH": "ETHUSD"}
-STEP = {"BTC": 200, "ETH": 10}            # finest listed strike spacing
-CONTRACT_VALUE = {"BTC": 0.001, "ETH": 0.01}
+UNDERLYINGS = ("BTC", "ETH", "XAUT")
+PERP = {"BTC": "BTCUSD", "ETH": "ETHUSD", "XAUT": "XAUTUSD"}
+STEP = {"BTC": 200, "ETH": 10, "XAUT": 10}  # finest listed strike spacing
+CONTRACT_VALUE = {"BTC": 0.001, "ETH": 0.01, "XAUT": 0.001}
 # Half the bid/ask spread, fitted to Delta's live same-day quotes (75th
 # percentile per price band, Dec 2026): cheap wings ~0.25 USD (BTC), mid
 # premiums ~1 USD, then ~0.7% of the price. SPREAD_MULT scales it (stress tests).
-SPREAD = {"BTC": (0.25, 0.08, 1.0, 60.0, 1.5, 0.007), "ETH": (0.05, 0.08, 0.1, 3.0, 0.15, 0.008)}
+SPREAD = {"BTC": (0.25, 0.08, 1.0, 60.0, 1.5, 0.007), "ETH": (0.05, 0.08, 0.1, 3.0, 0.15, 0.008),
+          "XAUT": (0.1, 0.05, 0.3, 10.0, 0.3, 0.02)}
 SPREAD_MULT = 1.0
 FEE_RATE, FEE_CAP = 0.0001, 0.035
 EXPIRY_HOUR = 12
