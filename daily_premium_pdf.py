@@ -203,6 +203,13 @@ def build_pdf(report, path=None):
               f"close when buying back costs {st['sl_x']}x the premium"],
              ["Size", f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding"
                       + (f", but never more than ${float(st['max_risk_usd']):,.0f} per trade" if st.get("max_risk_usd") else "")]]
+    if st.get("daily_limit_usd") or st.get("daily_limit_pct"):
+        lim = f"the higher of ${float(st.get('daily_limit_usd') or 0):,.0f} and {float(st.get('daily_limit_pct') or 0):g}% of the capital"
+        strat.append(["Daily loss limit", (f"{lim}: the day's trades are sized so together they can never lose more"
+                                            if st.get("daily_limit_mode", "budget") == "budget" else
+                                            f"{lim}: all open trades are closed once the day's loss reaches it (checked every 5 minutes)")])
+    if st.get("max_risk_usd"):
+        strat.append(["Max loss per trade", f"${float(st['max_risk_usd']):,.0f}"])
     for k_, v_ in (st.get("extra_rows") or []):
         strat.append([k_, v_])
     if st.get("buy_option"):

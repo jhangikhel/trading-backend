@@ -90,6 +90,10 @@ DEFAULTS = {
     "max_trades_per_day": 5,  # at most this many trades open in one day (all coins together)
     "k_by_coin": {},          # per-coin short-strike distance, e.g. {"XAUT": 1.0}
     "w_by_coin": {"XAUT": 0.5},  # per-coin protection gap: Gold strikes are listed only ~+/-110 USD around the price
+    "daily_limit_usd": None,  # daily loss limit = the higher of this USD amount ...
+    "daily_limit_pct": None,  # ... and this % of the capital at the start of the day
+    "daily_limit_mode": "budget",  # budget: size the day's trades so together they can't lose more;
+                                   # stop: close the day's open trades when the day's loss reaches it
     "daily_loss_pct": None,   # no new entries for the rest of the day once the day's closed losses
                               # reach this % of the strategy capital (None = off)
 }
@@ -406,6 +410,43 @@ def one_at_a_time(trades, skips=None):
     return out
 
 
+def _apply_daily_stop(sized, limit):
+    """Daily stop: every 5 minutes add up the day's P&L (closed trades + open
+    ones at their buy-back cost); once it reaches -limit USD, close every
+    trade still open at that moment."""
+    events = []
+    for i, (t, cv, lots, _) in enumerate(sized):
+        if lots <= 0:
+            continue
+        base = t["credit"] - t["fees"]
+        for ts, cost in t.get("path") or []:
+            events.append((ts, i, (base - cost) * cv * lots))
+    if not events:
+        return sized
+    exit_ts = {i: datetime.fromisoformat(t["exit_time"]).timestamp() for i, (t, _, _, _) in enumerate(sized)}
+    entry_ts = {i: datetime.fromisoformat(t["entry_time"]).timestamp() for i, (t, _, _, _) in enumerate(sized)}
+    open_pnl = {}
+    for ts in sorted({e[0] for e in events}):
+        for e in events:
+            if e[0] == ts:
+                open_pnl[e[1]] = e[2]
+        total = 0.0
+        for i, (t, cv, lots, _) in enumerate(sized):
+            if lots <= 0 or ts < entry_ts[i]:
+                continue
+            total += t["pnl"] * cv * lots if ts >= exit_ts[i] else open_pnl.get(i, 0.0)
+        if total <= -limit:
+            out = []
+            for i, (t, cv, lots, pll) in enumerate(sized):
+                if lots > 0 and entry_ts[i] <= ts < exit_ts[i] and i in open_pnl:
+                    pnl_coin = open_pnl[i] / (cv * lots)
+                    t = {**t, "pnl": pnl_coin, "r": pnl_coin / t.get("size_loss", t["max_loss"]),
+                         "reason": "DAILY_STOP", "exit_time": _iso(ts)}
+                out.append((t, cv, lots, pll))
+            return out
+    return sized
+
+
 def _apply_usd_stop(t, usd_stop, cv, lots):
     """Dollar stop on a sized trade: the first 5-minute check whose open loss
     is >= usd_stop closes it at that check's buy-back cost."""
@@ -469,6 +510,10 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         by_day.setdefault(t["day"], []).append(t)
     for day in sorted(by_day):
         start_eq, day_pnl = equity, 0.0
+        limit = None
+        if s.get("daily_limit_usd") or s.get("daily_limit_pct"):
+            limit = max(float(s.get("daily_limit_usd") or 0), float(s.get("daily_limit_pct") or 0) / 100 * start_eq)
+        used, sized = 0.0, []
         for t in by_day[day]:
             cv = CONTRACT_VALUE[t["underlying"]]
             per_lot_loss = t.get("size_loss", t["max_loss"]) * cv
@@ -478,7 +523,14 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
                 lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
             if s.get("lots_cap"):        # live limit (max option contracts / max lots)
                 lots = min(lots, int(s["lots_cap"]))
+            if limit is not None and s.get("daily_limit_mode", "budget") == "budget" and per_lot_loss > 0:
+                lots = max(0, min(lots, int(max(limit - used, 0) // per_lot_loss)))
+                used += per_lot_loss * lots
             t = _apply_usd_stop(t, s.get("usd_stop"), cv, lots)
+            sized.append((t, cv, lots, per_lot_loss))
+        if limit is not None and s.get("daily_limit_mode") == "stop":
+            sized = _apply_daily_stop(sized, limit)
+        for t, cv, lots, per_lot_loss in sized:
             pnl = t["pnl"] * cv * lots
             day_pnl += pnl
             out.append({**t, "lots": lots, "max_loss_usd": per_lot_loss * lots, "equity_before": start_eq,
