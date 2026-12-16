@@ -440,6 +440,8 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
             lots = int((start_eq * risk) // per_lot_loss) if per_lot_loss > 0 else 0
             if s.get("max_risk_usd") and per_lot_loss > 0:
                 lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
+            if s.get("lots_cap"):        # live limit (max option contracts / max lots)
+                lots = min(lots, int(s["lots_cap"]))
             t = _apply_usd_stop(t, s.get("usd_stop"), cv, lots)
             pnl = t["pnl"] * cv * lots
             day_pnl += pnl
