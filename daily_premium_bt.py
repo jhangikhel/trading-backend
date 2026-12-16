@@ -58,7 +58,12 @@ SPREAD = {"BTC": (0.25, 0.08, 1.0, 60.0, 1.5, 0.007), "ETH": (0.05, 0.08, 0.1, 3
           "XAUT": (0.1, 0.05, 0.3, 10.0, 0.3, 0.02)}
 SPREAD_MULT = 1.0
 FEE_RATE, FEE_CAP = 0.0001, 0.035
-EXPIRY_HOUR = 12
+EXPIRY_HOURS = {"BTC": 12, "ETH": 12, "XAUT": 16}   # UTC hour the daily options settle (Gold: 21:30 IST)
+EXPIRY_HOUR = 12                                      # BTC / ETH (kept for callers that don't pass a coin)
+
+
+def expiry_hour(u):
+    return EXPIRY_HOURS.get(u, EXPIRY_HOUR)
 VOL_DAYS = 3
 BAR = 300
 
@@ -83,6 +88,8 @@ DEFAULTS = {
     "usd_stop": None,         # close a trade when its open loss reaches this many USD (checked every 5 min)
     "max_risk_usd": None,     # size cap: a trade's maximum possible loss never above this many USD
     "max_trades_per_day": 5,  # at most this many trades open in one day (all coins together)
+    "k_by_coin": {},          # per-coin short-strike distance, e.g. {"XAUT": 1.0}
+    "w_by_coin": {"XAUT": 0.5},  # per-coin protection gap: Gold strikes are listed only ~+/-110 USD around the price
     "daily_loss_pct": None,   # no new entries for the rest of the day once the day's closed losses
                               # reach this % of the strategy capital (None = off)
 }
@@ -119,6 +126,13 @@ def pick_strikes(spot, em, calls, puts, k, w, step):
     return {"short_call": short_call, "long_call": lc[0], "short_put": short_put, "long_put": lp[-1]}
 
 
+def coin_kw(s, u):
+    """(K, W) for a coin: per-coin overrides (k_by_coin / w_by_coin) or the general K / W."""
+    k = (s.get("k_by_coin") or {}).get(u, s["k"])
+    w = (s.get("w_by_coin") or {}).get(u, s["w"])
+    return float(k), float(w)
+
+
 def half_spread(u, px):
     floor, rel, cap, band, mid, big = SPREAD[u]
     h = max(floor, min(rel * px, cap)) if px < band else max(mid, big * px)
@@ -152,7 +166,9 @@ class Day:
 
     def __init__(self, u, day):
         self.u, self.day = u, day
-        self.path = os.path.join(CACHE, u, day.strftime("%Y-%m-%d") + ".pkl")
+        # Gold settles at 16:00 UTC: its own cache folder (an older one held data only up to 12:05)
+        folder = u if expiry_hour(u) == 12 else f"{u}_{expiry_hour(u)}"
+        self.path = os.path.join(CACHE, folder, day.strftime("%Y-%m-%d") + ".pkl")
         self.data = {"spot": None, "opts": {}}
         if os.path.exists(self.path):
             try:
@@ -162,7 +178,7 @@ class Day:
                 pass
         self.dirty = False
         self.t0 = int(day.timestamp())
-        self.texp = self.t0 + EXPIRY_HOUR * 3600
+        self.texp = self.t0 + expiry_hour(u) * 3600
 
     def spot(self, need_from=None):
         """Perp 5-minute closes from `need_from` (default: 3 days before 00:00 UTC) to expiry."""
@@ -226,7 +242,7 @@ def simulate_day(u, day, s):
         if not sigma:
             return {"skip": "not enough history for volatility"}
         em_real = expected_move(spot, sigma, (texp - te) / 3600)
-        k, w, step = float(s["k"]), float(s["w"]), STEP[u]
+        k, w, step = coin_kw(s, u) + (STEP[u],)
         atm = round(spot / step) * step
         ac, ac_s = d.first_listed("C", atm, +1, te, tries=3)
         ap, ap_s = d.first_listed("P", atm, -1, te, tries=3)
@@ -333,7 +349,7 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
     d0 = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     d1 = datetime.strptime(to_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     last_full = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    if datetime.now(timezone.utc).hour < EXPIRY_HOUR + 1:
+    if datetime.now(timezone.utc).hour < max(expiry_hour(x) for x in unders) + 1:
         last_full -= timedelta(days=1)   # today's expiry has not settled yet
     d1 = min(d1, last_full)
     days = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []

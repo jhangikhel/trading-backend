@@ -93,6 +93,10 @@ def save_settings(updates, phrase=None):
                 raise ValueError("entry_hours_utc must be a list of hours")
             if not v or len(v) > 6 or any(not 0 <= x <= 10 for x in v):
                 raise ValueError("choose 1 to 6 entry hours between 0 and 10 UTC")
+        elif k in ("k_by_coin", "w_by_coin"):
+            if not isinstance(v, dict):
+                raise ValueError(f"{k} must be an object like {{\"XAUT\": 0.5}}")
+            v = {c: float(x) for c, x in v.items() if c in bt.UNDERLYINGS and 0.25 <= float(x) <= 4.0}
         elif k == "sides":
             if v not in ("trend", "both"):
                 raise ValueError("sides must be trend or both")
@@ -148,7 +152,7 @@ def account_equity(mode):
 # ---------------------------------------------------------------- planning
 def _today_expiry(u, now=None):
     now = now or datetime.now(timezone.utc)
-    exp = now.replace(hour=bt.EXPIRY_HOUR, minute=0, second=0, microsecond=0)
+    exp = now.replace(hour=bt.expiry_hour(u), minute=0, second=0, microsecond=0)
     for e in om.expiries(u):
         t = datetime.fromisoformat(e["expiry"].replace("Z", "+00:00"))
         if t == exp:
@@ -193,7 +197,8 @@ def plan(u, s=None, mode=None):
     if not em:
         out["problems"].append("Can't measure the expected move (no at-the-money quotes / no price history).")
         return out
-    k = bt.pick_strikes(spot, em, sorted(calls), sorted(puts), float(s["k"]), float(s["w"]), bt.STEP[u])
+    k_, w_ = bt.coin_kw(s, u)
+    k = bt.pick_strikes(spot, em, sorted(calls), sorted(puts), k_, w_, bt.STEP[u])
     if not k:
         out["problems"].append("The option chain doesn't reach the needed strikes.")
         return out
