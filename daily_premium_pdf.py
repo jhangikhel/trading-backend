@@ -315,7 +315,7 @@ def build_pdf(report, path=None):
         "data (checked on Dec-Jul and Aug-Dec separately), so live results will very likely be lower than this report.",
         "<b>Tail risk</b>: most trades win small; one loss costs several wins. "
         + ("With these (default) settings, shuffling the order of the trading days 2,000 times gave a median max "
-           "drawdown of about 13% and almost no chance of exceeding 30%." if _is_default(st) else
+           "drawdown of about 16% and about a 1% chance of exceeding 30%." if _is_default(st) else
            "The drawdown above is the one this exact sequence of days produced; another order of the same days "
            "can produce a deeper one."),
         "<b>Live differences</b>: fills can be worse than the modelled spread on fast days; lots are capped live "

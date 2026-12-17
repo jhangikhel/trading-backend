@@ -73,7 +73,7 @@ DEFAULTS = {
     "k": 1.0,                # short strike at K x expected move
     "w": 1.0,                # wing W x expected move beyond the short
     "tp": 0.7,               # take profit when 70% of the credit is kept
-    "risk_pct": 8.0,         # max loss of one trade, % of the strategy capital (per coin)
+    "risk_pct": 10.0,        # max loss of one trade, % of the strategy capital (per coin)
     "capital_pct": 20.0,     # share of the account the strategy uses
     "underlyings": ["BTC", "ETH"],
     "em_source": "straddle",  # expected move from the ATM straddle (market) or "realized" volatility
@@ -86,7 +86,7 @@ DEFAULTS = {
     "size_on_stop": False,    # size by the loss at the stop instead of the full max loss
     "sl_confirm": 1,          # stop only after this many 5-minute checks in a row at/above the stop
     "usd_stop": None,         # close a trade when its open loss reaches this many USD (checked every 5 min)
-    "max_risk_usd": 250.0,    # size cap: a trade's maximum possible loss never above this many USD (None = off)
+    "max_risk_usd": 300.0,    # size cap: a trade's maximum possible loss never above this many USD (None = off)
     "max_trades_per_day": 3,  # at most this many trades open in one day (all coins together)
     "one_per_coin": True,     # skip an entry while the same coin's earlier trade is still open
     "one_open_total": False,  # skip an entry while ANY trade (either coin) is still open
