@@ -63,6 +63,13 @@ DEFAULT_CONFIG = {
     "breakout_t1_r": 0.75,       # first target, x the risk (65% closes there, stop -> breakeven)
     "breakout_stop_atr": 1.0,    # stop, x ATR back across the broken line
     "breakout_vol_mult": 1.5,    # breakout candle volume >= this x its average (0 = off)
+    # Skip any entry whose stop is closer than this % of the price: fees are
+    # charged on the position size, and a tight stop means a big position, so
+    # the fees eat the trade. 0 = off. (User request 2026-12-16: 12-month
+    # backtest about the same profit, fees -35%.)
+    "min_stop_pct": 0.5,
+    # Marker for the one-time "switch Breakout on, signals only" (init_db).
+    "breakout_rollout_done": True,
 }
 
 MAX_LEVERAGE = 100
@@ -108,6 +115,12 @@ def init_db():
             # only while trading in PAPER mode; in live mode it stays off for the
             # user to switch on from the header. Runs on the first start that adds
             # the marker key, so a later manual "off" sticks.
+            # One-time (user request 2026-12-16): switch the Breakout strategy on.
+            # It stays paper only - in live mode the scheduler logs its signals
+            # and places no order. A later manual "off" sticks.
+            if existing and "breakout_rollout_done" not in existing:
+                conn.execute(risk_config.update().where(risk_config.c.config_key == "breakout_enabled")
+                             .values(config_value=True, updated_at=db.now_utc()))
             if existing and "vol_regime_rollout_done" not in existing:
                 mode = conn.execute(select(trading_mode.c.mode).where(trading_mode.c.id == 1)).scalar()
                 if (mode or "paper") == "paper":

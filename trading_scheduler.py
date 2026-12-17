@@ -175,7 +175,7 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
     price = _mark_price(symbol)
     # Same fill rule as the backtest (strategy_core.market_entry): market at the
     # confirmation bar's close, skip if past SL/T1, T1 >= 1.5x the stop distance.
-    filled, why_not = strategy_core.market_entry(setup, price)
+    filled, why_not = strategy_core.market_entry(setup, price, min_stop_pct=float(cfg.get("min_stop_pct") or 0))
     if filled is None:
         return "skip", f"{strategy.label}: signal on the closed bar, but {why_not}"
     sl, t1, t2, t3, moved = filled["sl"], filled["t1"], filled["t2"], filled["t3"], filled["targets_moved"]

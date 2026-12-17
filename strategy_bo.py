@@ -168,7 +168,7 @@ class Breakout:
     tiers = SIGNALS        # backtest breakdown by line type (setup["confluence_tier"] = the line kind)
 
     def __init__(self, signals=None, trend=False, vol_mult=None, break_min=BREAK_MIN, stop="line", t1_r=T1_R,
-                 fade=False, stop_atr=STOP_ATR):
+                 fade=False, stop_atr=STOP_ATR, sides=("BUY", "SELL")):
         """signals: which line kinds may trade (all are drawn). Research knobs:
         trend - only with the 4H trend (close vs its EMA50); vol_mult - breakout
         candle volume >= vol_mult x its 20-candle average; break_min - how far
@@ -181,6 +181,7 @@ class Breakout:
             raise ValueError(f"unknown breakout signals: {sorted(unknown)}")
         self.trend, self.vol_mult, self.break_min = trend, vol_mult, break_min
         self.stop, self.t1_r, self.fade, self.stop_atr = stop, t1_r, fade, stop_atr
+        self.sides = tuple(sides)     # ("BUY", "SELL") both; ("SELL",) breakdowns only
 
     @classmethod
     def configured(cls):
@@ -317,6 +318,8 @@ class Breakout:
             return None, False
         ln = max(hits, key=lambda x: (PRIORITY[x["kind"]], x["touches"]))
         buy = ln["side"] == "BUY"
+        if ("BUY" if buy else "SELL") not in self.sides:
+            return None, True
         if self.trend and plan.get("trend_4h") != ("up" if buy else "down"):
             return None, True
         if self.vol_mult:

@@ -64,6 +64,8 @@ class ConfigIn(BaseModel):
     risk_per_trade_pct: float | None = Field(None, gt=0, le=10, description="Max 10% per trade, hard-capped")
     max_concurrent_positions: int | None = Field(None, ge=1, le=10)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=50)
+    min_stop_pct: float | None = Field(None, ge=0, le=3,
+                                       description="Skip entries whose stop is closer than this % of the price (0 = off)")
     paper_starting_equity: float | None = Field(None, gt=0)
     leverage: float | None = Field(None, ge=1, le=rm.MAX_LEVERAGE,
                                    description="Futures leverage (margin = position value / leverage); live entries "

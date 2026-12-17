@@ -87,7 +87,8 @@ def _build(job):
     return symbol, bars, plans
 
 
-def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_loss_pct, start_equity, symbols):
+def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_loss_pct, start_equity, symbols,
+             min_stop_pct=0.0):
     """Hour-by-hour replay. Returns (trades, decisions, curve, equity, max_dd)."""
     strategies = live_strategies()
     start = pd.Timestamp(from_date, tz="UTC")
@@ -162,7 +163,7 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                 if gate:
                     decisions.append({**row, "action": "SKIP", "reason": f"[{s.label}] {d['bar_time']}: signal, but {gate}"})
                     break
-                setup, why_not = sc.market_entry(d["setup"], float(bar["close"]))
+                setup, why_not = sc.market_entry(d["setup"], float(bar["close"]), min_stop_pct=min_stop_pct)
                 if setup is None:
                     decisions.append({**row, "action": "SKIP",
                                       "reason": f"[{s.label}] {d['bar_time']}: signal on the closed bar, but {why_not}"})
@@ -210,6 +211,7 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
         "max_concurrent_positions": int(max_positions if max_positions is not None else cfg.get("max_concurrent_positions", 3)),
         "max_daily_loss_pct": float(daily_loss_pct if daily_loss_pct is not None else cfg.get("max_daily_loss_pct", 8.0)),
         "start_equity": float(start_equity if start_equity is not None else cfg.get("paper_starting_equity", 1000.0)),
+        "min_stop_pct": float(cfg.get("min_stop_pct") or 0),
         "strategies": [s.name for s in live_strategies()],
         "symbols": list(symbols or sc.SYMBOLS),
     }
@@ -229,7 +231,7 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
     symbol_data = {sym: (sym, bars, plans) for sym, bars, plans in built}
     trades, decisions, curve, equity, max_dd = simulate(
         symbol_data, from_date, to_date, settings["risk_per_trade_pct"], settings["max_concurrent_positions"],
-        settings["max_daily_loss_pct"], settings["start_equity"], symbols)
+        settings["max_daily_loss_pct"], settings["start_equity"], symbols, settings["min_stop_pct"])
     summary = sc.per_hour(sc.summarize(portfolio, trades, equity, max_dd), timeframe)
     start_eq = settings["start_equity"]
     by_strategy = {}

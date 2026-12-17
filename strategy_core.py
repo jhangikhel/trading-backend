@@ -268,7 +268,14 @@ def warm_cache(strategies, symbols, data_dir, workers=None, timeframe="1h"):
 
 
 # ---------------------------------------------------------------- entry fill
-def market_entry(setup, price):
+# Minimum stop distance (% of the price): fees are charged on the position
+# size, and a tight stop means a big position, so below this the fees eat the
+# trade - it is skipped. Live and the backtests pass the risk config's
+# min_stop_pct; MIN_STOP_PCT is the fallback when a caller passes none.
+MIN_STOP_PCT = 0.0
+
+
+def market_entry(setup, price, min_stop_pct=None):
     """THE entry fill, shared by the backtest and live trading so both enter
     at the same price by construction: a signal is only known when its 1H bar
     CLOSES (confirmation), so the trade is opened at market right then - live
@@ -280,6 +287,10 @@ def market_entry(setup, price):
     sl, t1 = setup["sl"], setup["t1"]
     if not ((sl < price < t1) if buy else (t1 < price < sl)):
         return None, f"price {price:g} is already past the stop {sl:g} / T1 {t1:g} - no entry."
+    floor = MIN_STOP_PCT if min_stop_pct is None else min_stop_pct
+    if floor and abs(price - sl) / price * 100 < floor:
+        return None, (f"stop only {abs(price - sl) / price * 100:.2f}% away (minimum {floor:g}%) - "
+                      "too tight, fees would eat the trade.")
     # A strategy may set its own minimum T1 (setup["min_t1_r"], e.g. the
     # Breakout strategy's quick first target); everything else keeps 1.5R.
     t1, t2, t3, moved = enforce_min_reward("buy" if buy else "sell", price, sl, t1, setup["t2"], setup["t3"],
@@ -412,7 +423,7 @@ def cooldown_until(strategy, closed):
     return until
 
 
-def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h", entry="market"):
+def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h", entry="market", min_stop_pct=None):
     """Walk-forward replay of one symbol. Returns (trades, rejected_by_filters,
     decisions): decisions has one row per evaluated bar (decide()) plus one per
     partial/final exit, worded like the live decision log.
@@ -465,7 +476,7 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h",
             if (bar["low"] <= st["sl"]) if buy else (bar["high"] >= st["sl"]):
                 if (bar["low"] <= lim) if buy else (bar["high"] >= lim):
                     # filled and stopped in the same candle (conservative)
-                    filled, _ = market_entry(st, lim)
+                    filled, _ = market_entry(st, lim, min_stop_pct)
                     if filled:
                         open_trade = opened(filled, now, i, "limit")
                         _exit_part(open_trade, "SL", filled["sl"], 1.0, now)
@@ -473,7 +484,7 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h",
                         closed_now()
                 pending = None
             elif (bar["low"] <= lim) if buy else (bar["high"] >= lim):
-                filled, why_not = market_entry(st, lim)
+                filled, why_not = market_entry(st, lim, min_stop_pct)
                 pending = None
                 if filled:
                     open_trade = opened(filled, now, i, "limit")
@@ -505,7 +516,7 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h",
                                       "reason": f"{reason} Limit order @ {lim:g} for {LIMIT_BARS} candles."})
                     break
                 if setup:   # filled like live: at market when the confirming candle closes
-                    setup, why_not = market_entry(setup, float(sub["close"]))
+                    setup, why_not = market_entry(setup, float(sub["close"]), min_stop_pct)
                     if setup is None:
                         action = "SKIP"
                         reason = f"[{strategy.label}] {d['bar_time']}: signal on the closed bar, but {why_not}"
@@ -537,7 +548,7 @@ def load_ltf(data_dir, symbol):
 
 
 def _simulate_job(job):
-    strategy, symbol, data_dir, timeframe, entry = job
+    strategy, symbol, data_dir, timeframe, entry, min_stop_pct = job
     try:
         df_1h, df_4h = _load_pair(data_dir, symbol, timeframe)
     except FileNotFoundError:
@@ -545,7 +556,8 @@ def _simulate_job(job):
     if len(df_1h) < 50 or len(df_4h) < 20:
         return [], 0, []
     df_15m = (load_ltf(data_dir, symbol) if timeframe == "1h" and getattr(strategy, "needs_ltf", False) else None)
-    return simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m, timeframe=timeframe, entry=entry)
+    return simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m, timeframe=timeframe, entry=entry,
+                           min_stop_pct=min_stop_pct)
 
 
 def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entry="market"):
@@ -566,7 +578,12 @@ def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entr
     warm_cache([strategy], SYMBOLS, data_dir, timeframe=timeframe)
 
     all_trades, rejected = [], 0
-    jobs = [(strategy, symbol, data_dir, timeframe, entry) for symbol in SYMBOLS]
+    try:                                  # the live minimum stop distance (risk config), so backtests match live
+        import risk_manager as rm
+        min_stop = float(rm.get_config().get("min_stop_pct") or 0)
+    except Exception:
+        min_stop = 0.0
+    jobs = [(strategy, symbol, data_dir, timeframe, entry, min_stop) for symbol in SYMBOLS]
     workers = max(1, min(len(jobs), os.cpu_count() or 1))
     results = None
     if workers > 1:
@@ -613,6 +630,7 @@ def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entr
     summary = per_hour(summarize(strategy, all_trades, equity, max_dd), timeframe)
     summary.update({"run_id": run_id, "from_date": from_date, "to_date": to_date,
                     "timeframe": timeframe, "timeframe_label": TIMEFRAMES[timeframe]["label"], "entry_type": entry,
+                    "min_stop_pct": min_stop,
                     "signals_rejected_by_filters": rejected,
                     "total_fees": round(sum(t.get("fees", 0) for t in all_trades), 2),
                     "fees_note": ("P&L after estimated fees: 0.02% maker on limit entries and target exits, "
