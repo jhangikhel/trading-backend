@@ -86,7 +86,7 @@ DEFAULTS = {
     "size_on_stop": False,    # size by the loss at the stop instead of the full max loss
     "sl_confirm": 1,          # stop only after this many 5-minute checks in a row at/above the stop
     "usd_stop": None,         # close a trade when its open loss reaches this many USD (checked every 5 min)
-    "max_risk_usd": 300.0,    # size cap: a trade's maximum possible loss never above this many USD (None = off)
+    "max_risk_usd": 400.0,    # size cap: a trade's maximum possible loss never above this many USD (None = off)
     "max_trades_per_day": 3,  # at most this many trades open in one day (all coins together)
     "one_per_coin": True,     # skip an entry while the same coin's earlier trade is still open
     "one_open_total": False,  # skip an entry while ANY trade (either coin) is still open
