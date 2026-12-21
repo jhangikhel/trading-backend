@@ -631,6 +631,7 @@ dp_trades = Table(
     Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
     Column("closed_at", UtcDateTime, nullable=True),
     Column("strategy", String(16), nullable=True),            # null = same-day strategy, "overnight" = daily_premium_overnight.py
+    Column("entry_minute", Integer, nullable=True),           # minute of the entry time (null = 0)
     Index("ix_dp_trades_day", "underlying", "trade_day", "mode"),
     Index("ix_dp_trades_status", "status"),
 )

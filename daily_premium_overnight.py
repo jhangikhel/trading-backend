@@ -1,15 +1,17 @@
 """
 Daily Premium - overnight ETH call spread (PAPER ONLY)
 ======================================================
-One extra trade a day next to the same-day strategy (daily_premium.py):
-  * 17:00 UTC (22:30 IST): sell an ETH call spread on the option that expires
-    the next day at 12:00 UTC (17:30 IST), about 19 hours later.
+Up to four extra trades a night next to the same-day strategy (daily_premium.py):
+  * 17:00, 17:30, 18:30 and 20:30 UTC (22:30, 23:00, 00:00 and 02:00 IST): sell
+    an ETH call spread on the option that expires the next day at 12:00 UTC
+    (17:30 IST). The four usually win or lose together, so the risk settings
+    are for the whole night and each trade gets a quarter of them.
   * Expected move: the last 3 days' realized volatility and the price at
     13:00 UTC, scaled to the time left. Short strike nearest spot + 0.5 x the
     expected move, long strike nearest spot + 1.5 x.
   * Only on "cheap" evenings: the credit (as a share of the expected move)
-    must be below the median of the last 60 evenings that qualified. Every
-    qualifying evening is remembered, also when no trade is made.
+    must be below the median of the last 60 evenings that qualified at the same
+    entry time. Every qualifying evening is remembered, also without a trade.
   * Held to expiry - no stop, no take profit (the tests showed both cost more
     than they save). The maximum loss is fixed by the bought strike.
 
@@ -21,7 +23,7 @@ ever sent to the exchange and the result is not part of the account P&L.
 import statistics
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, update
 
 import daily_premium_bt as bt
 import db
@@ -31,35 +33,88 @@ from db import dp_settings, dp_trades
 
 STRATEGY = "overnight"
 U = "ETH"
-ENTRY_HOUR = 17          # UTC = 22:30 IST
+ENTRIES = [(17, 0), (17, 30), (18, 30), (20, 30)]   # UTC = 22:30, 23:00, 00:00, 02:00 IST
 VOL_HOUR = 13            # volatility and price for the expected move are taken here
-WINDOW_MIN = 30
+WINDOW_MIN = 30          # not longer than the gap between two entries
 RETRY_MIN = 20           # keep trying this long when a quote is missing
 EXPIRY_HOUR = 12
 SETTLE_DELAY_MIN = 6     # let the last 5-minute candle finish
 SHORT_AT, LONG_AT = 0.5, 1.5
 Z_WINDOW, Z_MIN = 60, 11
 SETTINGS_ID = 2          # dp_settings row (1 = the same-day strategy)
-DEFAULTS = {"enabled": False, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 500}
+DEFAULTS = {"enabled": False, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 500}   # per night
 
-# credit / expected move of the last qualifying evenings in the backtest
-SEED_Z = [
-    ("2026-10-08", 0.1766), ("2026-10-10", 0.0352), ("2026-10-11", 0.0627), ("2026-10-12", 0.0996),
-    ("2026-10-13", 0.2009), ("2026-10-14", 0.1469), ("2026-10-15", 0.1957), ("2026-10-16", 0.0834),
-    ("2026-10-17", 0.0436), ("2026-10-18", 0.0460), ("2026-10-20", 0.1367), ("2026-10-21", 0.1007),
-    ("2026-10-22", 0.0991), ("2026-10-23", 0.1965), ("2026-10-24", 0.0607), ("2026-10-26", 0.1524),
-    ("2026-10-27", 0.1743), ("2026-10-28", 0.0817), ("2026-10-29", 0.1267), ("2026-10-30", 0.1149),
-    ("2026-10-31", 0.0966), ("2026-11-02", 0.1014), ("2026-11-03", 0.1946), ("2026-11-04", 0.2412),
-    ("2026-11-05", 0.1318), ("2026-11-07", 0.0410), ("2026-11-09", 0.0800), ("2026-11-10", 0.1376),
-    ("2026-11-12", 0.0906), ("2026-11-13", 0.2379), ("2026-11-14", 0.0756), ("2026-11-16", 0.1796),
-    ("2026-11-17", 0.0811), ("2026-11-18", 0.0810), ("2026-11-19", 0.1168), ("2026-11-20", 0.1310),
-    ("2026-11-22", 0.0862), ("2026-11-23", 0.0672), ("2026-11-24", 0.0731), ("2026-11-25", 0.1249),
-    ("2026-11-26", 0.0864), ("2026-11-27", 0.0938), ("2026-11-29", 0.0652), ("2026-11-30", 0.2124),
-    ("2026-12-01", 0.1633), ("2026-12-02", 0.1736), ("2026-12-04", 0.0970), ("2026-12-05", 0.1475),
-    ("2026-12-06", 0.1167), ("2026-12-07", 0.0983), ("2026-12-08", 0.0319), ("2026-12-09", 0.1143),
-    ("2026-12-10", 0.1502), ("2026-12-11", 0.1794), ("2026-12-13", 0.0336), ("2026-12-14", 0.2648),
-    ("2026-12-15", 0.1118), ("2026-12-16", 0.2174), ("2026-12-18", 0.1214), ("2026-12-19", 0.1587),
-]
+# credit / expected move of the last qualifying evenings in the backtest, per entry time (UTC)
+SEED_Z = {
+    "17:00": [
+        ("2026-10-08", 0.1766), ("2026-10-10", 0.0352), ("2026-10-11", 0.0627), ("2026-10-12", 0.0996),
+        ("2026-10-13", 0.2009), ("2026-10-14", 0.1469), ("2026-10-15", 0.1957), ("2026-10-16", 0.0834),
+        ("2026-10-17", 0.0436), ("2026-10-18", 0.0460), ("2026-10-20", 0.1367), ("2026-10-21", 0.1007),
+        ("2026-10-22", 0.0991), ("2026-10-23", 0.1965), ("2026-10-24", 0.0607), ("2026-10-26", 0.1524),
+        ("2026-10-27", 0.1743), ("2026-10-28", 0.0817), ("2026-10-29", 0.1267), ("2026-10-30", 0.1149),
+        ("2026-10-31", 0.0966), ("2026-11-02", 0.1014), ("2026-11-03", 0.1946), ("2026-11-04", 0.2412),
+        ("2026-11-05", 0.1318), ("2026-11-07", 0.0410), ("2026-11-09", 0.0800), ("2026-11-10", 0.1376),
+        ("2026-11-12", 0.0906), ("2026-11-13", 0.2379), ("2026-11-14", 0.0756), ("2026-11-16", 0.1796),
+        ("2026-11-17", 0.0811), ("2026-11-18", 0.0810), ("2026-11-19", 0.1168), ("2026-11-20", 0.1310),
+        ("2026-11-22", 0.0862), ("2026-11-23", 0.0672), ("2026-11-24", 0.0731), ("2026-11-25", 0.1249),
+        ("2026-11-26", 0.0864), ("2026-11-27", 0.0938), ("2026-11-29", 0.0652), ("2026-11-30", 0.2124),
+        ("2026-12-01", 0.1633), ("2026-12-02", 0.1736), ("2026-12-04", 0.0970), ("2026-12-05", 0.1475),
+        ("2026-12-06", 0.1167), ("2026-12-07", 0.0983), ("2026-12-08", 0.0319), ("2026-12-09", 0.1143),
+        ("2026-12-10", 0.1502), ("2026-12-11", 0.1794), ("2026-12-13", 0.0336), ("2026-12-14", 0.2648),
+        ("2026-12-15", 0.1118), ("2026-12-16", 0.2174), ("2026-12-18", 0.1214), ("2026-12-19", 0.1587),
+    ],
+    "17:30": [
+        ("2026-10-10", 0.1426), ("2026-10-11", 0.0632), ("2026-10-12", 0.0974), ("2026-10-13", 0.1740),
+        ("2026-10-14", 0.1123), ("2026-10-15", 0.1080), ("2026-10-16", 0.0885), ("2026-10-17", 0.0620),
+        ("2026-10-18", 0.0581), ("2026-10-19", 0.1242), ("2026-10-20", 0.1784), ("2026-10-21", 0.0799),
+        ("2026-10-22", 0.1317), ("2026-10-23", 0.2328), ("2026-10-24", 0.0512), ("2026-10-26", 0.1656),
+        ("2026-10-27", 0.1515), ("2026-10-28", 0.0918), ("2026-10-29", 0.1061), ("2026-10-30", 0.1568),
+        ("2026-10-31", 0.1079), ("2026-11-02", 0.1053), ("2026-11-03", 0.1725), ("2026-11-04", 0.2272),
+        ("2026-11-07", 0.0335), ("2026-11-09", 0.2468), ("2026-11-10", 0.0992), ("2026-11-12", 0.1059),
+        ("2026-11-13", 0.0920), ("2026-11-14", 0.0942), ("2026-11-16", 0.1666), ("2026-11-17", 0.0735),
+        ("2026-11-18", 0.0952), ("2026-11-19", 0.2329), ("2026-11-20", 0.1626), ("2026-11-22", 0.0748),
+        ("2026-11-23", 0.1207), ("2026-11-24", 0.1062), ("2026-11-25", 0.1341), ("2026-11-26", 0.1405),
+        ("2026-11-27", 0.0824), ("2026-11-29", 0.0509), ("2026-11-30", 0.2241), ("2026-12-01", 0.2059),
+        ("2026-12-02", 0.1512), ("2026-12-03", 0.2280), ("2026-12-04", 0.2557), ("2026-12-05", 0.1487),
+        ("2026-12-06", 0.1272), ("2026-12-07", 0.0766), ("2026-12-08", 0.0327), ("2026-12-09", 0.1065),
+        ("2026-12-10", 0.2050), ("2026-12-11", 0.1755), ("2026-12-12", 0.1756), ("2026-12-13", 0.0288),
+        ("2026-12-14", 0.1089), ("2026-12-15", 0.3465), ("2026-12-16", 0.1295), ("2026-12-19", 0.1124),
+    ],
+    "18:30": [
+        ("2026-10-05", 0.0662), ("2026-10-06", 0.2127), ("2026-10-07", 0.1781), ("2026-10-08", 0.2182),
+        ("2026-10-10", 0.0982), ("2026-10-11", 0.0733), ("2026-10-12", 0.1182), ("2026-10-13", 0.1867),
+        ("2026-10-14", 0.0986), ("2026-10-16", 0.1038), ("2026-10-17", 0.0520), ("2026-10-20", 0.1408),
+        ("2026-10-21", 0.1335), ("2026-10-22", 0.1338), ("2026-10-23", 0.1852), ("2026-10-24", 0.0339),
+        ("2026-10-25", 0.0735), ("2026-10-26", 0.1515), ("2026-10-27", 0.1512), ("2026-10-28", 0.0567),
+        ("2026-10-29", 0.2080), ("2026-10-30", 0.0909), ("2026-10-31", 0.0543), ("2026-11-01", 0.0291),
+        ("2026-11-02", 0.0761), ("2026-11-04", 0.3752), ("2026-11-09", 0.0759), ("2026-11-10", 0.0821),
+        ("2026-11-12", 0.0785), ("2026-11-13", 0.1173), ("2026-11-14", 0.0641), ("2026-11-16", 0.1755),
+        ("2026-11-17", 0.0952), ("2026-11-18", 0.1065), ("2026-11-19", 0.1896), ("2026-11-20", 0.1775),
+        ("2026-11-22", 0.1277), ("2026-11-23", 0.1176), ("2026-11-24", 0.1480), ("2026-11-25", 0.1326),
+        ("2026-11-26", 0.0908), ("2026-11-29", 0.0443), ("2026-11-30", 0.1496), ("2026-12-01", 0.1314),
+        ("2026-12-02", 0.1535), ("2026-12-03", 0.1869), ("2026-12-04", 0.2255), ("2026-12-05", 0.1118),
+        ("2026-12-06", 0.1041), ("2026-12-07", 0.0699), ("2026-12-08", 0.0398), ("2026-12-09", 0.1660),
+        ("2026-12-10", 0.1438), ("2026-12-11", 0.1146), ("2026-12-13", 0.1223), ("2026-12-14", 0.1453),
+        ("2026-12-15", 0.3356), ("2026-12-16", 0.1123), ("2026-12-18", 0.1334), ("2026-12-19", 0.1456),
+    ],
+    "20:30": [
+        ("2026-10-05", 0.0690), ("2026-10-06", 0.2351), ("2026-10-07", 0.1593), ("2026-10-08", 0.0954),
+        ("2026-10-10", 0.0753), ("2026-10-11", 0.0544), ("2026-10-12", 0.1530), ("2026-10-13", 0.1462),
+        ("2026-10-14", 0.1112), ("2026-10-16", 0.1404), ("2026-10-17", 0.0428), ("2026-10-20", 0.1490),
+        ("2026-10-21", 0.1369), ("2026-10-22", 0.0945), ("2026-10-23", 0.1917), ("2026-10-24", 0.1204),
+        ("2026-10-25", 0.1072), ("2026-10-26", 0.1221), ("2026-10-28", 0.1475), ("2026-10-29", 0.2163),
+        ("2026-10-30", 0.1249), ("2026-10-31", 0.0714), ("2026-11-02", 0.2215), ("2026-11-04", 0.2024),
+        ("2026-11-05", 0.1760), ("2026-11-08", 0.0618), ("2026-11-09", 0.2502), ("2026-11-10", 0.0800),
+        ("2026-11-12", 0.0872), ("2026-11-13", 0.0598), ("2026-11-14", 0.0535), ("2026-11-16", 0.2570),
+        ("2026-11-17", 0.0973), ("2026-11-18", 0.0949), ("2026-11-19", 0.0901), ("2026-11-22", 0.0530),
+        ("2026-11-23", 0.1131), ("2026-11-24", 0.0710), ("2026-11-25", 0.0894), ("2026-11-26", 0.0951),
+        ("2026-11-27", 0.0240), ("2026-11-29", 0.0333), ("2026-11-30", 0.2338), ("2026-12-01", 0.1440),
+        ("2026-12-02", 0.1433), ("2026-12-03", 0.0561), ("2026-12-04", 0.2527), ("2026-12-06", 0.1141),
+        ("2026-12-07", 0.1003), ("2026-12-09", 0.1525), ("2026-12-10", 0.1450), ("2026-12-11", 0.1372),
+        ("2026-12-12", 0.1066), ("2026-12-13", 0.0258), ("2026-12-14", 0.1127), ("2026-12-15", 0.1954),
+        ("2026-12-16", 0.1167), ("2026-12-17", 0.1532), ("2026-12-18", 0.1138), ("2026-12-19", 0.0809),
+    ],
+}
 
 
 class NotReady(Exception):
@@ -72,11 +127,14 @@ def _load():
         row = conn.execute(select(dp_settings.c.settings).where(dp_settings.c.id == SETTINGS_ID)).first()
     d = row.settings if row and isinstance(row.settings, dict) else {}
     s = {k: d.get(k, v) for k, v in DEFAULTS.items()}
-    return s, [tuple(x) for x in (d.get("z") or SEED_Z)], row is not None
+    z = d.get("z") or {}
+    if isinstance(z, list):              # saved before there were several entry times
+        z = {"17:00": z}
+    return s, {k: [tuple(x) for x in (z.get(k) or seed)] for k, seed in SEED_Z.items()}, row is not None
 
 
 def _store(s, z, exists):
-    data = {**s, "z": [list(x) for x in z[-200:]]}
+    data = {**s, "z": {k: [list(x) for x in v[-200:]] for k, v in z.items()}}
     with db.begin() as conn:
         if exists:
             conn.execute(update(dp_settings).where(dp_settings.c.id == SETTINGS_ID).values(
@@ -96,22 +154,23 @@ def save_settings(updates):
     if updates.get("risk_pct") is not None:
         v = float(updates["risk_pct"])
         if not 0.5 <= v <= 20:
-            raise ValueError("Risk per trade must be between 0.5% and 20%.")
+            raise ValueError("Risk per night must be between 0.5% and 20%.")
         s["risk_pct"] = v
     if "max_loss_usd" in updates:
         v = updates["max_loss_usd"]
         if v is not None and float(v) < 10:
-            raise ValueError("Max loss per trade must be at least $10 (or empty for no limit).")
+            raise ValueError("Max loss per night must be at least $10 (or empty for no limit).")
         s["max_loss_usd"] = None if v is None else float(v)
     _store(s, z, exists)
     rm.log_decision(U, "DAILY_PREMIUM_SETTINGS", f"Overnight ETH call spread settings: {s}", s, strategy="daily_premium")
     return s
 
 
-def _record_z(day, z):
+def _record_z(entry, day, z):
     s, hist, exists = _load()
-    if not any(d == day for d, _ in hist):
-        _store(s, sorted(hist + [(day, round(z, 6))]), exists)
+    k = _key(entry)
+    if not any(d == day for d, _ in hist[k]):
+        _store(s, {**hist, k: sorted(hist[k] + [(day, round(z, 6))])}, exists)
 
 
 # ---------------------------------------------------------------- the plan
@@ -122,24 +181,33 @@ def _capital():
 
 
 def _lots_cap(s):
-    return min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
+    """Contract limit of one trade: its share of the night's limit."""
+    return min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10))) // len(ENTRIES)
+
+
+def _key(entry):
+    return entry.strftime("%H:%M")
+
+
+def _entry_times(now):
+    return [now.replace(hour=h, minute=m, second=0, microsecond=0) for h, m in ENTRIES]
 
 
 def next_entry(now=None):
     now = now or datetime.now(timezone.utc)
-    t = now.replace(hour=ENTRY_HOUR, minute=0, second=0, microsecond=0)
-    return t if now < t + timedelta(minutes=WINDOW_MIN) else t + timedelta(days=1)
+    ts = _entry_times(now)
+    return next((t for t in ts if now < t + timedelta(minutes=WINDOW_MIN)), ts[0] + timedelta(days=1))
 
 
 def expected_move(entry):
     """Expected move from the 13:00 UTC price and 3-day volatility to expiry."""
-    te = int(entry.replace(hour=VOL_HOUR).timestamp())
+    te = int(entry.replace(hour=VOL_HOUR, minute=0).timestamp())
     closes = bt._candles(bt.PERP[U], te - bt.VOL_DAYS * 86400, te)
     px = [closes[t] for t in sorted(closes) if t < te]
     if len(px) < 100:
         raise NotReady("Not enough price history for the expected move.")
     hours = 24 - VOL_HOUR + EXPIRY_HOUR
-    left = 24 - ENTRY_HOUR + EXPIRY_HOUR
+    left = 24 - entry.hour - entry.minute / 60 + EXPIRY_HOUR
     return bt.expected_move(px[-1], bt.realized_sigma(px), hours) * (left / hours) ** 0.5
 
 
@@ -166,7 +234,7 @@ def plan(now=None):
     """The next (or current) evening's trade at live prices. Places nothing."""
     now = now or datetime.now(timezone.utc)
     entry = next_entry(now)
-    exp = (entry + timedelta(days=1)).replace(hour=EXPIRY_HOUR)
+    exp = (entry + timedelta(days=1)).replace(hour=EXPIRY_HOUR, minute=0)
     day = exp.strftime("%Y-%m-%d")
     s, hist, _ = _load()
     p = {"underlying": U, "entry_time": entry.isoformat(), "trade_day": day, "expiry": exp.isoformat(),
@@ -195,11 +263,11 @@ def plan(now=None):
     if z is None:
         p["problems"].append("The credit is too small or too large for the distance between the strikes.")
         return p
-    before = [v for d, v in hist if d < day][-Z_WINDOW:]
+    before = [v for d, v in hist[_key(entry)] if d < day][-Z_WINDOW:]
     med = statistics.median(before) if len(before) >= Z_MIN else None
     p.update(z=z, median_z=med)
     if med is None or not z < med:
-        p["problems"].append(f"Options are not cheap tonight: credit is {100 * z:.1f}% of the expected move, "
+        p["problems"].append(f"Options are not cheap at this entry: credit is {100 * z:.1f}% of the expected move, "
                              f"needs to be below {100 * (med or 0):.1f}%.")
     bid, ask = calls[k1].get("bid"), calls[k2].get("ask")
     if not bid or not ask:
@@ -214,6 +282,7 @@ def plan(now=None):
     budget = _capital() * float(s["risk_pct"]) / 100
     if s["max_loss_usd"]:
         budget = min(budget, float(s["max_loss_usd"]))
+    budget /= len(ENTRIES)               # the settings are for the whole night
     lots = max(0, min(_lots_cap(s), int(budget / loss1)))
     if lots < 1:
         p["problems"].append("The capital is too small for one contract.")
@@ -227,10 +296,11 @@ def plan(now=None):
 
 
 # ---------------------------------------------------------------- entry
-def _insert(day, status, p, note=None):
+def _insert(entry, day, status, p, note=None):
     with db.begin() as conn:
         r = conn.execute(insert(dp_trades).values(
-            underlying=U, trade_day=day, entry_hour=ENTRY_HOUR, mode="paper", status=status, strategy=STRATEGY,
+            underlying=U, trade_day=day, entry_hour=entry.hour, entry_minute=entry.minute, mode="paper",
+            status=status, strategy=STRATEGY,
             expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
@@ -240,13 +310,14 @@ def _insert(day, status, p, note=None):
 
 
 def _enter(now):
-    start = now.replace(hour=ENTRY_HOUR, minute=0, second=0, microsecond=0)
-    if not start <= now < start + timedelta(minutes=WINDOW_MIN):
+    start = next((t for t in _entry_times(now) if t <= now < t + timedelta(minutes=WINDOW_MIN)), None)
+    if start is None:
         return
     day = (now + timedelta(days=1)).strftime("%Y-%m-%d")
     with db.begin() as conn:
-        if conn.execute(select(dp_trades.c.id).where(dp_trades.c.strategy == STRATEGY,
-                                                     dp_trades.c.trade_day == day)).first():
+        if conn.execute(select(dp_trades.c.id).where(
+                dp_trades.c.strategy == STRATEGY, dp_trades.c.trade_day == day, dp_trades.c.entry_hour == start.hour,
+                func.coalesce(dp_trades.c.entry_minute, 0) == start.minute)).first():
             return
     try:
         p = plan(now)
@@ -255,14 +326,14 @@ def _enter(now):
             return
         p = {"problems": [f"No usable prices: {e}"]}
     if p.get("z") is not None:
-        _record_z(day, p["z"])
+        _record_z(start, day, p["z"])
     if p["problems"]:
         note = " ".join(p["problems"])
-        tid = _insert(day, "skipped", {k: p.get(k) for k in ("expiry", "spot", "expected_move")}, note)
+        tid = _insert(start, day, "skipped", {k: p.get(k) for k in ("expiry", "spot", "expected_move")}, note)
         rm.log_decision(U, "DAILY_PREMIUM_SKIP", f"Overnight ETH call spread #{tid} skipped: {note}", None,
                         strategy="daily_premium")
         return
-    tid = _insert(day, "open", p)
+    tid = _insert(start, day, "open", p)
     lo, sh = p["legs"]
     rm.log_decision(U, "DAILY_PREMIUM_OPEN",
                     f"Overnight ETH call spread #{tid} (paper): sold {sh['strike']:g} @ {sh['price']}, bought "
@@ -344,10 +415,11 @@ def info():
         rows = conn.execute(select(dp_trades).where(dp_trades.c.strategy == STRATEGY)).all()
     pnls = [r.pnl_usd or 0 for r in rows if r.status in ("expired", "closed")]
     wins = sum(1 for x in pnls if x > 0)
+    opened = [{"id": r.id, "entry": r.opened_at and _utc(r.opened_at).isoformat(), "lots": r.lots, "spot": r.spot,
+               "credit": r.credit, "legs": r.legs, "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd}
+              for r in sorted(rows, key=lambda r: r.id) if r.status == "open"]
     return {"settings": s, "mode": "paper", "next_entry": next_entry().isoformat(),
-            "open": sum(1 for r in rows if r.status == "open"),
-            "open_trade": next(({"id": r.id, "lots": r.lots, "spot": r.spot, "credit": r.credit, "legs": r.legs,
-                                 "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd}
-                                for r in rows if r.status == "open"), None),
+            "entries": [t.isoformat() for t in _entry_times(datetime.now(timezone.utc))],
+            "open": len(opened), "open_trades": opened,
             "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
                       "win_rate": round(100 * wins / len(pnls), 1) if pnls else None}}
