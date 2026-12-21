@@ -372,6 +372,9 @@ def close_trade(tid, why="manual"):
         raise LookupError(f"Daily Premium trade #{tid} not found")
     if t.status != "open":
         raise ValueError(f"Trade #{tid} is {t.status}")
+    if t.strategy == "overnight":
+        import daily_premium_overnight as ov
+        return ov.close_trade(t, why)
     pos = {p.id: p for p in _leg_positions(t)}
     legs = []
     # shorts first (buy back), then longs
@@ -431,14 +434,24 @@ def monitor_pass(prices_for=None):
         _lock.release()
 
 
+def _overnight_pass():
+    """The paper-only overnight ETH trade; an error there must not stop this strategy."""
+    try:
+        import daily_premium_overnight as ov
+        ov.run_pass()
+    except Exception as e:
+        app_logger.log_error("daily_premium", f"Overnight ETH trade pass failed: {e}", {"traceback": traceback.format_exc()})
+
+
 def _pass():
+    _overnight_pass()
     with db.begin() as conn:
-        open_rows = conn.execute(select(dp_trades).where(dp_trades.c.status == "open")).all()
+        open_rows = conn.execute(select(dp_trades).where(dp_trades.c.status == "open", dp_trades.c.strategy.is_(None))).all()
     s = get_settings()
     for t in open_rows:
         _finish_if_done(t.id)
     with db.begin() as conn:
-        open_rows = conn.execute(select(dp_trades).where(dp_trades.c.status == "open")).all()
+        open_rows = conn.execute(select(dp_trades).where(dp_trades.c.status == "open", dp_trades.c.strategy.is_(None))).all()
     for t in open_rows:
         if t.expiry and t.expiry <= datetime.now(timezone.utc) + timedelta(minutes=2):
             continue  # settles at expiry
@@ -458,9 +471,9 @@ def _pass():
             with db.begin() as conn:
                 seen = conn.execute(select(dp_trades.c.id).where(
                     dp_trades.c.underlying == u, dp_trades.c.trade_day == day, dp_trades.c.mode == s["mode"],
-                    dp_trades.c.entry_hour == h)).first()
+                    dp_trades.c.entry_hour == h, dp_trades.c.strategy.is_(None))).first()
                 busy = conn.execute(select(dp_trades.c.id).where(
-                    dp_trades.c.underlying == u, dp_trades.c.mode == s["mode"],
+                    dp_trades.c.underlying == u, dp_trades.c.mode == s["mode"], dp_trades.c.strategy.is_(None),
                     dp_trades.c.status.in_(("open", "opening")))).first()
             if seen is not None:
                 continue
@@ -468,7 +481,7 @@ def _pass():
             if limit:
                 with db.begin() as conn:
                     opened = conn.execute(select(dp_trades.c.id).where(
-                        dp_trades.c.trade_day == day, dp_trades.c.mode == s["mode"],
+                        dp_trades.c.trade_day == day, dp_trades.c.mode == s["mode"], dp_trades.c.strategy.is_(None),
                         dp_trades.c.status.in_(("open", "opening", "take_profit", "expired", "closed")))).all()
                 if len(opened) >= limit:
                     _insert_trade(u, day, s["mode"], "skipped", {}, note=f"{limit} trades already today.", hour=h)
@@ -505,6 +518,7 @@ def trades(limit=200):
 
 
 def status():
+    import daily_premium_overnight as ov
     s = get_settings()
     now = datetime.now(timezone.utc)
     cands = []
@@ -514,10 +528,10 @@ def status():
     nxt = min(cands)
     with db.begin() as conn:
         done = conn.execute(select(dp_trades).where(dp_trades.c.status.in_(("take_profit", "expired", "closed")),
-                                                    dp_trades.c.mode == s["mode"])).all()
+                                                    dp_trades.c.mode == s["mode"], dp_trades.c.strategy.is_(None))).all()
     pnls = [r.pnl_usd or 0 for r in done]
     return {"settings": s, "next_entry": nxt.isoformat(), "last_check": _last.get("checked_at"),
-            "last_error": _last.get("error"), "account_mode": rm.get_mode(),
+            "last_error": _last.get("error"), "account_mode": rm.get_mode(), "overnight": ov.info(),
             "stats": {"trades": len(pnls), "wins": sum(1 for x in pnls if x > 0),
                       "win_rate": round(100 * sum(1 for x in pnls if x > 0) / len(pnls), 1) if pnls else None,
                       "pnl": round(sum(pnls), 2)}}

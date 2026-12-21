@@ -25,7 +25,9 @@ from pydantic import BaseModel, Field
 import app_logger
 import daily_premium as dp
 import daily_premium_bt as bt
+import daily_premium_overnight as ov
 import daily_premium_pdf
+import risk_manager as rm
 from db import dp_trades
 from listing import Col, GridParams, grid_params, query_table, time_range_bar
 
@@ -55,6 +57,12 @@ class SettingsIn(BaseModel):
     max_risk_usd: Optional[float] = None
     max_trades_per_day: Optional[int] = None
     phrase: Optional[str] = None
+
+
+class OvernightIn(BaseModel):
+    enabled: Optional[bool] = None
+    risk_pct: Optional[float] = None
+    max_loss_usd: Optional[float] = None   # null = no $ limit
 
 
 class CloseIn(BaseModel):
@@ -113,6 +121,22 @@ def preview(underlying: str = Query("BTC")):
         raise HTTPException(502, f"Could not price today's condor: {e}")
 
 
+@router.put("/overnight", summary="Overnight ETH call spread (paper only): on/off and risk per trade")
+def put_overnight(body: OvernightIn):
+    try:
+        return ov.save_settings(body.model_dump(exclude_unset=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/overnight/preview", summary="The next overnight ETH trade at live prices (nothing is placed)")
+def overnight_preview():
+    try:
+        return ov.plan()
+    except Exception as e:
+        raise HTTPException(502, f"Could not price the overnight trade: {e}")
+
+
 @router.get("/trades", summary="Daily Premium trades, newest first")
 def get_trades(limit: int = Query(200, ge=1, le=2000)):
     return dp.trades(limit)
@@ -126,6 +150,7 @@ TRADE_COLUMNS = {
     "underlying": Col(T.c.underlying),
     "mode": Col(T.c.mode),
     "status": Col(T.c.status),
+    "strategy": Col(T.c.strategy),
     "lots": Col(T.c.lots, "number"),
     "spot": Col(T.c.spot, "number"),
     "credit": Col(T.c.credit, "number"),
@@ -246,6 +271,8 @@ def start_backtest(body: BacktestIn):
     over = body.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "start_capital"})
     settings = {k: s[k] for k in bt.DEFAULTS if k in s}
     settings.update({k: v for k, v in over.items() if v is not None or k in ("max_credit_ratio", "max_risk_usd")})
+    # same size limit as real entries: max contracts of the strategy and of the risk settings
+    settings["lots_cap"] = min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
     if body.start_capital:
         capital = body.start_capital
     else:

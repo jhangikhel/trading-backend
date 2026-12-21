@@ -604,7 +604,7 @@ backtest_equity_points = Table(
 # Daily Premium (daily_premium.py): same-day option iron condors on BTC/ETH.
 dp_settings = Table(
     "dp_settings", metadata,
-    Column("id", Integer, primary_key=True),                 # always 1
+    Column("id", Integer, primary_key=True),                 # 1 = same-day strategy, 2 = overnight trade
     Column("settings", JSONText, nullable=False),
     Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
 )
@@ -630,6 +630,7 @@ dp_trades = Table(
     Column("note", Text, nullable=True),
     Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
     Column("closed_at", UtcDateTime, nullable=True),
+    Column("strategy", String(16), nullable=True),            # null = same-day strategy, "overnight" = daily_premium_overnight.py
     Index("ix_dp_trades_day", "underlying", "trade_day", "mode"),
     Index("ix_dp_trades_status", "status"),
 )

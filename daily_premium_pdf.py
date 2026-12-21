@@ -216,6 +216,8 @@ def build_pdf(report, path=None):
                                             f"{lim}: all open trades are closed once the day's loss reaches it (checked every 5 minutes)")])
     if st.get("max_risk_usd"):
         strat.append(["Max loss per trade", f"${float(st['max_risk_usd']):,.0f}"])
+    if st.get("lots_cap"):
+        strat.append(["Max contracts per trade", f"{int(st['lots_cap']):,}"])
     for k_, v_ in (st.get("extra_rows") or []):
         strat.append([k_, v_])
     if st.get("buy_option"):
