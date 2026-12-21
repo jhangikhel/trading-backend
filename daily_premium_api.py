@@ -66,7 +66,7 @@ class BacktestIn(BaseModel):
     to_date: date
     start_capital: Optional[float] = Field(None, gt=0)
     underlyings: Optional[List[str]] = None
-    entry_hour_utc: Optional[int] = Field(None, ge=0, le=10)
+    entry_hour_utc: Optional[int] = Field(None, ge=0, le=17)
     entry_hours_utc: Optional[List[int]] = None
     k: Optional[float] = Field(None, ge=0.25, le=3)
     w: Optional[float] = Field(None, ge=0.25, le=4)
@@ -237,6 +237,11 @@ def start_backtest(body: BacktestIn):
         raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")
     if body.from_date < date(2025, 1, 1):
         raise HTTPException(400, "Option history starts in 2025.")
+    if body.entry_hours_utc:
+        try:
+            body.entry_hours_utc = bt.check_entry_hours(body.entry_hours_utc)
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, str(e))
     s = dp.get_settings()
     over = body.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "start_capital"})
     settings = {k: s[k] for k in bt.DEFAULTS if k in s}

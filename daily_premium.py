@@ -16,7 +16,8 @@ Each pass (at most every CHECK_SECONDS):
      UTC for each entry hour (default 02:00, 04:00, 05:00, 06:00, 07:00), one credit spread per
      underlying - skipped while that coin's earlier trade is still open (the side away from the
      24-hour trend; or a full iron condor with sides=both) on the option
-     expiring at 12:00 UTC the same day. Lots: max loss <= risk_pct of the strategy capital
+     expiring at 12:00 UTC the same day (an evening entry hour, 13-17 UTC, comes
+     after that expiry and takes the next day's option). Lots: max loss <= risk_pct of the strategy capital
      (capital_pct of the account equity), capped by max_lots and the risk
      config's max_option_contracts. Longs (protection) are bought first,
      then the shorts sold; if any leg fails every filled leg is undone.
@@ -49,7 +50,7 @@ SOURCE = "daily_premium"
 LIVE_PHRASE = "SELL OPTIONS"
 
 SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 1000}
-LIMITS = {"entry_hour_utc": (0, 10), "k": (0.25, 3.0), "w": (0.25, 4.0), "tp": (0.0, 0.95),
+LIMITS = {"entry_hour_utc": (0, 17), "k": (0.25, 3.0), "w": (0.25, 4.0), "tp": (0.0, 0.95),
           "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
           "max_trades_per_day": (1, 20)}
 
@@ -87,12 +88,7 @@ def save_settings(updates, phrase=None):
             if not v:
                 raise ValueError("choose at least one of BTC, ETH")
         elif k == "entry_hours_utc":
-            try:
-                v = sorted({int(x) for x in v})
-            except (TypeError, ValueError):
-                raise ValueError("entry_hours_utc must be a list of hours")
-            if not v or len(v) > 6 or any(not 0 <= x <= 10 for x in v):
-                raise ValueError("choose 1 to 6 entry hours between 0 and 10 UTC")
+            v = bt.check_entry_hours(v)
         elif k in ("k_by_coin", "w_by_coin"):
             if not isinstance(v, dict):
                 raise ValueError(f"{k} must be an object like {{\"XAUT\": 0.5}}")
@@ -166,9 +162,12 @@ def account_equity(mode):
 
 
 # ---------------------------------------------------------------- planning
-def _today_expiry(u, now=None):
+def _next_expiry(u, now=None):
+    """The daily option to trade now: today's until it expires, then tomorrow's."""
     now = now or datetime.now(timezone.utc)
     exp = now.replace(hour=bt.expiry_hour(u), minute=0, second=0, microsecond=0)
+    if now >= exp:
+        exp += timedelta(days=1)
     for e in om.expiries(u):
         t = datetime.fromisoformat(e["expiry"].replace("Z", "+00:00"))
         if t == exp:
@@ -188,10 +187,10 @@ def plan(u, s=None, mode=None):
     s = s or get_settings()
     mode = mode or s["mode"]
     out = {"underlying": u, "ok": False, "problems": [], "mode": mode}
-    expiry, exp_t = _today_expiry(u)
+    expiry, exp_t = _next_expiry(u)
     out["expiry"] = expiry or exp_t.isoformat()
     if not expiry:
-        out["problems"].append("No option expiring today at 12:00 UTC is listed.")
+        out["problems"].append(f"No option expiring {exp_t:%d %b %H:%M} UTC is listed.")
         return out
     hours = (exp_t - datetime.now(timezone.utc)).total_seconds() / 3600
     out["hours_to_expiry"] = round(hours, 2)

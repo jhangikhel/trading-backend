@@ -5,7 +5,8 @@ At each entry time (default 02:00, 04:00, 05:00, 06:00, 07:00 UTC = 07:30,
 09:30, 10:30, 11:30, 12:30 IST; one
 trade per coin at a time - a later entry is skipped while the coin's earlier
 trade is still open) sell ONE credit spread on the option that expires the
-same day at 12:00 UTC (17:30 IST):
+same day at 12:00 UTC (17:30 IST); an evening entry (13:00-17:00 UTC = 18:30-
+22:30 IST) sells the option that expires the NEXT day at 17:30 IST:
   expected move EM = at-the-money straddle price / 0.8 (what the market prices)
   trend: perp price vs its average of the last 24 hours (5-minute closes)
     above -> sell a PUT spread: short put = first listed strike <= spot - K x EM,
@@ -60,6 +61,24 @@ SPREAD_MULT = 1.0
 FEE_RATE, FEE_CAP = 0.0001, 0.035
 EXPIRY_HOURS = {"BTC": 12, "ETH": 12, "XAUT": 16}   # UTC hour the daily options settle (Gold: 21:30 IST)
 EXPIRY_HOUR = 12                                      # BTC / ETH (kept for callers that don't pass a coin)
+
+
+# Entry hours that can be chosen (UTC). 0-10 = 05:30-15:30 IST, the option that
+# expires the same day; 13-17 = 18:30-22:30 IST, after that day's 17:30 IST
+# expiry, so the option is the next day's and the trade is held overnight.
+ENTRY_HOURS = tuple(range(0, 11)) + tuple(range(13, 18))
+
+
+def check_entry_hours(hours):
+    """Sorted unique entry hours, or ValueError."""
+    try:
+        v = sorted({int(x) for x in hours})
+    except (TypeError, ValueError):
+        raise ValueError("entry_hours_utc must be a list of hours")
+    if not v or len(v) > 6 or any(x not in ENTRY_HOURS for x in v):
+        raise ValueError("choose 1 to 6 entry times from 05:30-15:30 or 18:30-22:30 IST "
+                         "(0-10 or 13-17 UTC)")
+    return v
 
 
 def expiry_hour(u):
@@ -232,10 +251,14 @@ class Day:
 
 # ---------------------------------------------------------------- one day
 def simulate_day(u, day, s):
-    """Returns a trade dict (per 1 coin of the underlying) or a skip dict."""
+    """Returns a trade dict (per 1 coin of the underlying) or a skip dict.
+    `day` is the option's expiry day; an entry hour after that coin's expiry
+    hour means the evening before."""
     d = Day(u, day)
     try:
         te = d.t0 + int(s["entry_hour_utc"]) * 3600
+        if int(s["entry_hour_utc"]) >= expiry_hour(u):
+            te -= 86400
         look = max(VOL_DAYS * 24, int(s.get("trend_hours", 24)))
         sp = d.spot(need_from=te - look * 3600)
         texp = d.texp
@@ -260,7 +283,7 @@ def simulate_day(u, day, s):
             em = em_mkt
         else:
             em = em_real
-        t0_px = sp.get(d.t0)
+        t0_px = sp.get(te - te % 86400)   # midnight UTC of the entry's own day
         pre_move = abs(spot - t0_px) / em if t0_px else 0.0
         if s.get("max_pre_move") and pre_move > float(s["max_pre_move"]):
             return {"skip": "big move before entry"}
@@ -503,17 +526,18 @@ def _apply_usd_stop(t, usd_stop, cv, lots):
 
 
 def max_per_day(trades, n, skips=None):
-    """Keep only the first n trades of each day (by entry time)."""
+    """Keep only the first n trades of each UTC day (by entry time)."""
     if not n:
         return trades
     out, count = [], {}
     for t in sorted(trades, key=lambda t: (t["entry_time"], t["underlying"])):
-        if count.get(t["day"], 0) >= int(n):
+        day = t["entry_time"][:10]   # as live: the UTC date it was opened
+        if count.get(day, 0) >= int(n):
             if skips is not None:
                 skips.append({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
                               "reason": f"{n} trades already today"})
             continue
-        count[t["day"]] = count.get(t["day"], 0) + 1
+        count[day] = count.get(day, 0) + 1
         out.append(t)
     return out
 
@@ -525,7 +549,8 @@ def daily_loss_limit(trades, limit_pct, risk_pct, skips=None):
         return trades
     out = []
     for t in sorted(trades, key=lambda t: (t["entry_time"], t["underlying"])):
-        closed = sum(risk_pct * x["r"] for x in out if x["day"] == t["day"] and x["exit_time"] <= t["entry_time"])
+        closed = sum(risk_pct * x["r"] for x in out
+                     if x["entry_time"][:10] == t["entry_time"][:10] and x["exit_time"] <= t["entry_time"])
         if closed <= -float(limit_pct):
             if skips is not None:
                 skips.append({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),

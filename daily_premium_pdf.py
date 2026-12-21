@@ -163,8 +163,9 @@ def build_pdf(report, path=None):
 
     hours = st.get("entry_hours_utc") or [st.get("entry_hour_utc")]
     hours_ist = ", ".join(_ist_hour(h) for h in sorted(hours))
+    evening = any(int(h) >= 12 for h in hours)  # after 17:30 IST: the next day's expiry
     story = [Paragraph("Daily Premium - Backtest Report", H1),
-             Paragraph(f"Same-day BTC / ETH option credit spreads &nbsp;|&nbsp; {s['from_date']} to {s['to_date']} "
+             Paragraph(f"Daily BTC / ETH option credit spreads &nbsp;|&nbsp; {s['from_date']} to {s['to_date']} "
                        f"&nbsp;|&nbsp; generated {datetime.now(IST).strftime('%d %b %Y %H:%M')} IST", SUB),
              Spacer(1, 8)]
     d0 = datetime.strptime(s["from_date"], "%Y-%m-%d").strftime("%d %b %Y")
@@ -197,7 +198,7 @@ def build_pdf(report, path=None):
                   f"average, call credit spread when below" if st.get("sides", "trend") == "trend" else
                   "Both sides (iron condor)")
     strat = [["Strategy used", ""],
-             ["Coins", ", ".join(st["underlyings"]) + " options expiring the same day at 17:30 IST"],
+             ["Coins", ", ".join(st["underlyings"]) + " options expiring at the next 17:30 IST"],
              ["Entry times (IST)", hours_ist + " - one trade per coin at a time"
               + (f", at most {st['max_trades_per_day']} trades a day" if st.get("max_trades_per_day") else "")],
              ["What is sold", trend_rule],
@@ -244,7 +245,10 @@ def build_pdf(report, path=None):
     story += [PageBreak(), Paragraph("How the strategy trades", H2)]
     rules = [
         f"Entries every day at <b>{hours_ist} IST</b> on {', '.join(st['underlyings'])} options that expire the "
-        f"<b>same day at 17:30 IST</b> (12:00 UTC). Nothing is held overnight. <b>One trade per coin at a time</b>: "
+        + ("<b>next 17:30 IST</b> (12:00 UTC): the same day for daytime entries, the next day for evening entries, "
+           "which are held overnight. " if evening else
+           "<b>same day at 17:30 IST</b> (12:00 UTC). Nothing is held overnight. ") +
+        f"<b>One trade per coin at a time</b>: "
         f"an entry is skipped while that coin's earlier trade is still open.",
         (f"<b>Trend side only</b>: price vs its {st.get('trend_hours', 24)}-hour average. Above it a <b>put credit "
          f"spread</b> is sold below the price; below it a <b>call credit spread</b> above the price.") if trend else
