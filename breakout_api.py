@@ -28,8 +28,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 import app_logger
+import backtest_jobs
 import strategy_core
-from listing import IST
 from smc_api import _candles, _ensure_fresh
 from strategy_bo import Breakout
 
@@ -132,7 +132,6 @@ def levels(symbol: str = Query(...), bars: int = Query(300, ge=60, le=600),
 
 
 # ---------------------------------------------------------------- backtest
-MAX_BACKTEST_DAYS = 400
 _jobs = {}
 _jobs_lock = threading.Lock()
 
@@ -159,15 +158,7 @@ def _run_job(job_id, from_date, to_date, timeframe="1h"):
 
 @router.post("/backtest", summary="Start a Breakout backtest with the current settings")
 def start_backtest(body: BacktestIn):
-    if body.to_date <= body.from_date:
-        raise HTTPException(400, "to_date must be after from_date.")
-    if body.to_date > datetime.now(IST).date():
-        raise HTTPException(400, "to_date cannot be in the future.")
-    if (body.to_date - body.from_date).days > MAX_BACKTEST_DAYS:
-        raise HTTPException(400, f"Date range too large - max {MAX_BACKTEST_DAYS} days.")
-    why = strategy_core.check_timeframe(body.timeframe, body.from_date, body.to_date)
-    if why:
-        raise HTTPException(400, why)
+    backtest_jobs.check_dates(body.from_date, body.to_date, body.timeframe)
     job_id = uuid.uuid4().hex[:12]
     now = datetime.now(timezone.utc)
     with _jobs_lock:

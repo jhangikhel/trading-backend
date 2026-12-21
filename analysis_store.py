@@ -33,6 +33,7 @@ from db import (
 
 KEEP_BATCHES = 30        # newest pipeline batches kept per table
 KEEP_BACKTEST_RUNS = 200  # newest backtest runs kept
+KEEP_DECISION_ROWS = 5_000_000      # decision-log rows over all stored backtests (~0.5 KB each)
 
 
 class NoDataError(LookupError):
@@ -235,11 +236,13 @@ def save_backtest(summary, trades, equity_curve, decisions=None):
             } for i, t in enumerate(trades_n)])
         if decisions:
             # Per-bar decision log of the run (strategy_core.decide wording).
-            conn.execute(backtest_decisions.insert(), [{
-                "run_id": run_id, "seq": i, "ts": d["bar_time"], "bar_time": str(d["bar_time"])[:40],
-                "symbol": d["symbol"], "strategy": d["strategy"], "action": str(d["action"])[:32],
-                "side": d.get("side"), "price": db.num(d.get("price")), "reason": d["reason"],
-            } for i, d in enumerate(decisions)])
+            # In parts: an 800-day run has ~80,000 rows per strategy.
+            for a in range(0, len(decisions), 5000):
+                conn.execute(backtest_decisions.insert(), [{
+                    "run_id": run_id, "seq": i, "ts": d["bar_time"], "bar_time": str(d["bar_time"])[:40],
+                    "symbol": d["symbol"], "strategy": d["strategy"], "action": str(d["action"])[:32],
+                    "side": d.get("side"), "price": db.num(d.get("price")), "reason": d["reason"],
+                } for i, d in enumerate(decisions[a:a + 5000], a)])
         if curve_n:
             conn.execute(backtest_equity_points.insert(), [{
                 "run_id": run_id, "seq": i, "point_time": None if p.get("time") is None else str(p["time"])[:40],
@@ -252,6 +255,15 @@ def save_backtest(summary, trades, equity_curve, decisions=None):
             conn.execute(backtest_equity_points.delete().where(backtest_equity_points.c.run_id.in_(old)))
             conn.execute(backtest_decisions.delete().where(backtest_decisions.c.run_id.in_(old)))
             conn.execute(backtest_runs.delete().where(backtest_runs.c.run_id.in_(old)))
+        # Long runs have big decision logs: only the newest ones keep theirs.
+        total, full = 0, []
+        for rid, summ in conn.execute(select(backtest_runs.c.run_id, backtest_runs.c.summary_json)
+                                      .order_by(backtest_runs.c.created_at.desc())):
+            total += int((summ or {}).get("decisions_logged") or 0)
+            if total > KEEP_DECISION_ROWS and rid != run_id:
+                full.append(rid)
+        if full:
+            conn.execute(backtest_decisions.delete().where(backtest_decisions.c.run_id.in_(full)))
     return run_id
 
 

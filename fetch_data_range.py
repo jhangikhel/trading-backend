@@ -12,6 +12,7 @@ each other's cached candles.
 import requests
 import pandas as pd
 import time
+from concurrent.futures import ThreadPoolExecutor
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -19,6 +20,7 @@ BASE = "https://api.india.delta.exchange/v2"
 DATA_BACKTEST_ROOT = os.path.join(os.path.dirname(__file__), "data_backtest")
 
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD", "GOOGLBUSD", "TSLABUSD", "MSFTBUSD", "AAPLBUSD", "AMZNBUSD", "METABUSD"]
+FETCH_WORKERS = 4
 WARMUP_DAYS = 20  # extra 1H history before from_date (>= 300 bars: strategy_core.TRAIL_WINDOW_1H)
 WARMUP_DAYS_4H = 52  # extra 4H history (>= 300 bars: strategy_core.TRAIL_WINDOW_4H), same window live trading sees
 
@@ -50,7 +52,11 @@ def fetch_candles_range(symbol, resolution, start_unix, end_unix):
         cur_start = max(start_unix, cur_end - chunk_seconds)
         url = f"{BASE}/history/candles"
         params = {"resolution": resolution, "symbol": symbol, "start": cur_start, "end": cur_end}
-        r = requests.get(url, params=params, timeout=30)
+        for attempt in range(6):
+            r = requests.get(url, params=params, timeout=30)
+            if r.status_code != 429:
+                break
+            time.sleep(5 * (attempt + 1))      # rate limited: long ranges need hundreds of requests
         r.raise_for_status()
         data = r.json()
         if not data.get("success"):
@@ -58,6 +64,8 @@ def fetch_candles_range(symbol, resolution, start_unix, end_unix):
         rows = data["result"]
         if rows:
             all_rows.extend(rows)
+        elif all_rows:
+            break       # ~1000 empty bars before existing ones: the symbol was not listed yet
         cur_end = cur_start - 1
         time.sleep(0.05)
 
@@ -88,7 +96,7 @@ def fetch_range_for_backtest(from_date, to_date, run_id, with_15m=False, timefra
     warm_start_unix = to_unix(from_date) - WARMUP_DAYS * 86400
     warm_start_4h = to_unix(from_date) - WARMUP_DAYS_4H * 86400
 
-    for symbol in SYMBOLS:
+    def fetch_symbol(symbol):
         # 15m only for strategies that confirm entries on it (e.g. SMC "ltf"):
         # same warm-up as 1H (a 15m bar is only ever read for its own hour).
         resolutions = list(PAIRS[timeframe]) + (["15m"] if with_15m and timeframe == "1h" else [])
@@ -101,6 +109,9 @@ def fetch_range_for_backtest(from_date, to_date, run_id, with_15m=False, timefra
             fname = os.path.join(out_dir, f"{symbol}_{res}.csv")
             df.to_csv(fname, index=False)
             print(f"{symbol} {res}: {len(df)} candles -> {fname}")
+
+    with ThreadPoolExecutor(FETCH_WORKERS) as pool:
+        list(pool.map(fetch_symbol, SYMBOLS))      # list(): re-raises the first error
 
     return out_dir
 

@@ -19,6 +19,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
+import analysis_store
 import app_logger
 import auth
 import db
@@ -43,6 +44,7 @@ import condor_chart
 import build_pdf
 import backtest
 import strategy_core
+import backtest_jobs
 import build_backtest_pdf
 import news
 import trading_scheduler
@@ -53,23 +55,6 @@ import condor_trade_api
 import chart_analysis_api
 import price_triggers
 from trading_api import router as trading_router
-
-MAX_BACKTEST_DAYS = 180  # guard rail against accidentally huge/slow requests
-
-
-def _validate_backtest_dates(from_date, to_date, timeframe="1h"):
-    """Shared validation for both the PDF (/backtest) and JSON (/backtest/data)
-    backtest endpoints, so the two can never silently drift apart."""
-    if to_date <= from_date:
-        raise HTTPException(status_code=400, detail="to_date must be after from_date.")
-    # Dates are India days (IST); "today" is today in India.
-    if to_date > datetime.now(listing.IST).date():
-        raise HTTPException(status_code=400, detail="to_date cannot be in the future.")
-    if (to_date - from_date).days > MAX_BACKTEST_DAYS:
-        raise HTTPException(status_code=400, detail=f"Date range too large - max {MAX_BACKTEST_DAYS} days per request.")
-    why = strategy_core.check_timeframe(timeframe, from_date, to_date)
-    if why:
-        raise HTTPException(status_code=400, detail=why)
 
 app = FastAPI(
     title="Price Action Trade Plan & Backtest API",
@@ -298,6 +283,7 @@ app.include_router(options_api.router)
 app.include_router(smc_api.router)
 app.include_router(breakout_api.router)  # /breakout/levels (Breakouts chart)
 app.include_router(portfolio_api.router)
+app.include_router(backtest_jobs.router)  # /backtest-jobs: long backtests in the background
 app.include_router(daily_premium_api.router)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
@@ -524,12 +510,22 @@ def get_backtest(
     from_date: date = Query(..., description="Start date, inclusive, format YYYY-MM-DD"),
     to_date: date = Query(..., description="End date, inclusive, format YYYY-MM-DD"),
     timeframe: str = Query("1h", pattern="^(15m|1h|4h)$", description="Entry timeframe: 15m (+1H trend), 1h (+4H, live), 4h (+1D)"),
+    run_id: str | None = Query(None, pattern=r"^(15m_|4h_)?\d{4}-\d\d-\d\d_[0-9\-_]{1,60}$",
+                               description="A price-action run already computed - reused instead of running it again"),
 ):
-    _validate_backtest_dates(from_date, to_date, timeframe)
+    backtest_jobs.check_dates(from_date, to_date, timeframe)
 
     try:
-        summary, trades, equity_curve, data_dir = backtest.run_backtest(str(from_date), str(to_date), timeframe=timeframe)
+        if run_id:
+            try:
+                summary = analysis_store.load_backtest(run_id)[0]
+            except analysis_store.NoDataError as e:
+                raise HTTPException(status_code=404, detail=str(e)) from e
+        else:
+            summary = backtest.run_backtest(str(from_date), str(to_date), timeframe=timeframe)[0]
         out_pdf = build_backtest_pdf.main(summary["run_id"])
+    except HTTPException:
+        raise
     except Exception as e:
         traceback.print_exc()
         app_logger.log_error("backtest", f"Backtest failed: {e}",
@@ -565,7 +561,7 @@ def get_backtest_data(
     to_date: date = Query(..., description="End date, inclusive, format YYYY-MM-DD"),
     timeframe: str = Query("1h", pattern="^(15m|1h|4h)$", description="Entry timeframe: 15m (+1H trend), 1h (+4H, live), 4h (+1D)"),
 ):
-    _validate_backtest_dates(from_date, to_date, timeframe)
+    backtest_jobs.check_dates(from_date, to_date, timeframe)
 
     try:
         summary, trades, equity_curve, data_dir = backtest.run_backtest(str(from_date), str(to_date), timeframe=timeframe)

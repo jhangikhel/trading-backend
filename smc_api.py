@@ -24,15 +24,14 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 import app_logger
+import backtest_jobs
 import fetch_data
 import smc_backtest
 import strategy_core
 from smc import SMC
-from listing import IST
 
 router = APIRouter(prefix="/smc", tags=["smc"])
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-MAX_BACKTEST_DAYS = 180
 STALE_SECONDS = 15 * 60      # candles older than this are re-fetched
 _fetch_lock = threading.Lock()
 
@@ -96,24 +95,10 @@ def candles(symbol: str = Query(...), bars: int = Query(150, ge=20, le=400)):
                        "c": r.close} for r in df.itertuples()]}
 
 
-def _check_dates(from_date, to_date, timeframe="1h"):
-    if to_date <= from_date:
-        raise HTTPException(400, "to_date must be after from_date.")
-    # Dates are India days (IST): "today" is today in India, which is a day
-    # ahead of UTC between 00:00 and 05:30 IST.
-    if to_date > datetime.now(IST).date():
-        raise HTTPException(400, "to_date cannot be in the future.")
-    if (to_date - from_date).days > MAX_BACKTEST_DAYS:
-        raise HTTPException(400, f"Date range too large - max {MAX_BACKTEST_DAYS} days per request.")
-    why = strategy_core.check_timeframe(timeframe, from_date, to_date)
-    if why:
-        raise HTTPException(400, why)
-
-
 @router.get("/backtest/data", summary="Run the SMC backtest over a date range (JSON)")
 def backtest_data(from_date: date = Query(...), to_date: date = Query(...),
                   timeframe: str = Query("1h", pattern="^(15m|1h|4h)$", description="Entry timeframe: 15m (+1H trend), 1h (+4H, live), 4h (+1D)")):
-    _check_dates(from_date, to_date, timeframe)
+    backtest_jobs.check_dates(from_date, to_date, timeframe)
     try:
         summary, trades, curve, _ = smc_backtest.run_backtest(str(from_date), str(to_date), timeframe=timeframe)
     except Exception as e:
@@ -137,7 +122,7 @@ def backtest_pdf(from_date: date = Query(...), to_date: date = Query(...),
     that stored run (what the page shows); otherwise the backtest runs now."""
     import analysis_store
     import build_backtest_pdf
-    _check_dates(from_date, to_date, timeframe)
+    backtest_jobs.check_dates(from_date, to_date, timeframe)
     try:
         if run_id:
             if not _RUN_ID.match(run_id):

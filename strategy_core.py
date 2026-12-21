@@ -59,7 +59,7 @@ TIMEFRAMES = {
 }
 LIMIT_BARS = 3            # limit entries: the order waits this many candles for the price to come back
 # 15m runs are ~4x slower (4x the candles): the app caps their date range.
-MAX_DAYS = {"15m": 60, "1h": 400, "4h": 400}
+MAX_DAYS = {"15m": 60, "1h": 800, "4h": 800}
 
 
 def check_timeframe(timeframe, from_date, to_date):
@@ -235,6 +235,12 @@ def _warm_job(job):
     return symbol
 
 
+def low_priority():
+    """Backtest worker processes give way to the live server (Linux)."""
+    if hasattr(os, "nice"):
+        os.nice(10)
+
+
 def warm_cache(strategies, symbols, data_dir, workers=None, timeframe="1h"):
     """First-time speed-up: analyses every symbol's months in parallel (whole
     months per job, so jobs never share a cache file), filling plan_cache, so
@@ -261,7 +267,7 @@ def warm_cache(strategies, symbols, data_dir, workers=None, timeframe="1h"):
     if len(jobs) <= len(symbols) * len(strategies):
         return                                   # one job per symbol anyway: nothing to gain
     try:
-        with ProcessPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+        with ProcessPoolExecutor(max_workers=min(workers, len(jobs)), initializer=low_priority) as pool:
             list(pool.map(_warm_job, jobs))
     except Exception:
         pass                                     # the simulations will compute what's missing
@@ -588,7 +594,7 @@ def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entr
     results = None
     if workers > 1:
         try:  # symbols are independent -> one process each (CPU-bound pandas work)
-            with ProcessPoolExecutor(max_workers=workers) as pool:
+            with ProcessPoolExecutor(max_workers=workers, initializer=low_priority) as pool:
                 results = list(pool.map(_simulate_job, jobs))
         except Exception:
             results = None  # e.g. no process support in this environment -> run serially

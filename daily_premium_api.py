@@ -33,7 +33,7 @@ from db import dp_trades
 from listing import Col, GridParams, grid_params, query_table, time_range_bar
 
 router = APIRouter(prefix="/daily-premium", tags=["daily premium"])
-MAX_BACKTEST_DAYS = 400
+MAX_BACKTEST_DAYS = 800
 _jobs = {}
 _jobs_lock = threading.Lock()
 

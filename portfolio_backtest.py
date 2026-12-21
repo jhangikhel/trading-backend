@@ -224,7 +224,8 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
     sc.warm_cache(live_strategies(), symbols, data_dir, timeframe=timeframe)
     jobs = [(s, data_dir, timeframe) for s in symbols]
     try:
-        with ProcessPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 1))) as pool:
+        with ProcessPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 1)),
+                                 initializer=sc.low_priority) as pool:
             built = list(pool.map(_build, jobs))
     except Exception:
         built = [_build(j) for j in jobs]
