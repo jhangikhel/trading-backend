@@ -341,11 +341,13 @@ def run_pass(now=None):
 def info():
     s = get_settings()
     with db.begin() as conn:
-        rows = conn.execute(select(dp_trades.c.pnl_usd, dp_trades.c.status).where(
-            dp_trades.c.strategy == STRATEGY)).all()
+        rows = conn.execute(select(dp_trades).where(dp_trades.c.strategy == STRATEGY)).all()
     pnls = [r.pnl_usd or 0 for r in rows if r.status in ("expired", "closed")]
     wins = sum(1 for x in pnls if x > 0)
     return {"settings": s, "mode": "paper", "next_entry": next_entry().isoformat(),
             "open": sum(1 for r in rows if r.status == "open"),
+            "open_trade": next(({"id": r.id, "lots": r.lots, "spot": r.spot, "credit": r.credit, "legs": r.legs,
+                                 "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd}
+                                for r in rows if r.status == "open"), None),
             "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
                       "win_rate": round(100 * wins / len(pnls), 1) if pnls else None}}
