@@ -375,6 +375,9 @@ def close_trade(tid, why="manual"):
     if t.strategy == "overnight":
         import daily_premium_overnight as ov
         return ov.close_trade(t, why)
+    if t.strategy == "trend2130":
+        import daily_premium_trend21 as t21
+        return t21.close_trade(t, why)
     pos = {p.id: p for p in _leg_positions(t)}
     legs = []
     # shorts first (buy back), then longs
@@ -443,8 +446,18 @@ def _overnight_pass():
         app_logger.log_error("daily_premium", f"Overnight ETH trade pass failed: {e}", {"traceback": traceback.format_exc()})
 
 
+def _trend21_pass():
+    """The paper-only 21:30 IST trend spreads; an error there must not stop this strategy."""
+    try:
+        import daily_premium_trend21 as t21
+        t21.run_pass()
+    except Exception as e:
+        app_logger.log_error("daily_premium", f"21:30 trend spread pass failed: {e}", {"traceback": traceback.format_exc()})
+
+
 def _pass():
     _overnight_pass()
+    _trend21_pass()
     with db.begin() as conn:
         open_rows = conn.execute(select(dp_trades).where(dp_trades.c.status == "open", dp_trades.c.strategy.is_(None))).all()
     s = get_settings()
@@ -519,6 +532,7 @@ def trades(limit=200):
 
 def status():
     import daily_premium_overnight as ov
+    import daily_premium_trend21 as t21
     s = get_settings()
     now = datetime.now(timezone.utc)
     cands = []
@@ -531,7 +545,7 @@ def status():
                                                     dp_trades.c.mode == s["mode"], dp_trades.c.strategy.is_(None))).all()
     pnls = [r.pnl_usd or 0 for r in done]
     return {"settings": s, "next_entry": nxt.isoformat(), "last_check": _last.get("checked_at"),
-            "last_error": _last.get("error"), "account_mode": rm.get_mode(), "overnight": ov.info(),
+            "last_error": _last.get("error"), "account_mode": rm.get_mode(), "overnight": ov.info(), "trend2130": t21.info(),
             "stats": {"trades": len(pnls), "wins": sum(1 for x in pnls if x > 0),
                       "win_rate": round(100 * sum(1 for x in pnls if x > 0) / len(pnls), 1) if pnls else None,
                       "pnl": round(sum(pnls), 2)}}

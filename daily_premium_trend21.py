@@ -1,0 +1,335 @@
+"""
+Daily Premium - 21:30 IST trend spread with a stop (PAPER ONLY)
+===============================================================
+One trade per coin (BTC, ETH) each evening, next to the same-day strategy
+(daily_premium.py) and the overnight ETH trade (daily_premium_overnight.py):
+  * 16:00 UTC (21:30 IST), on the option that expires the next day at
+    12:00 UTC (17:30 IST).
+  * Trend: price above its 24-hour average (perp 5-minute closes) = sell a put
+    spread, otherwise sell a call spread.
+  * Expected move from the at-the-money straddle: (call + put) / 0.8. Short
+    strike the first one at least 1 x the move away, long strike the first one
+    at least another 1 x the move further out.
+  * Stop: closed when the open loss reaches 1 x the credit, checked once per
+    5-minute candle, as in the test (more frequent checks would stop out more
+    trades). No profit target: otherwise held to expiry.
+
+Rules = the variant ("tr", 1.0, 1.0, None, None, None, 1.0) at hour -8 of
+research/dp_condor_fly.py.
+
+The trade is kept only in dp_trades (strategy="trend2130"). Fills are the live
+bid/ask; no order is ever sent to the exchange and the result is not part of
+the account P&L.
+"""
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import insert, select, update
+
+import app_logger
+import daily_premium_bt as bt
+import db
+import options_market as om
+import risk_manager as rm
+from daily_premium_overnight import NotReady, _capital
+from db import dp_settings, dp_trades
+
+STRATEGY = "trend2130"
+COINS = ("BTC", "ETH")
+ENTRY_HOUR = 16          # UTC = 21:30 IST
+EXPIRY_HOUR = 12
+WINDOW_MIN = 30
+RETRY_MIN = 20           # keep trying this long when a quote is missing
+SETTLE_DELAY_MIN = 6     # let the last 5-minute candle finish
+K, W, STOP_X = 1.0, 1.0, 1.0
+SETTINGS_ID = 3          # dp_settings row (1 = same-day strategy, 2 = overnight ETH trade)
+DEFAULTS = {"enabled": True, "risk_pct": 10.0, "max_loss_usd": 400.0, "max_lots": 1000}
+DONE = ("expired", "stop_loss", "closed")
+
+_checked = {}            # {trade id: 5-minute candle of the last stop check}
+
+
+# ---------------------------------------------------------------- settings
+def _load():
+    with db.begin() as conn:
+        row = conn.execute(select(dp_settings.c.settings).where(dp_settings.c.id == SETTINGS_ID)).first()
+    d = row.settings if row and isinstance(row.settings, dict) else {}
+    return {k: d.get(k, v) for k, v in DEFAULTS.items()}, row is not None
+
+
+def get_settings():
+    return _load()[0]
+
+
+def save_settings(updates):
+    s, exists = _load()
+    if updates.get("enabled") is not None:
+        s["enabled"] = bool(updates["enabled"])
+    if updates.get("risk_pct") is not None:
+        v = float(updates["risk_pct"])
+        if not 0.5 <= v <= 20:
+            raise ValueError("Risk per trade must be between 0.5% and 20%.")
+        s["risk_pct"] = v
+    if "max_loss_usd" in updates:
+        v = updates["max_loss_usd"]
+        if v is not None and float(v) < 10:
+            raise ValueError("Max loss per trade must be at least $10 (or empty for no limit).")
+        s["max_loss_usd"] = None if v is None else float(v)
+    with db.begin() as conn:
+        if exists:
+            conn.execute(update(dp_settings).where(dp_settings.c.id == SETTINGS_ID).values(
+                settings=s, updated_at=db.now_utc()))
+        else:
+            conn.execute(insert(dp_settings).values(id=SETTINGS_ID, settings=s, updated_at=db.now_utc()))
+    rm.log_decision("BTC/ETH", "DAILY_PREMIUM_SETTINGS", f"21:30 trend spread settings: {s}", s, strategy="daily_premium")
+    return s
+
+
+# ---------------------------------------------------------------- the rules
+def next_entry(now=None):
+    now = now or datetime.now(timezone.utc)
+    t = now.replace(hour=ENTRY_HOUR, minute=0, second=0, microsecond=0)
+    return t if now < t + timedelta(minutes=WINDOW_MIN) else t + timedelta(days=1)
+
+
+def trend(u, now):
+    """(price, average of the 24 hours before the current candle) from the perp's 5-minute closes."""
+    bar = int(now.timestamp()) // bt.BAR * bt.BAR
+    closes = bt._candles(bt.PERP[u], bar - 86400, bar + bt.BAR)
+    before = [v for t, v in closes.items() if bar - 86400 <= t < bar]
+    if len(before) < 144:
+        raise NotReady("Not enough price history for the 24-hour average.")
+    px = closes.get(bar) or closes[max(closes)]
+    return px, sum(before) / len(before)
+
+
+def pick(u, spot, avg, calls, puts):
+    """({type, short, long, em}, None) from {strike: mark} of calls and puts, or (None, reason)."""
+    both = set(calls) & set(puts)
+    atm = min(both, key=lambda k: abs(k - spot)) if both else None
+    if atm is None or abs(atm - spot) > 0.02 * spot:
+        return None, "No at-the-money options have a price."
+    em = (calls[atm] + puts[atm]) / 0.8
+    typ, dr, marks = ("put", -1, puts) if spot > avg else ("call", 1, calls)
+    beyond = lambda x: min((k for k in marks if (k - x) * dr >= 0), key=lambda k: abs(k - x), default=None)
+    short = beyond(spot + dr * K * em)
+    long = beyond(short + dr * max(bt.STEP[u], W * em)) if short is not None else None
+    if long is None:
+        return None, "The strikes for this distance are not listed."
+    return {"type": typ, "short": short, "long": long, "em": em}, None
+
+
+def open_loss(u, legs, credit, spot0, marks, spot):
+    """Loss per coin (after spread and fees, as in the test) when closing at these marks. legs: dp_trades legs."""
+    cost = fees = 0.0
+    for l in legs:
+        m = marks[l["symbol"]]
+        h = bt.half_spread(u, m)
+        cost += m + h if l["action"] == "sell" else -max(m - h, 0.0)
+        fees += bt.fee(spot0, l["price"]) + bt.fee(spot, m)
+    return cost + fees - credit
+
+
+# ---------------------------------------------------------------- the plan
+def _lots_cap(s):
+    return min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
+
+
+def plan(u, now=None):
+    """The next (or current) evening's trade at live prices. Places nothing."""
+    if u not in COINS:
+        raise ValueError(f"Coin must be one of {', '.join(COINS)}.")
+    now = now or datetime.now(timezone.utc)
+    entry = next_entry(now)
+    exp = (entry + timedelta(days=1)).replace(hour=EXPIRY_HOUR)
+    s = get_settings()
+    p = {"underlying": u, "entry_time": entry.isoformat(), "trade_day": exp.strftime("%Y-%m-%d"),
+         "expiry": exp.isoformat(), "estimate": now < entry, "problems": [], "legs": []}
+    iso = next((e["expiry"] for e in om.expiries(u)
+                if datetime.fromisoformat(e["expiry"].replace("Z", "+00:00")) == exp), None)
+    if iso is None:
+        p["problems"].append(f"The next day's {u} options are not listed yet.")
+        return p
+    px, avg = trend(u, now)
+    ch = om.chain(u, iso)
+    spot = ch["spot"] or px
+    side = {t: {r["strike"]: r[t] for r in ch["rows"] if r[t] and r[t].get("mark")} for t in ("call", "put")}
+    got, why = pick(u, spot, avg, *({k: q["mark"] for k, q in side[t].items()} for t in ("call", "put")))
+    p.update(spot=spot, average=avg)
+    if got is None:
+        p["problems"].append(why)
+        return p
+    typ, k1, k2 = got["type"], got["short"], got["long"]
+    p.update(expected_move=got["em"], side=typ)
+    bid, ask = side[typ][k1].get("bid"), side[typ][k2].get("ask")
+    if not bid or not ask:
+        raise NotReady("No live bid/ask for one of the strikes.")
+    cv = bt.CONTRACT_VALUE[u]
+    credit, width = bid - ask, abs(k2 - k1)
+    fee1 = bt.fee(spot, bid) + bt.fee(spot, ask)
+    if credit <= 0 or width <= credit - fee1:
+        p["problems"].append("No usable credit at live prices.")
+        return p
+    loss1 = (width - credit + fee1) * cv
+    budget = _capital() * float(s["risk_pct"]) / 100
+    if s["max_loss_usd"]:
+        budget = min(budget, float(s["max_loss_usd"]))
+    lots = max(0, min(_lots_cap(s), int(budget / loss1)))
+    if lots < 1:
+        p["problems"].append("The capital is too small for one contract.")
+    p.update(lots=lots, credit=credit, width=width, entry_fees=fee1 * cv * lots, max_loss_usd=loss1 * lots,
+             max_profit_usd=(credit - fee1) * cv * lots, stop_loss_usd=STOP_X * credit * cv * lots,
+             legs=[{"leg": f"long_{typ}", "symbol": side[typ][k2]["symbol"], "strike": k2, "action": "buy",
+                    "contracts": lots, "price": ask},
+                   {"leg": f"short_{typ}", "symbol": side[typ][k1]["symbol"], "strike": k1, "action": "sell",
+                    "contracts": lots, "price": bid}])
+    return p
+
+
+# ---------------------------------------------------------------- entry
+def _insert(u, day, status, p, note=None):
+    with db.begin() as conn:
+        r = conn.execute(insert(dp_trades).values(
+            underlying=u, trade_day=day, entry_hour=ENTRY_HOUR, mode="paper", status=status, strategy=STRATEGY,
+            expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
+            lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
+            legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
+            max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), note=note, opened_at=db.now_utc(),
+            closed_at=None if status == "open" else db.now_utc()))
+        return r.inserted_primary_key[0]
+
+
+def _enter(u, now):
+    start = now.replace(hour=ENTRY_HOUR, minute=0, second=0, microsecond=0)
+    if not start <= now < start + timedelta(minutes=WINDOW_MIN):
+        return
+    day = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    with db.begin() as conn:
+        if conn.execute(select(dp_trades.c.id).where(dp_trades.c.strategy == STRATEGY, dp_trades.c.underlying == u,
+                                                     dp_trades.c.trade_day == day)).first():
+            return
+    try:
+        p = plan(u, now)
+    except Exception as e:     # missing quote, network: try again on the next pass, then give up for tonight
+        if now < start + timedelta(minutes=RETRY_MIN):
+            return
+        p = {"problems": [f"No usable prices: {e}"]}
+    if p["problems"]:
+        note = " ".join(p["problems"])
+        tid = _insert(u, day, "skipped", {k: p.get(k) for k in ("expiry", "spot", "expected_move")}, note)
+        rm.log_decision(u, "DAILY_PREMIUM_SKIP", f"21:30 {u} trend spread #{tid} skipped: {note}", None,
+                        strategy="daily_premium")
+        return
+    tid = _insert(u, day, "open", p)
+    _checked[tid] = int(now.timestamp()) // bt.BAR      # first stop check on the next candle
+    lo, sh = p["legs"]
+    rm.log_decision(u, "DAILY_PREMIUM_OPEN",
+                    f"21:30 {u} trend spread #{tid} (paper): sold {p['side']} {sh['strike']:g} @ {sh['price']}, bought "
+                    f"{lo['strike']:g} @ {lo['price']}, {p['lots']} contracts, max loss {p['max_loss_usd']:.2f} USD",
+                    {"trade_id": tid}, strategy="daily_premium")
+
+
+# ---------------------------------------------------------------- exit
+def _utc(d):
+    return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
+
+
+def _finish(t, status, spot, exits, note=None):
+    """exits: {leg name: price}; books P&L and fees of entry + exit."""
+    u, lots = t.underlying, t.lots
+    cv = bt.CONTRACT_VALUE[u]
+    pnl = fees = 0.0
+    legs = []
+    for l in t.legs:
+        x = float(exits[l["leg"]])
+        pnl += (l["price"] - x if l["action"] == "sell" else x - l["price"]) * cv * lots
+        fees += (bt.fee(t.spot, l["price"]) + bt.fee(spot, x)) * cv * lots
+        legs.append({**l, "exit_price": x})
+    with db.begin() as conn:
+        n = conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status == "open").values(
+            status=status, legs=legs, pnl_usd=pnl - fees, fees_usd=fees, note=note, closed_at=db.now_utc())).rowcount
+    _checked.pop(t.id, None)
+    if n:
+        rm.log_decision(u, "DAILY_PREMIUM_DONE", f"21:30 {u} trend spread #{t.id} {status}: P&L {pnl - fees:.2f} USD",
+                        {"trade_id": t.id, "pnl": pnl - fees}, strategy="daily_premium")
+    return pnl - fees
+
+
+def settle_price(u, expiry):
+    """Average price of the last 30 minutes before expiry."""
+    t = int(expiry.timestamp())
+    px = [v for k, v in bt._candles(bt.PERP[u], t - 1800, t).items() if t - 1800 <= k < t]
+    if len(px) < 4:
+        raise NotReady("Settlement prices are not available yet.")
+    return sum(px) / len(px)
+
+
+def _live_exits(t):
+    """{leg name: live price to close at}; ValueError when the sold option has no seller."""
+    q = om.tickers(t.underlying)
+    exits = {}
+    for l in t.legs:
+        x = (q.get(l["symbol"]) or {}).get("ask" if l["action"] == "sell" else "bid")
+        if l["action"] == "sell" and not x:
+            raise ValueError("No seller for the sold option right now - try again in a minute.")
+        exits[l["leg"]] = x or 0.0
+    return exits
+
+
+def _manage(t, now):
+    """Settle an expired trade, or check the stop of a running one."""
+    u, exp = t.underlying, _utc(t.expiry)
+    if now >= exp:
+        if now < exp + timedelta(minutes=SETTLE_DELAY_MIN):
+            return
+        px = settle_price(u, exp)
+        _finish(t, "expired", px, {l["leg"]: max((px - l["strike"]) * (1 if l["leg"].endswith("call") else -1), 0.0)
+                                   for l in t.legs}, f"{u} settled at {px:,.2f}")
+        return
+    bar = int(now.timestamp()) // bt.BAR
+    if _checked.get(t.id) == bar:
+        return
+    q = om.tickers(u)
+    marks = {l["symbol"]: (q.get(l["symbol"]) or {}).get("mark") for l in t.legs}
+    if any(m is None for m in marks.values()):
+        return                        # tried again on the next pass
+    spot = om.spot(u)
+    if open_loss(u, t.legs, t.credit, t.spot, marks, spot) >= STOP_X * t.credit:
+        _finish(t, "stop_loss", spot, _live_exits(t), "Stop-loss: the open loss reached the credit received")
+    _checked[t.id] = bar
+
+
+def close_trade(t, why="manual"):
+    """Close an open paper trade at the live bid/ask. t = its dp_trades row."""
+    if datetime.now(timezone.utc) >= _utc(t.expiry):
+        raise ValueError("The option has expired; the trade settles by itself within a few minutes.")
+    pnl = _finish(t, "closed", om.spot(t.underlying) or t.spot, _live_exits(t), why)
+    return {"ok": True, "message": f"21:30 {t.underlying} trend spread #{t.id} closed (paper): P&L {pnl:.2f} USD"}
+
+
+# ---------------------------------------------------------------- loop / view
+def run_pass(now=None):
+    now = now or datetime.now(timezone.utc)
+    with db.begin() as conn:
+        rows = conn.execute(select(dp_trades).where(dp_trades.c.strategy == STRATEGY, dp_trades.c.status == "open")).all()
+    on = get_settings()["enabled"]
+    jobs = [(_manage, t, t.underlying) for t in rows]          # also when switched off: an open trade must still finish
+    jobs += [(_enter, u, u) for u in COINS] if on else []
+    for fn, x, u in jobs:                                      # one coin's error must not stop the other
+        try:
+            fn(x, now)
+        except Exception as e:
+            app_logger.log_error("daily_premium", f"21:30 {u} trend spread: {e}", {"step": fn.__name__})
+
+
+def info():
+    with db.begin() as conn:
+        rows = conn.execute(select(dp_trades).where(dp_trades.c.strategy == STRATEGY)).all()
+    pnls = [r.pnl_usd or 0 for r in rows if r.status in DONE]
+    wins = sum(1 for x in pnls if x > 0)
+    return {"settings": get_settings(), "mode": "paper", "coins": list(COINS), "next_entry": next_entry().isoformat(),
+            "open_trades": [{"id": r.id, "underlying": r.underlying, "lots": r.lots, "spot": r.spot, "credit": r.credit,
+                             "legs": r.legs, "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd,
+                             "stop_loss_usd": STOP_X * r.credit * bt.CONTRACT_VALUE[r.underlying] * r.lots}
+                            for r in rows if r.status == "open"],
+            "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
+                      "win_rate": round(100 * wins / len(pnls), 1) if pnls else None}}

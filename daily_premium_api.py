@@ -27,6 +27,7 @@ import daily_premium as dp
 import daily_premium_bt as bt
 import daily_premium_overnight as ov
 import daily_premium_pdf
+import daily_premium_trend21 as t21
 import risk_manager as rm
 from db import dp_trades
 from listing import Col, GridParams, grid_params, query_table, time_range_bar
@@ -59,7 +60,7 @@ class SettingsIn(BaseModel):
     phrase: Optional[str] = None
 
 
-class OvernightIn(BaseModel):
+class PaperTradeIn(BaseModel):
     enabled: Optional[bool] = None
     risk_pct: Optional[float] = None
     max_loss_usd: Optional[float] = None   # null = no $ limit
@@ -122,7 +123,7 @@ def preview(underlying: str = Query("BTC")):
 
 
 @router.put("/overnight", summary="Overnight ETH call spread (paper only): on/off and risk per trade")
-def put_overnight(body: OvernightIn):
+def put_overnight(body: PaperTradeIn):
     try:
         return ov.save_settings(body.model_dump(exclude_unset=True))
     except ValueError as e:
@@ -135,6 +136,24 @@ def overnight_preview():
         return ov.plan()
     except Exception as e:
         raise HTTPException(502, f"Could not price the overnight trade: {e}")
+
+
+@router.put("/trend2130", summary="21:30 IST trend spreads on BTC and ETH (paper only): on/off and risk per trade")
+def put_trend2130(body: PaperTradeIn):
+    try:
+        return t21.save_settings(body.model_dump(exclude_unset=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/trend2130/preview", summary="The next 21:30 IST trend spread at live prices (nothing is placed)")
+def trend2130_preview(underlying: str = Query("BTC")):
+    try:
+        return t21.plan(underlying.upper())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Could not price the 21:30 trade: {e}")
 
 
 @router.get("/trades", summary="Daily Premium trades, newest first")

@@ -604,7 +604,7 @@ backtest_equity_points = Table(
 # Daily Premium (daily_premium.py): same-day option iron condors on BTC/ETH.
 dp_settings = Table(
     "dp_settings", metadata,
-    Column("id", Integer, primary_key=True),                 # 1 = same-day strategy, 2 = overnight trade
+    Column("id", Integer, primary_key=True),                 # 1 = same-day strategy, 2 = overnight trade, 3 = 21:30 trend spread
     Column("settings", JSONText, nullable=False),
     Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
 )
@@ -616,7 +616,7 @@ dp_trades = Table(
     Column("trade_day", String(10), nullable=False),          # UTC date (expiry day)
     Column("entry_hour", Integer, nullable=True),             # UTC entry hour (0-10)
     Column("mode", String(10), nullable=False),               # paper / live
-    Column("status", String(12), nullable=False),             # open / take_profit / expired / closed / failed / skipped
+    Column("status", String(12), nullable=False),             # open / take_profit / stop_loss / expired / closed / failed / skipped
     Column("expiry", UtcDateTime, nullable=True),
     Column("lots", Integer, nullable=True),
     Column("spot", Money, nullable=True),
@@ -630,7 +630,7 @@ dp_trades = Table(
     Column("note", Text, nullable=True),
     Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
     Column("closed_at", UtcDateTime, nullable=True),
-    Column("strategy", String(16), nullable=True),            # null = same-day strategy, "overnight" = daily_premium_overnight.py
+    Column("strategy", String(16), nullable=True),            # null = same-day strategy, "overnight" / "trend2130" = daily_premium_overnight.py / _trend21.py
     Column("entry_minute", Integer, nullable=True),           # minute of the entry time (null = 0)
     Index("ix_dp_trades_day", "underlying", "trade_day", "mode"),
     Index("ix_dp_trades_status", "status"),
