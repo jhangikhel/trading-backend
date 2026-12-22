@@ -604,6 +604,31 @@ backtest_equity_points = Table(
 )
 
 
+# Trade controls (trade_controls.py): per-trade levels on the coin price (SL / target / trailing stop),
+# the last AI suggestion and the loss e-mail, for Daily Premium and Iron Condor trades.
+trade_controls = Table(
+    "trade_controls", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("kind", String(4), nullable=False),               # dp / ic
+    Column("trade_id", BigInteger, nullable=False),          # dp_trades.id / ic_trades.id
+    Column("rules", JSONText, nullable=True),                # {sl_above, sl_below, tp_above, tp_below, trail_usd, trail_dir, trail_level, trail_best}
+    Column("ai", JSONText, nullable=True),                   # last AI suggestion {provider, model, timeframe, levels, reason, at}
+    Column("loss_alert_at", UtcDateTime, nullable=True),     # when the loss e-mail went out (once per trade)
+    Column("triggered", String(200), nullable=True),         # what closed the trade, once a level was hit
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+    Index("ux_trade_controls_trade", "kind", "trade_id", unique=True),
+)
+
+# Small app-wide settings (AI providers, e-mail alerts). Secrets are Fernet-encrypted (credential_store key).
+app_settings = Table(
+    "app_settings", metadata,
+    Column("name", String(40), primary_key=True),            # ai / email
+    Column("value", JSONText, nullable=True),                # non-secret part
+    Column("secret", Text, nullable=True),                   # encrypted JSON {field: secret}
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+)
+
+
 # Daily Premium (daily_premium.py): same-day option iron condors on BTC/ETH.
 dp_settings = Table(
     "dp_settings", metadata,

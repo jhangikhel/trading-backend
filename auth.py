@@ -61,7 +61,7 @@ JWT_SECRET = _secret
 
 PUBLIC_PATHS = {"/health", "/auth/login", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json", "/"}
 SELF_SERVICE_PATHS = {"/auth/change-password"}   # non-GET, but allowed for any signed-in user
-ADMIN_GET_PREFIXES = ("/logs", "/users")
+ADMIN_GET_PREFIXES = ("/logs", "/users", "/ai/", "/alerts/")
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=False)

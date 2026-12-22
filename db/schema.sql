@@ -17,6 +17,14 @@ CREATE INDEX ix_app_logs_level_id ON app_logs (level, id);
 CREATE INDEX ix_app_logs_source_id ON app_logs (source, id);
 CREATE INDEX ix_app_logs_ts ON app_logs (ts);
 
+CREATE TABLE IF NOT EXISTS app_settings (
+	name VARCHAR(40) NOT NULL, 
+	value LONGTEXT, 
+	secret TEXT, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS backtest_runs (
 	run_id VARCHAR(80) NOT NULL, 
 	from_date VARCHAR(10) NOT NULL, 
@@ -437,6 +445,20 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
 	PRIMARY KEY (id), 
 	CONSTRAINT ck_scheduler_state_singleton CHECK (id = 1)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS trade_controls (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	kind VARCHAR(4) NOT NULL, 
+	trade_id BIGINT NOT NULL, 
+	rules LONGTEXT, 
+	ai LONGTEXT, 
+	loss_alert_at DATETIME(6), 
+	triggered VARCHAR(200), 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE UNIQUE INDEX ux_trade_controls_trade ON trade_controls (kind, trade_id);
 
 CREATE TABLE IF NOT EXISTS trade_plans (
 	id BIGINT NOT NULL AUTO_INCREMENT, 

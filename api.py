@@ -58,6 +58,8 @@ import trade_logs_api
 import condor_trade_api
 import chart_analysis_api
 import price_triggers
+import trade_controls
+import trade_controls_api
 from trading_api import router as trading_router
 
 app = FastAPI(
@@ -291,6 +293,7 @@ app.include_router(backtest_jobs.router)  # /backtest-jobs: long backtests in th
 app.include_router(daily_premium_api.router)
 app.include_router(iron_condor_api.router)  # /iron-condor (paper condors / butterflies)
 app.include_router(gold_condor_api.router)  # /gold-condor (the same, Gold only)
+app.include_router(trade_controls_api.router)  # /trade-controls, /ai, /alerts (close one side, levels, AI, loss e-mail)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
 app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Charts page text)
@@ -385,6 +388,9 @@ def _resume_trading_scheduler():
     for extra in (iron_condor_paper.monitor_pass, gold_condor_paper.monitor_pass):
         if extra not in price_triggers.EXTRA_PASSES:
             price_triggers.EXTRA_PASSES.append(extra)
+    # Coin-price levels and the loss e-mail of DP / IC trades (trade_controls.py), same loop.
+    if trade_controls.monitor_pass not in price_triggers.EXTRA_PASSES:
+        price_triggers.EXTRA_PASSES.append(trade_controls.monitor_pass)
     price_triggers.ensure_monitor_running()
 
 

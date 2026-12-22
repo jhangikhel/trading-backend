@@ -1,0 +1,762 @@
+"""
+Trade controls for Daily Premium (dp_trades) and Iron Condor (ic_trades) trades
+================================================================================
+  - Close part of a trade: the sold legs, the bought legs, or all of it. After a one-side close the trade
+    stays open with the other legs; its P&L counts what was closed plus what is still open.
+  - Levels on the coin price (perp mark): stop-loss / target above or below, and a trailing stop that follows
+    the price by a $ distance. Checked every few seconds; the whole trade is closed when one is hit.
+  - AI suggestion of those levels from the candles of a timeframe (Claude or OpenAI, picked on the AI page).
+    The AI only suggests: the levels are used once the user applies them.
+  - One e-mail per trade the first time its open loss reaches the threshold (Gmail SMTP, app password).
+
+Secrets (AI keys, the Gmail app password) are Fernet-encrypted with the credential_store key and never
+returned: the API shows them masked (first 4 + last 4 characters).
+"""
+import json
+import smtplib
+import threading
+import time
+import traceback
+from datetime import datetime, timezone
+from email.message import EmailMessage
+
+import requests
+from sqlalchemy import insert, select, update
+
+import app_logger
+import credential_store as cs
+import daily_premium as dp
+import daily_premium_bt as bt
+import daily_premium_overnight as ov
+import daily_premium_trend21 as t21
+import db
+import iron_condor_paper as icp
+import options_market as om
+import risk_manager as rm
+from db import app_settings, dp_trades, ic_trades, option_positions, trade_controls
+
+KINDS = ("dp", "ic")
+SIDES = ("sell", "buy", "all")
+TIMEFRAMES = tuple(om.CANDLE_RES)            # 15m 1h 4h 1d
+LEVEL_KEYS = ("sl_above", "sl_below", "tp_above", "tp_below")
+RULES_SECONDS = 5                            # how often the levels are checked
+LOSS_SECONDS = 30                            # how often the open loss is checked for the e-mail
+EMAIL_RETRY_SECONDS = 600                    # after a failed e-mail, try that trade again this much later
+
+PROVIDERS = ("anthropic", "openai")
+DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "openai": ""}
+# Shown before a key is saved (the live list comes from the provider once it is).
+ANTHROPIC_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-5",
+                    "claude-sonnet-5", "claude-opus-4-8"]
+# Server-side refusal fallback (beta) is offered on these models only.
+FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
+EMAIL_DEFAULTS = {"enabled": False, "gmail": "", "to": "", "threshold_usd": 50.0}
+
+
+class ControlError(ValueError):
+    """Bad request: the API returns its message as a 400 / 409."""
+
+
+# ---------------------------------------------------------------- settings store (app_settings)
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _load_setting(name):
+    """(value dict, secrets dict) - secrets decrypted."""
+    with db.begin() as conn:
+        r = conn.execute(select(app_settings).where(app_settings.c.name == name)).first()
+    if r is None:
+        return {}, {}
+    secrets = {}
+    if r.secret:
+        try:
+            secrets = json.loads(cs._fernet().decrypt(r.secret.encode()).decode())
+        except Exception:
+            app_logger.log_error("trade_controls", f"Saved secrets of '{name}' cannot be decrypted (key changed?)")
+    return dict(r.value or {}), secrets
+
+
+def _store_setting(name, value, secrets):
+    token = cs._fernet().encrypt(json.dumps(secrets).encode()).decode() if secrets else None
+    with db.begin() as conn:
+        n = conn.execute(update(app_settings).where(app_settings.c.name == name).values(
+            value=value, secret=token, updated_at=db.now_utc())).rowcount
+        if not n:
+            conn.execute(insert(app_settings).values(name=name, value=value, secret=token, updated_at=db.now_utc()))
+
+
+def _mask(secret):
+    return {"set": bool(secret), "preview": cs._preview(secret) if secret else None}
+
+
+# ---------------------------------------------------------------- AI settings
+def ai_settings(with_keys=False):
+    v, sec = _load_setting("ai")
+    models = {**DEFAULT_MODELS, **(v.get("models") or {})}
+    out = {"provider": v.get("provider") if v.get("provider") in PROVIDERS else "anthropic", "models": models,
+           "keys": {p: _mask(sec.get(p)) for p in PROVIDERS}}
+    if with_keys:
+        out["_secrets"] = sec
+    return out
+
+
+def save_ai_settings(provider=None, models=None, keys=None, clear=None):
+    v, sec = _load_setting("ai")
+    if provider is not None:
+        if provider not in PROVIDERS:
+            raise ControlError(f"provider must be one of {list(PROVIDERS)}")
+        v["provider"] = provider
+    if models:
+        cur = {**DEFAULT_MODELS, **(v.get("models") or {})}
+        for p, m in models.items():
+            if p not in PROVIDERS:
+                raise ControlError(f"Unknown provider '{p}'")
+            cur[p] = (m or "").strip()[:80]
+        v["models"] = cur
+    for p, k in (keys or {}).items():
+        if p not in PROVIDERS:
+            raise ControlError(f"Unknown provider '{p}'")
+        k = (k or "").strip()
+        if k:
+            if len(k) < 20 or any(c.isspace() for c in k):
+                raise ControlError(f"That does not look like a {p} API key.")
+            sec[p] = k
+    for p in clear or []:
+        sec.pop(p, None)
+    _store_setting("ai", v, sec)
+    return ai_settings()
+
+
+def _key_and_model(provider=None, model=None):
+    s = ai_settings(with_keys=True)
+    provider = provider or s["provider"]
+    if provider not in PROVIDERS:
+        raise ControlError(f"provider must be one of {list(PROVIDERS)}")
+    key = s["_secrets"].get(provider)
+    if not key:
+        raise ControlError(f"No {provider} API key saved - add it on the AI settings page.")
+    model = (model or s["models"].get(provider) or "").strip()
+    if not model:
+        raise ControlError(f"Pick a {provider} model on the AI settings page.")
+    return provider, key, model
+
+
+def list_models(provider):
+    """Model ids for the picker: live from the provider when a key is saved, else a short default list."""
+    if provider not in PROVIDERS:
+        raise ControlError(f"provider must be one of {list(PROVIDERS)}")
+    key = ai_settings(with_keys=True)["_secrets"].get(provider)
+    if provider == "anthropic":
+        if not key:
+            return {"models": ANTHROPIC_MODELS, "live": False}
+        client = _anthropic_client(key, timeout=30)
+        try:
+            ids = [m.id for m in client.models.list()]
+        except Exception as e:
+            raise ControlError(_anthropic_error(e))
+        return {"models": ids or ANTHROPIC_MODELS, "live": True}
+    if not key:
+        return {"models": [], "live": False}
+    r = requests.get("https://api.openai.com/v1/models", headers={"Authorization": f"Bearer {key}"}, timeout=30)
+    if r.status_code != 200:
+        raise ControlError(_openai_error(r))
+    ids = sorted((m["id"] for m in r.json().get("data") or []
+                  if m["id"].startswith(("gpt-", "o1", "o3", "o4", "chatgpt-"))
+                  and not any(x in m["id"] for x in ("audio", "realtime", "transcribe", "tts", "image", "search"))),
+                 reverse=True)
+    return {"models": ids, "live": True}
+
+
+# ---------------------------------------------------------------- AI calls
+def _anthropic_client(key, timeout=120):
+    import anthropic
+    return anthropic.Anthropic(api_key=key, timeout=timeout, max_retries=1)
+
+
+def _anthropic_error(e):
+    import anthropic
+    if isinstance(e, anthropic.AuthenticationError):
+        return "Claude rejected the API key."
+    if isinstance(e, anthropic.PermissionDeniedError):
+        return "This Claude API key may not use that model."
+    if isinstance(e, anthropic.NotFoundError):
+        return "Claude does not know that model id."
+    if isinstance(e, anthropic.RateLimitError):
+        return "Claude rate limit reached - try again in a minute."
+    if isinstance(e, anthropic.APIStatusError):
+        return f"Claude API error {e.status_code}: {e.message}"
+    if isinstance(e, anthropic.APIConnectionError):
+        return "Could not reach the Claude API."
+    return f"Claude call failed: {e}"
+
+
+def _openai_error(r):
+    try:
+        msg = (r.json().get("error") or {}).get("message")
+    except Exception:
+        msg = None
+    if r.status_code == 401:
+        return "OpenAI rejected the API key."
+    if r.status_code == 404:
+        return f"OpenAI: {msg or 'unknown model'}"
+    if r.status_code == 429:
+        return f"OpenAI rate limit or quota reached{': ' + msg if msg else ''}."
+    return f"OpenAI API error {r.status_code}{': ' + msg if msg else ''}"
+
+
+def _ask_anthropic(key, model, system, prompt, schema=None, max_tokens=16000):
+    client = _anthropic_client(key)
+    kwargs = {"model": model, "max_tokens": max_tokens, "system": system,
+              "messages": [{"role": "user", "content": prompt}]}
+    if schema:
+        kwargs["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
+    try:
+        if model in FALLBACK_MODELS:
+            resp = client.beta.messages.create(betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs)
+        else:
+            resp = client.messages.create(**kwargs)
+    except Exception as e:
+        raise ControlError(_anthropic_error(e))
+    if resp.stop_reason == "refusal":
+        raise ControlError("Claude declined this request.")
+    if resp.stop_reason == "max_tokens":
+        raise ControlError("Claude's answer was cut off (max tokens).")
+    text = "".join(b.text for b in resp.content if b.type == "text")
+    return text, resp.model
+
+
+def _ask_openai(key, model, system, prompt, schema=None):
+    body = {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+    if schema:
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "levels", "strict": True, "schema": schema}}
+    r = requests.post("https://api.openai.com/v1/chat/completions", json=body,
+                      headers={"Authorization": f"Bearer {key}"}, timeout=120)
+    if r.status_code != 200:
+        raise ControlError(_openai_error(r))
+    d = r.json()
+    ch = (d.get("choices") or [{}])[0]
+    msg = ch.get("message") or {}
+    if msg.get("refusal"):
+        raise ControlError(f"OpenAI declined: {msg['refusal']}")
+    return msg.get("content") or "", d.get("model") or model
+
+
+def ask(provider, key, model, system, prompt, schema=None):
+    if provider == "anthropic":
+        return _ask_anthropic(key, model, system, prompt, schema)
+    return _ask_openai(key, model, system, prompt, schema)
+
+
+def test_ai(provider=None, model=None):
+    provider, key, model = _key_and_model(provider, model)
+    t0 = time.time()
+    text, used = ask(provider, key, model, "You are a connection test. Answer in one short sentence.",
+                     "Reply with the word OK and the name of your model.")
+    return {"ok": True, "provider": provider, "model": used, "reply": text.strip()[:300],
+            "seconds": round(time.time() - t0, 2)}
+
+
+_NUM = {"type": ["number", "null"]}
+LEVELS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "sl_above": _NUM, "sl_below": _NUM, "tp_above": _NUM, "tp_below": _NUM, "trail_usd": _NUM,
+        "trail_dir": {"type": "string", "enum": ["above", "below", "none"]},
+        "reason": {"type": "string"},
+    },
+    "required": ["sl_above", "sl_below", "tp_above", "tp_below", "trail_usd", "trail_dir", "reason"],
+    "additionalProperties": False,
+}
+
+AI_SYSTEM = (
+    "You are a derivatives risk analyst. You set exit levels on the underlying coin price for an open option "
+    "trade that sold premium (a credit spread, iron condor or iron butterfly). You answer with JSON only.\n"
+    "Meaning of the fields (all are coin prices in USD, or null when not used):\n"
+    "- sl_above: close the whole trade if the price rises to or above this (must be above the current price).\n"
+    "- sl_below: close the whole trade if the price falls to or below this (must be below the current price).\n"
+    "- tp_above / tp_below: close the whole trade to take the profit when the price reaches this level "
+    "(above / below the current price). Use them only when a move that way helps the trade.\n"
+    "- trail_usd and trail_dir: a trailing stop that keeps trail_usd dollars away from the best price seen. "
+    "trail_dir 'above' = the stop sits above the price and moves down with it (for trades hurt by a rise); "
+    "'below' = it sits below the price and moves up with it (for trades hurt by a fall); 'none' = no trailing "
+    "stop, with trail_usd null.\n"
+    "Base the levels on the candles given: recent swing highs and lows, support and resistance, and the "
+    "typical range (ATR) of that timeframe, keeping in mind where the sold strikes are and the time left "
+    "to expiry. Explain the levels in 'reason' in two to four short sentences."
+)
+
+
+def _trade_brief(kind, t):
+    legs = [{k: l.get(k) for k in ("leg", "action", "strike", "price", "exit_price")} for l in t.legs or []]
+    exp = t.expiry
+    left_h = round((_utc(exp) - _now()).total_seconds() / 3600, 1) if exp else None
+    return {"strategy": "Iron condor section" if kind == "ic" else f"Daily Premium ({t.strategy or 'same-day'})",
+            "coin": t.underlying, "structure": getattr(t, "structure", None) or _spread_type(t),
+            "entry_coin_price": t.spot, "credit_per_coin": t.credit, "contracts": t.lots,
+            "expiry_utc": _utc(exp).isoformat() if exp else None, "hours_to_expiry": left_h,
+            "legs (price = premium per coin; exit_price = leg already closed)": legs}
+
+
+def _atr(rows, n=14):
+    trs = []
+    for i in range(1, len(rows)):
+        h, l, pc = rows[i]["h"], rows[i]["l"], rows[i - 1]["c"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    return sum(trs[-n:]) / min(n, len(trs)) if trs else None
+
+
+def suggest_levels(kind, tid, timeframe, provider=None, model=None):
+    if timeframe not in TIMEFRAMES:
+        raise ControlError(f"timeframe must be one of {list(TIMEFRAMES)}")
+    t = _trade(kind, tid)
+    _require_live(kind, t)
+    provider, key, model = _key_and_model(provider, model)
+    u = t.underlying
+    rows = om.candles(u, timeframe, bars=150)
+    spot = om.spot(u)
+    atr = _atr(rows)
+    table = "\n".join(f"{datetime.fromtimestamp(r['t'], timezone.utc):%Y-%m-%d %H:%M},{r['o']:g},{r['h']:g},{r['l']:g},{r['c']:g}"
+                      for r in rows)
+    prompt = (f"Open trade:\n{json.dumps(_trade_brief(kind, t), default=str, indent=1)}\n\n"
+              f"Current {u} price: {spot:g}\nATR(14) on {timeframe}: {atr:.2f}\n\n"
+              f"{u} {timeframe} candles (UTC time,open,high,low,close), oldest first:\n{table}\n\n"
+              "Suggest the stop-loss, target and trailing-stop levels for this trade.")
+    text, used = ask(provider, key, model, AI_SYSTEM, prompt, LEVELS_SCHEMA)
+    try:
+        d = json.loads(text[text.find("{"): text.rfind("}") + 1])
+    except ValueError:
+        raise ControlError("The AI answer was not valid JSON - try again.")
+    levels, dropped = {}, []
+    for k in LEVEL_KEYS:
+        v = d.get(k)
+        if v is None:
+            continue
+        v = float(v)
+        if (v > spot) if k.endswith("above") else (v < spot):
+            levels[k] = round(v, 2)
+        else:
+            dropped.append(k)
+    if d.get("trail_dir") in ("above", "below") and d.get("trail_usd") and float(d["trail_usd"]) > 0:
+        levels["trail_usd"], levels["trail_dir"] = round(float(d["trail_usd"]), 2), d["trail_dir"]
+    out = {"provider": provider, "model": used, "timeframe": timeframe, "spot": spot, "atr": atr, "levels": levels,
+           "reason": (d.get("reason") or "").strip(), "dropped": dropped, "at": _now().isoformat()}
+    _upsert(kind, tid, ai=out)
+    return out
+
+
+# ---------------------------------------------------------------- trades
+def _utc(d):
+    return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
+
+
+def _table(kind):
+    if kind not in KINDS:
+        raise ControlError(f"kind must be one of {list(KINDS)}")
+    return dp_trades if kind == "dp" else ic_trades
+
+
+def _trade(kind, tid):
+    T = _table(kind)
+    with db.begin() as conn:
+        t = conn.execute(select(T).where(T.c.id == tid)).first()
+    if t is None:
+        raise LookupError(f"Trade #{tid} not found")
+    return t
+
+
+def _live(kind, t):
+    if kind == "dp" and t.strategy == "trend2130":
+        return t.status in t21.LIVE
+    return t.status == "open"
+
+
+def _require_live(kind, t):
+    if not _live(kind, t):
+        raise ControlError(f"Trade #{t.id} is {t.status}")
+
+
+def _spread_type(t):
+    names = " ".join(l.get("leg", "") for l in t.legs or [])
+    has_c, has_p = "call" in names, "put" in names
+    return "iron condor" if has_c and has_p else "call spread" if has_c else "put spread" if has_p else None
+
+
+def default_trail_dir(kind, t):
+    """Call spread: hurt by a rise, so the stop sits above the price. Put spread: below. Condors: above."""
+    return "below" if _spread_type(t) == "put spread" else "above"
+
+
+# ---------------------------------------------------------------- close one side / all
+def close_side(kind, tid, which, why="Closed by hand"):
+    if which not in SIDES:
+        raise ControlError(f"which must be one of {list(SIDES)}")
+    t = _trade(kind, tid)
+    _require_live(kind, t)
+    if which == "all":
+        r = dp.close_trade(tid, "manual close") if kind == "dp" else icp.close_trade(tid)
+        _upsert(kind, tid, triggered="closed by hand")
+        return r
+    label = "sold" if which == "sell" else "bought"
+    if kind == "ic":
+        return _close_ic(t, which, label, why)
+    if t.strategy == "overnight":
+        names = {l["leg"] for l in t.legs if l["action"] == which and l.get("exit_price") is None}
+        if not names:
+            raise ControlError(f"The {label} leg is already closed.")
+        r = ov.close_legs(t, names, f"{why} ({label} leg)")
+        t2 = _trade(kind, tid)
+        if all(l.get("exit_price") is not None for l in t2.legs):      # nothing left: book the trade
+            return ov.close_trade(t2, why)
+        return r
+    if t.strategy == "trend2130":
+        return _close_t21(t, which, label, why)
+    return _close_dp_sameday(t, which, label, why)
+
+
+def _close_dp_sameday(t, which, label, why):
+    pos = {p.id: p for p in dp._leg_positions(t)}
+    legs = []
+    for l in t.legs or []:
+        p = pos.get(l.get("position_id"))
+        if l["action"] == which and p is not None and p.status == "open" and p.contracts > 0:
+            legs.append({**l, "contracts": p.contracts})
+    if not legs:
+        raise ControlError(f"No open {label} leg left in trade #{t.id}.")
+    done, errs = dp._close_legs(legs, t.mode, f"{why} ({label} leg)")
+    text = (f"Daily Premium {t.underlying} #{t.id}: closed {len(done)} {label} leg(s)"
+            + (f"; errors: {'; '.join(errs)}" if errs else ""))
+    rm.log_decision(t.underlying, "DAILY_PREMIUM_CLOSE", text, {"trade_id": t.id, "which": which},
+                    strategy="daily_premium")
+    dp._finish_if_done(t.id)
+    return {"ok": not errs, "message": text}
+
+
+def _close_t21(t, which, label, why):
+    keep = {l["leg"]: t21._left(l, t.lots) for l in t.legs if l["action"] != which}
+    if not any(t21._left(l, t.lots) > 0 for l in t.legs if l["action"] == which):
+        raise ControlError(f"The {label} leg is already closed.")
+    exits = t21._live_exits(t)
+    status = "stop_hedge" if any(keep.values()) else "closed"
+    note = ((t.note + " ") if t.note else "") + f"{why}: {label} leg closed" + (", the other leg held." if keep else ".")
+    pnl = t21._finish(t, status, om.spot(t.underlying) or t.spot, exits, note, keep=keep)
+    return {"ok": True, "message": f"21:30 {t.underlying} trend spread #{t.id}: {label} leg closed (paper)"
+                                   + ("" if status == "stop_hedge" else f", trade closed: P&L {pnl:.2f} USD")}
+
+
+def _close_ic(t, which, label, why):
+    open_legs = icp._open_legs(t)
+    names = {l["leg"] for l in open_legs if l["action"] == which}
+    if not names:
+        raise ControlError(f"No open {label} leg left in trade #{t.id}.")
+    if names == {l["leg"] for l in open_legs}:
+        return icp.close_trade(t.id, f"{why} ({label} legs).")
+    spot = om.spot(t.underlying) or t.spot
+    legs, _, fees = icp._book(t, icp._exit_prices(t, names), spot)
+    note = ((t.note + " ") if t.note else "") + f"{why}: {label} legs closed at {t.underlying} {spot:,.2f}."
+    with db.begin() as conn:
+        n = conn.execute(update(ic_trades).where(ic_trades.c.id == t.id, ic_trades.c.status == "open").values(
+            legs=legs, fees_usd=fees, note=note)).rowcount
+    if n:
+        rm.log_decision(t.underlying, "IRON_CONDOR_ADJUST", f"Iron condor {t.underlying} #{t.id}: {note}",
+                        {"trade_id": t.id, "which": which}, strategy="iron_condor")
+    return {"ok": bool(n), "message": f"Iron condor {t.underlying} #{t.id}: {label} legs closed (paper)"}
+
+
+# ---------------------------------------------------------------- live P&L of one trade (USD)
+def _paper_pnl(t, marks, spot):
+    """Paper trades (overnight, 21:30 trend, iron condor): closed parts at their exits, the rest at the mark
+    after half the spread, fees of entry and exits."""
+    u, lots = t.underlying, t.lots
+    cv = bt.CONTRACT_VALUE[u]
+    pnl = 0.0
+    for l in t.legs:
+        sell = l["action"] == "sell"
+        pnl -= bt.fee(t.spot, l["price"]) * cv * lots
+        parts = [tuple(x) for x in l.get("exits") or []]
+        if not parts and l.get("exit_price") is not None:
+            parts = [(lots, l["exit_price"], l.get("exit_spot") or spot)]
+        left = lots - sum(k for k, _, _ in parts)
+        if left > 0:
+            m = marks.get(l["symbol"])
+            if m is None:
+                return None
+            h = bt.half_spread(u, m)
+            parts.append((left, m + h if sell else max(m - h, 0.0), spot))
+        for k, x, s in parts:
+            pnl += ((l["price"] - x) if sell else (x - l["price"])) * cv * k - bt.fee(s, x) * cv * k
+    return pnl
+
+
+def live_pnl(kind, t):
+    q = om.tickers(t.underlying)
+    marks = {s: (x or {}).get("mark") for s, x in q.items()}
+    if kind == "dp" and not t.strategy:
+        total = 0.0
+        for p in dp._leg_positions(t):
+            total += (p.realized_pnl or 0) - (p.fees or 0)
+            if p.status == "open" and p.contracts > 0:
+                m = marks.get(p.product_symbol)
+                if m is None:
+                    return None
+                total += (m - p.entry_price) * p.contracts * p.contract_value * (1 if p.side == "long" else -1)
+        return total
+    return _paper_pnl(t, marks, om.spot(t.underlying) or t.spot)
+
+
+# ---------------------------------------------------------------- controls rows
+def _row(kind, tid):
+    with db.begin() as conn:
+        return conn.execute(select(trade_controls).where(trade_controls.c.kind == kind,
+                                                         trade_controls.c.trade_id == tid)).first()
+
+
+def _upsert(kind, tid, **values):
+    values["updated_at"] = db.now_utc()
+    with db.begin() as conn:
+        n = conn.execute(update(trade_controls).where(trade_controls.c.kind == kind,
+                                                      trade_controls.c.trade_id == tid).values(**values)).rowcount
+        if not n:
+            conn.execute(insert(trade_controls).values(kind=kind, trade_id=tid, **values))
+
+
+def get_controls(kind, tid):
+    t = _trade(kind, tid)
+    r = _row(kind, tid)
+    try:
+        spot = om.spot(t.underlying)
+    except Exception:
+        spot = None
+    return {"kind": kind, "trade_id": tid, "underlying": t.underlying, "status": t.status, "live": _live(kind, t),
+            "spot": spot, "spread": _spread_type(t), "default_trail_dir": default_trail_dir(kind, t),
+            "rules": (r.rules if r else None) or {}, "ai": r.ai if r else None,
+            "loss_alert_at": r.loss_alert_at.isoformat() if r and r.loss_alert_at else None,
+            "triggered": r.triggered if r else None, "timeframes": list(TIMEFRAMES)}
+
+
+def set_rules(kind, tid, rules):
+    """rules: {sl_above, sl_below, tp_above, tp_below, trail_usd, trail_dir}; null / 0 = off. Empty = clear all."""
+    t = _trade(kind, tid)
+    _require_live(kind, t)
+    spot = om.spot(t.underlying)
+    if not spot:
+        raise ControlError(f"No {t.underlying} price right now - try again in a moment.")
+    out = {}
+    for k in LEVEL_KEYS:
+        v = rules.get(k)
+        if v in (None, "", 0):
+            continue
+        v = float(v)
+        if k.endswith("above") and v <= spot:
+            raise ControlError(f"{k.replace('_', ' ')} must be above the current price {spot:,.2f}.")
+        if k.endswith("below") and v >= spot:
+            raise ControlError(f"{k.replace('_', ' ')} must be below the current price {spot:,.2f}.")
+        out[k] = v
+    trail = float(rules.get("trail_usd") or 0)
+    if trail < 0:
+        raise ControlError("The trailing distance must be positive.")
+    if trail:
+        d = rules.get("trail_dir") or default_trail_dir(kind, t)
+        if d not in ("above", "below"):
+            raise ControlError("trail_dir must be 'above' or 'below'.")
+        old = (_row(kind, tid) or None)
+        old = (old.rules or {}) if old else {}
+        same = old.get("trail_usd") == trail and old.get("trail_dir") == d and old.get("trail_best")
+        best = old["trail_best"] if same else spot           # keep the trail's progress when it is unchanged
+        out.update(trail_usd=trail, trail_dir=d, trail_best=best,
+                   trail_level=best + trail if d == "above" else best - trail)
+    _upsert(kind, tid, rules=out or None, triggered=None)
+    return get_controls(kind, tid)
+
+
+# ---------------------------------------------------------------- the monitor (price_triggers loop)
+_state = {"rules_at": 0.0, "loss_at": 0.0, "errors": {}, "mail_failed": {}}
+_lock = threading.Lock()
+
+
+def monitor_pass(mark_prices=None):
+    now = time.time()
+    if not _lock.acquire(blocking=False):
+        return
+    try:
+        if now - _state["rules_at"] >= RULES_SECONDS:
+            _state["rules_at"] = now
+            _check_rules()
+        if now - _state["loss_at"] >= LOSS_SECONDS:
+            _state["loss_at"] = now
+            _check_losses()
+    finally:
+        _lock.release()
+
+
+def _check_rules():
+    with db.begin() as conn:
+        rows = conn.execute(select(trade_controls).where(trade_controls.c.rules.isnot(None),
+                                                         trade_controls.c.triggered.is_(None))).all()
+    spots = {}
+    for r in rows:
+        try:
+            rules = r.rules or {}
+            if not rules:
+                continue
+            t = _trade(r.kind, r.trade_id)
+            if not _live(r.kind, t):
+                _upsert(r.kind, r.trade_id, triggered=f"trade {t.status}")
+                continue
+            u = t.underlying
+            if u not in spots:
+                spots[u] = om.spot(u)
+            px = spots[u]
+            if not px:
+                continue
+            hit = _hit(rules, px, u)
+            if hit is None and rules.get("trail_usd"):
+                hit = _trail(r, rules, px, u)
+            if hit:
+                _fire(r.kind, t, hit)
+        except Exception as e:
+            key = (r.kind, r.trade_id)
+            if time.time() - _state["errors"].get(key, 0) > 300:       # one log line per trade per 5 minutes
+                _state["errors"][key] = time.time()
+                app_logger.log_error("trade_controls", f"Level check of {r.kind} #{r.trade_id} failed: {e}",
+                                     {"traceback": traceback.format_exc()})
+
+
+def _hit(rules, px, u):
+    for k, word in (("sl_above", "Stop-loss"), ("sl_below", "Stop-loss"), ("tp_above", "Target"), ("tp_below", "Target")):
+        v = rules.get(k)
+        if v and (px >= v if k.endswith("above") else px <= v):
+            return f"{word}: {u} {px:,.2f} {'≥' if k.endswith('above') else '≤'} {v:,.2f}"
+    return None
+
+
+def _trail(r, rules, px, u):
+    d, dist = rules.get("trail_dir"), float(rules["trail_usd"])
+    best = rules.get("trail_best") or px
+    level = best + dist if d == "above" else best - dist
+    if (d == "above" and px >= level) or (d == "below" and px <= level):
+        return f"Trailing stop: {u} {px:,.2f} reached {level:,.2f} ({dist:,.2f} from the best {best:,.2f})"
+    nb = min(best, px) if d == "above" else max(best, px)
+    if nb != best:
+        nl = nb + dist if d == "above" else nb - dist
+        _upsert(r.kind, r.trade_id, rules={**rules, "trail_best": nb, "trail_level": nl})
+    return None
+
+
+def _fire(kind, t, why):
+    _upsert(kind, t.id, triggered=why[:200])
+    try:
+        r = dp.close_trade(t.id, why) if kind == "dp" else icp.close_trade(t.id, why + ".")
+    except Exception:
+        _upsert(kind, t.id, triggered=None)              # not closed (no seller...): try again on the next pass
+        raise
+    rm.log_decision(t.underlying, "TRADE_CONTROL", f"{'Daily Premium' if kind == 'dp' else 'Iron condor'} "
+                    f"#{t.id} closed - {why}. {r.get('message', '')}", {"trade_id": t.id, "kind": kind},
+                    strategy="daily_premium" if kind == "dp" else "iron_condor")
+
+
+# ---------------------------------------------------------------- loss e-mail
+def email_settings(with_secret=False):
+    v, sec = _load_setting("email")
+    out = {**EMAIL_DEFAULTS, **v, "app_password": _mask(sec.get("app_password"))}
+    if with_secret:
+        out["_password"] = sec.get("app_password")
+    return out
+
+
+def save_email_settings(updates):
+    v, sec = _load_setting("email")
+    v = {**EMAIL_DEFAULTS, **v}
+    for k in ("enabled", "gmail", "to", "threshold_usd"):
+        if updates.get(k) is not None:
+            v[k] = updates[k]
+    v["gmail"], v["to"] = (v["gmail"] or "").strip(), (v["to"] or "").strip()
+    v["threshold_usd"] = float(v["threshold_usd"])
+    if v["threshold_usd"] <= 0:
+        raise ControlError("The loss threshold must be above 0.")
+    for k in ("gmail", "to"):
+        if v[k] and ("@" not in v[k] or " " in v[k]):
+            raise ControlError(f"'{v[k]}' is not an e-mail address.")
+    pw = (updates.get("app_password") or "").replace(" ", "")
+    if pw:
+        sec["app_password"] = pw
+    if updates.get("clear_password"):
+        sec.pop("app_password", None)
+    if v["enabled"] and not (v["gmail"] and sec.get("app_password")):
+        raise ControlError("Add the Gmail address and its app password before switching the alert on.")
+    _store_setting("email", v, sec)
+    return email_settings()
+
+
+def send_email(subject, body, s=None):
+    s = s or email_settings(with_secret=True)
+    if not (s["gmail"] and s.get("_password")):
+        raise ControlError("Gmail address or app password missing.")
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = s["gmail"], s["to"] or s["gmail"], subject
+    msg.set_content(body)
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as smtp:
+            smtp.login(s["gmail"], s["_password"])
+            smtp.send_message(msg)
+    except smtplib.SMTPAuthenticationError:
+        raise ControlError("Gmail refused the login - check the address and the 16-character app password.")
+    except (smtplib.SMTPException, OSError) as e:
+        raise ControlError(f"Could not send the e-mail: {e}")
+
+
+def test_email():
+    s = email_settings(with_secret=True)
+    send_email("Trading alerts: test e-mail",
+               f"This is a test. Loss alerts go to this address when an open Daily Premium or Iron Condor trade "
+               f"is down {s['threshold_usd']:,.2f} USD or more at live prices.", s)
+    return {"ok": True, "message": f"Test e-mail sent to {s['to'] or s['gmail']}."}
+
+
+def _check_losses():
+    s = email_settings(with_secret=True)
+    if not s["enabled"] or not s.get("_password"):
+        return
+    limit = float(s["threshold_usd"])
+    with db.begin() as conn:
+        dps = conn.execute(select(dp_trades).where(dp_trades.c.status.in_(("open", "stop_hedge")))).all()
+        ics = conn.execute(select(ic_trades).where(ic_trades.c.status == "open")).all()
+        sent = {(r.kind, r.trade_id) for r in conn.execute(
+            select(trade_controls.c.kind, trade_controls.c.trade_id).where(trade_controls.c.loss_alert_at.isnot(None)))}
+    for kind, rows in (("dp", dps), ("ic", ics)):
+        for t in rows:
+            key = (kind, t.id)
+            if key in sent or not _live(kind, t) or time.time() - _state["mail_failed"].get(key, 0) < EMAIL_RETRY_SECONDS:
+                continue
+            try:
+                pnl = live_pnl(kind, t)
+            except Exception:
+                continue
+            if pnl is None or pnl > -limit:
+                continue
+            _upsert(kind, t.id, loss_alert_at=db.now_utc())          # first: never two e-mails for one trade
+            threading.Thread(target=_mail_loss, args=(kind, t, pnl, limit, s), daemon=True).start()
+
+
+def _mail_loss(kind, t, pnl, limit, s):
+    name = "Iron condor" if kind == "ic" else f"Daily Premium {t.strategy or 'same-day'}"
+    try:
+        spot = om.spot(t.underlying)
+    except Exception:
+        spot = None
+    legs = "\n".join(f"  {l.get('action')} {l.get('leg')} {l.get('strike')} @ {l.get('price')}"
+                     + (f" (closed @ {l['exit_price']})" if l.get("exit_price") is not None else "")
+                     for l in t.legs or [])
+    now_line = f"{t.underlying} now: {spot:,.2f}\n" if spot else ""
+    body = (f"{name} {t.underlying} trade #{t.id} ({t.mode}) is down {-pnl:,.2f} USD at live prices "
+            f"(alert threshold {limit:,.2f} USD).\n\n{now_line}"
+            f"Entry price: {t.spot:,.2f}\nContracts: {t.lots}\nExpiry (UTC): {t.expiry}\nLegs:\n{legs}\n\n"
+            "This is the only e-mail for this trade.")
+    try:
+        send_email(f"Loss alert: {name} {t.underlying} #{t.id} down {-pnl:,.0f} USD", body, s)
+        rm.log_decision(t.underlying, "LOSS_ALERT", f"Loss e-mail sent for {name} #{t.id}: {pnl:,.2f} USD",
+                        {"trade_id": t.id, "kind": kind}, strategy="daily_premium" if kind == "dp" else "iron_condor")
+    except Exception as e:
+        _state["mail_failed"][(kind, t.id)] = time.time()
+        _upsert(kind, t.id, loss_alert_at=None)
+        app_logger.log_error("trade_controls", f"Loss e-mail for {name} #{t.id} failed: {e}")
