@@ -100,8 +100,9 @@ DEFAULTS = {
     "strike_rule": "premium",  # "premium": sell the strike whose option price is short_premium x expected move
                                # (closer to the price than K x EM) / "em": sell the strike K x EM away
     "short_premium": 0.16,   # premium rule: the short option's price as a share of the expected move
-    "size_from_em_strikes": True,  # premium rule: contracts counted from the K x EM spread's max loss, so the
-                                   # trade has the same number of contracts as with strike_rule "em"
+    "size_from_em_strikes": False,  # premium rule: True = contracts counted from the K x EM spread's max loss, so the
+                                   # trade has the same number of contracts as with strike_rule "em";
+                                   # False = counted from the real max loss of the spread sold (width - credit)
     "tp": 0.8,               # take profit when 80% of the credit is kept
     "risk_pct": 10.0,        # max loss of one trade, % of the strategy capital (per coin)
     "capital_pct": 20.0,     # share of the account the strategy uses
@@ -127,7 +128,9 @@ DEFAULTS = {
     "skip_weekdays": [6],     # no entries on these UTC weekdays (0 = Monday, 6 = Sunday); the pause still
                               # counts their trades as if they were taken
     "low_iv": 0.4,            # calm market: the ATM straddle's annual IV at or below this (0.4 = 40%) ...
-    "low_iv_size": 0.6,       # ... trades this share of the normal lots (None / 0 low_iv = off)
+    "low_iv_size": 0.0,       # ... trades this share of the normal lots (None / 0 low_iv = off). 0 = no trade:
+                              # the trade is still followed with 0 lots, so it holds the coin's slot (no new entry
+                              # on that coin until it would take profit or expire) and the pause counts it
     "one_per_coin": True,     # skip an entry while the same coin's earlier trade is still open
     "one_open_total": False,  # skip an entry while ANY trade (either coin) is still open
     "k_by_coin": {},          # per-coin short-strike distance, e.g. {"XAUT": 1.0}
@@ -757,6 +760,12 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
     equity = float(start_capital)
     peak, max_dd = equity, 0.0
     risk = float(s["risk_pct"]) / 100.0
+    # calm market with low_iv_size 0: followed with 0 lots (they already held the coin's slot) - not traded
+    calm = [t for t in trades if iv_size(s, t.get("atm_iv")) <= 0]
+    if calm:
+        trades = [t for t in trades if iv_size(s, t.get("atm_iv")) > 0]
+        skips.extend({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                      "reason": "calm market: followed with 0 lots"} for t in calm)
     curve = [{"time": from_date + "T00:00:00+00:00", "equity": round(equity, 2)}]
     month = {}
     out = []

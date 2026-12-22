@@ -23,7 +23,9 @@ Each pass (at most every CHECK_SECONDS):
      config's max_option_contracts. Skipped when options are cheap: the straddle's expected
      move below min_iv_rv x the move the last 3 days' price swings imply, and when they are
      expensive: above max_iv_rv x that move. No entries on skip_weekdays (UTC; default Sunday).
-     Calm market (the straddle's annual IV <= low_iv): low_iv_size x the lots. Paused for the day
+     Calm market (the straddle's annual IV <= low_iv): low_iv_size x the lots; at 0 no orders - the trade
+     is kept as "tracking" with 0 lots until it would take profit or expire, so it holds the coin's
+     slot and counts toward max_trades_per_day exactly like the backtest. Paused for the day
     (losing streak) when the strategy's running result is below its average of the last
     pause_below_avg_days settled days: worked out once a UTC day in a background thread by
     simulating every trade of the last PAUSE_LOOKBACK_DAYS days with the backtest (so the
@@ -309,6 +311,11 @@ def plan(u, s=None, mode=None):
     lots = min(lots, cap)
     out["atm_iv"] = bt.annual_iv(em_mkt, spot, hours)
     size = bt.iv_size(s, out["atm_iv"])
+    if size <= 0:   # calm market, no trade: followed with 0 lots (holds the coin's slot, as in the backtest)
+        out.update(lots=0, lots_full=lots, track_only=True, ok=True,
+                   size_note=(f"Calm market (annual IV {out['atm_iv'] * 100:.0f}% <= {float(s['low_iv']) * 100:g}%): "
+                              f"no trade - followed with 0 lots until it would take profit or expire."))
+        return out
     if size < 1:   # calm market: most of the big losses came there
         out["lots_full"] = lots
         lots = int(lots * size)
@@ -349,6 +356,12 @@ def open_today(u, s=None, hour=None):
         _insert_trade(u, day, mode, "skipped", p, note="; ".join(p["problems"]), hour=hour)
         rm.log_decision(u, "DAILY_PREMIUM_SKIP", text, {"plan": _brief(p)}, strategy="daily_premium")
         return {"ok": False, "message": text, "plan": p}
+    if p.get("track_only"):   # calm market: no orders, 0 lots, followed until take profit / expiry
+        legs = [{**l, "contracts": 0, "price": l["bid"] if l["action"] == "sell" else l["ask"]} for l in p["legs"]]
+        tid = _insert_trade(u, day, mode, "tracking", {**p, "legs": legs}, note=p["size_note"], hour=hour)
+        text = f"Daily Premium {u} {day}: {p['size_note']}"
+        rm.log_decision(u, "DAILY_PREMIUM_SKIP", text, {"trade_id": tid, "plan": _brief(p)}, strategy="daily_premium")
+        return {"ok": False, "message": text, "trade_id": tid}
     tid = _insert_trade(u, day, mode, "opening", p, hour=hour)
     filled, failure = [], None
     for leg in p["legs"]:   # longs first: a short is never held uncovered
@@ -493,8 +506,10 @@ def _compute_pause(s, day, key):
         d = datetime.strptime(day, "%Y-%m-%d")
         frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
         to = (d - timedelta(days=1)).strftime("%Y-%m-%d")
-        # every trade counts, also the ones skipped for the weekday (as in the backtest)
-        rep = bt.run_backtest(frm, to, {k: s[k] for k in bt.DEFAULTS if k in s} | {"pause_below_avg_days": None, "skip_weekdays": None})
+        # every trade counts, also the ones skipped for the weekday or followed with 0 lots in a calm
+        # market (as in the backtest); the pause reads each trade's R, not its size
+        rep = bt.run_backtest(frm, to, {k: s[k] for k in bt.DEFAULTS if k in s}
+                              | {"pause_below_avg_days": None, "skip_weekdays": None, "low_iv_size": None})
         paused, gap = bt.pause_check(rep["trades"], n, day)
         if gap is None:
             msg = f"Not enough settled days yet for the {n}-day pause - trading."
@@ -584,6 +599,7 @@ def _pass():
         tp = float(s.get("tp") or 0)
         if tp and cost is not None and t.credit and cost <= (1 - tp) * t.credit:
             close_trade(t.id, "take profit")
+    _follow_tracking(s)
     if not s["enabled"]:
         return
     pause = pause_now(s)
@@ -600,7 +616,7 @@ def _pass():
                     dp_trades.c.entry_hour == h, dp_trades.c.strategy.is_(None))).first()
                 busy = conn.execute(select(dp_trades.c.id).where(
                     dp_trades.c.underlying == u, dp_trades.c.mode == s["mode"], dp_trades.c.strategy.is_(None),
-                    dp_trades.c.status.in_(("open", "opening")))).first()
+                    dp_trades.c.status.in_(("open", "opening", "tracking")))).first()
             if seen is not None:
                 continue
             if now.weekday() in {int(x) for x in (s.get("skip_weekdays") or [])}:
@@ -613,7 +629,7 @@ def _pass():
                 with db.begin() as conn:
                     opened = conn.execute(select(dp_trades.c.id).where(
                         dp_trades.c.trade_day == day, dp_trades.c.mode == s["mode"], dp_trades.c.strategy.is_(None),
-                        dp_trades.c.status.in_(("open", "opening", "take_profit", "expired", "closed")))).all()
+                        dp_trades.c.status.in_(("open", "opening", "take_profit", "expired", "closed", "tracking", "tracked")))).all()
                 if len(opened) >= limit:
                     _insert_trade(u, day, s["mode"], "skipped", {}, note=f"{limit} trades already today.", hour=h)
                     continue
@@ -628,6 +644,24 @@ def _pass():
                                 {}, strategy="daily_premium")
                 continue
             open_today(u, s, h)
+
+
+def _follow_tracking(s):
+    """Calm-market trades kept with 0 lots: end them when they would take profit or at expiry."""
+    with db.begin() as conn:
+        rows = conn.execute(select(dp_trades).where(dp_trades.c.status == "tracking", dp_trades.c.strategy.is_(None))).all()
+    tp = float(s.get("tp") or 0)
+    for t in rows:
+        why = None
+        if t.expiry and t.expiry <= datetime.now(timezone.utc):
+            why = "expired"
+        else:
+            cost = _cost_to_close(t)
+            if tp and cost is not None and t.credit and cost <= (1 - tp) * t.credit:
+                why = "would have taken profit"
+        if why:
+            _update_trade(t.id, status="tracked", pnl_usd=0.0, closed_at=db.now_utc(),
+                          note=f"{t.note or ''} Ended: {why}.".strip())
 
 
 def _hours(s):

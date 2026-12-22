@@ -212,7 +212,9 @@ def build_pdf(report, path=None):
              ["Days off", ("no trades on " + ", ".join(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")[int(x)]
                                                      for x in st["skip_weekdays"])
                            + " (UTC); the pause still counts them") if st.get("skip_weekdays") else "none"],
-             ["Calm market", (f"annual IV at or below {float(st['low_iv']) * 100:g}%: {float(st.get('low_iv_size') or 0):g}x size"
+             ["Calm market", ((f"annual IV at or below {float(st['low_iv']) * 100:g}%: "
+                               + (f"{float(st['low_iv_size']):g}x size" if st.get("low_iv_size") else
+                                  "no trade (followed with 0 lots, so it still holds the coin's slot)"))
                               if st.get("low_iv") else "normal size")],
              ["Short strike", (f"the option whose price is about {float(st.get('short_premium') or 0.16):g}x the expected move "
                                f"(at-the-money straddle)" if st.get("strike_rule") == "premium" else
