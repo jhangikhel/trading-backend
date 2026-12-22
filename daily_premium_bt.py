@@ -103,6 +103,8 @@ DEFAULTS = {
     "em_source": "straddle",  # expected move from the ATM straddle (market) or "realized" volatility
     "max_credit_ratio": None, # skip when credit / wing width is above this (market expects a big move)
     "max_pre_move": None,     # skip when price moved more than this x EM since 00:00 UTC
+    "min_iv_rv": 0.6,         # skip when options are cheap: the straddle's expected move below this x the
+                              # move the last VOL_DAYS days of price swings imply (None = off)
     "sides": "trend",         # trend: only the credit spread on the side away from the trend (put spread
                               # above the moving average, call spread below) / both: iron condor
     "trend_hours": 24,        # moving average of the perp's 5-minute closes for "trend"
@@ -347,6 +349,8 @@ def simulate_day(u, day, s):
             em = em_mkt
         else:
             em = em_real
+        if s.get("min_iv_rv") and em_mkt and em_real and em_mkt / em_real < float(s["min_iv_rv"]):
+            return {"skip": "options cheap vs recent moves"}
         t0_px = sp.get(te - te % 86400)   # midnight UTC of the entry's own day
         pre_move = abs(spot - t0_px) / em if t0_px else 0.0
         if s.get("max_pre_move") and pre_move > float(s["max_pre_move"]):

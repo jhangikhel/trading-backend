@@ -20,7 +20,8 @@ Each pass (at most every CHECK_SECONDS):
      expiring at 12:00 UTC the same day (an evening entry hour, 13-17 UTC, comes
      after that expiry and takes the next day's option). Lots: max loss <= risk_pct of the strategy capital
      (capital_pct of the account equity), capped by max_lots and the risk
-     config's max_option_contracts. Longs (protection) are bought first,
+     config's max_option_contracts. Skipped when options are cheap: the straddle's expected
+     move below min_iv_rv x the move the last 3 days' price swings imply. Longs (protection) are bought first,
      then the shorts sold; if any leg fails every filled leg is undone.
 Expired legs are settled by options_trading.settle_expired (same loop).
 
@@ -73,7 +74,7 @@ def save_settings(updates, phrase=None):
     cur = get_settings()
     new = dict(cur)
     for k, v in (updates or {}).items():
-        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd"):
+        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv"):
             continue
         if k in LIMITS:
             lo, hi = LIMITS[k]
@@ -100,7 +101,7 @@ def save_settings(updates, phrase=None):
         elif k == "em_source":
             if v not in ("straddle", "realized"):
                 raise ValueError("em_source must be straddle or realized")
-        elif k in ("max_credit_ratio", "max_pre_move", "max_risk_usd"):
+        elif k in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv"):
             if v in (None, "", 0):
                 v = None
             else:
@@ -216,6 +217,12 @@ def plan(u, s=None, mode=None):
     if not em:
         out["problems"].append("Can't measure the expected move (no at-the-money quotes / no price history).")
         return out
+    if em_mkt and em_real:
+        out["iv_rv"] = em_mkt / em_real
+        if s.get("min_iv_rv") and out["iv_rv"] < float(s["min_iv_rv"]):
+            out["problems"].append(f"Options are cheap vs the last {bt.VOL_DAYS} days' moves (priced move "
+                                   f"{out['iv_rv']:.2f}x the recent move, needs {float(s['min_iv_rv']):g}x) - skipped.")
+            return out
     k_, w_ = bt.coin_kw(s, u)
     k = bt.pick_strikes(spot, em, sorted(calls), sorted(puts), k_, w_, bt.STEP[u])
     if not k:
