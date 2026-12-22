@@ -21,7 +21,8 @@ Each pass (at most every CHECK_SECONDS):
      after that expiry and takes the next day's option). Lots: max loss <= risk_pct of the strategy capital
      (capital_pct of the account equity), capped by max_lots and the risk
      config's max_option_contracts. Skipped when options are cheap: the straddle's expected
-     move below min_iv_rv x the move the last 3 days' price swings imply. Paused for the day
+     move below min_iv_rv x the move the last 3 days' price swings imply, and when they are
+     expensive: above max_iv_rv x that move. Paused for the day
     (losing streak) when the strategy's running result is below its average of the last
     pause_below_avg_days settled days: worked out once a UTC day in a background thread by
     simulating every trade of the last PAUSE_LOOKBACK_DAYS days with the backtest (so the
@@ -80,7 +81,7 @@ def save_settings(updates, phrase=None):
     cur = get_settings()
     new = dict(cur)
     for k, v in (updates or {}).items():
-        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "pause_below_avg_days"):
+        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days"):
             continue
         if k == "pause_below_avg_days" and v in (None, "", 0):
             new[k] = None
@@ -110,7 +111,7 @@ def save_settings(updates, phrase=None):
         elif k == "em_source":
             if v not in ("straddle", "realized"):
                 raise ValueError("em_source must be straddle or realized")
-        elif k in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv"):
+        elif k in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv"):
             if v in (None, "", 0):
                 v = None
             else:
@@ -231,6 +232,10 @@ def plan(u, s=None, mode=None):
         if s.get("min_iv_rv") and out["iv_rv"] < float(s["min_iv_rv"]):
             out["problems"].append(f"Options are cheap vs the last {bt.VOL_DAYS} days' moves (priced move "
                                    f"{out['iv_rv']:.2f}x the recent move, needs {float(s['min_iv_rv']):g}x) - skipped.")
+            return out
+        if s.get("max_iv_rv") and out["iv_rv"] > float(s["max_iv_rv"]):
+            out["problems"].append(f"Options are expensive vs the last {bt.VOL_DAYS} days' moves (priced move "
+                                   f"{out['iv_rv']:.2f}x the recent move, max {float(s['max_iv_rv']):g}x) - skipped.")
             return out
     k_, w_ = bt.coin_kw(s, u)
     k = bt.pick_strikes(spot, em, sorted(calls), sorted(puts), k_, w_, bt.STEP[u])

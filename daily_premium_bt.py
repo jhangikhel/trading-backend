@@ -108,6 +108,8 @@ DEFAULTS = {
     "max_pre_move": None,     # skip when price moved more than this x EM since 00:00 UTC
     "min_iv_rv": 0.6,         # skip when options are cheap: the straddle's expected move below this x the
                               # move the last VOL_DAYS days of price swings imply (None = off)
+    "max_iv_rv": 1.2,         # skip when options are expensive: the straddle's expected move above this x
+                              # the move the last VOL_DAYS days of price swings imply (None = off)
     "pause_below_avg_days": 8,  # losing-streak pause: no new entries on a day when the strategy's running
                                 # result (every trade counted, also the skipped ones) is below its average
                                 # of the last N settled days (None = off)
@@ -357,6 +359,8 @@ def simulate_day(u, day, s):
             em = em_real
         if s.get("min_iv_rv") and em_mkt and em_real and em_mkt / em_real < float(s["min_iv_rv"]):
             return {"skip": "options cheap vs recent moves"}
+        if s.get("max_iv_rv") and em_mkt and em_real and em_mkt / em_real > float(s["max_iv_rv"]):
+            return {"skip": "options expensive vs recent moves"}
         t0_px = sp.get(te - te % 86400)   # midnight UTC of the entry's own day
         pre_move = abs(spot - t0_px) / em if t0_px else 0.0
         if s.get("max_pre_move") and pre_move > float(s["max_pre_move"]):
