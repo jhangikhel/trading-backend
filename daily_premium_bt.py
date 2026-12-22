@@ -770,7 +770,10 @@ def daily_loss_limit(trades, limit_pct, risk_pct, skips=None):
 
 def _report(trades, skips, s, unders, start_capital, from_date, to_date):
     """Sizes every condor (lots: max loss <= risk% of current capital),
-    compounds, and summarizes."""
+    compounds, and summarizes. s["size_from_start"]: sized from the start capital
+    instead (iron condor: the paper trade sizes from the account's strategy capital,
+    not from its own results); s["skip_zero_lots"]: a trade too small for one
+    contract is a skipped day, not a 0-lot trade (as the iron condor paper trade)."""
     equity = float(start_capital)
     peak, max_dd = equity, 0.0
     risk = float(s["risk_pct"]) / 100.0
@@ -797,7 +800,8 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
             cv = CONTRACT_VALUE[t["underlying"]]
             per_lot_loss = t.get("size_loss", t["max_loss"]) * cv
             risk_t = float(t["risk_pct"]) / 100.0 if t.get("risk_pct") is not None else risk
-            lots = int((start_eq * risk_t) // per_lot_loss) if per_lot_loss > 0 else 0
+            base = float(start_capital) if s.get("size_from_start") else start_eq
+            lots = int((base * risk_t) // per_lot_loss) if per_lot_loss > 0 else 0
             if s.get("max_risk_usd") and per_lot_loss > 0:
                 lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
             if s.get("lots_cap"):        # live limit (max option contracts / max lots)
@@ -808,6 +812,12 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
                 used += per_lot_loss * lots
             t = _apply_usd_stop(t, s.get("usd_stop"), cv, lots)
             sized.append((t, cv, lots, per_lot_loss))
+        day_trades = by_day[day]
+        if s.get("skip_zero_lots"):
+            skips.extend({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                          "reason": "the capital is too small for one contract"} for t, _, lots, _ in sized if lots < 1)
+            sized = [x for x in sized if x[2] >= 1]
+            day_trades = [x[0] for x in sized]
         if limit is not None and s.get("daily_limit_mode") == "stop":
             sized = _apply_daily_stop(sized, limit)
         for t, cv, lots, per_lot_loss in sized:
@@ -824,8 +834,8 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         max_dd = max(max_dd, (peak - equity) / peak if peak > 0 else 0)
         curve.append({"time": day + "T12:00:00+00:00", "equity": round(equity, 2)})
         m = month.setdefault(day[:7], {"month": day[:7], "start": start_eq, "trades": 0, "wins": 0, "pnl": 0.0})
-        m["trades"] += len(by_day[day])
-        m["wins"] += sum(1 for t in by_day[day] if t["pnl"] > 0)
+        m["trades"] += len(day_trades)
+        m["wins"] += sum(1 for t in day_trades if t["pnl"] > 0)
         m["pnl"] += day_pnl
         m["end"] = equity
     mfees = {}

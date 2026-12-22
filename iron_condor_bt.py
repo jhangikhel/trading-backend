@@ -3,11 +3,16 @@ Iron Condor section - backtest of iron_condor_paper.py's rules
 ==============================================================
 Real Delta 5-minute option marks (the same data and cache as
 daily_premium_bt.py). Fills at the mark -/+ half the usual bid/ask spread, plus
-Delta's option fees; one trade per coin per day at the entry hour, checked once
-per 5-minute candle for take profit, stop and the tested-side close, otherwise
-settled at the last price before expiry. Sizing and compounding:
-daily_premium_bt._report (max loss at entry = risk % of the balance, capped in
-USD and contracts).
+Delta's option fees (on the fill price, as the paper trade books them); one
+trade per coin per day, priced at the close of the entry hour's first 5-minute
+candle (hh:05, when the paper trade enters), checked once per 5-minute candle
+for take profit, stop and the tested-side close, otherwise settled at Delta's
+own settlement price (settlement: read from Delta's settled options, as the
+paper trade does) with the fee on the options that expire in the money.
+Sizing: daily_premium_bt._report with size_from_start (max loss at entry = risk
+% of the start capital, as the paper trade sizes from the account's strategy
+capital and not from its own results; capped in USD and contracts); a trade too
+small for one contract is a skipped day, as in the paper trade.
 
 The engine is research/dp_condor_fly.py (the condor / butterfly study) reduced
 to the rules the paper trade can run.
@@ -25,14 +30,18 @@ Research only, not in the paper trade (they did not help in 2025-2026): the
 other goes further out) and the stop with part of the bought options held to
 expiry (sl + sl_keep).
 """
+import json
 import math
+import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import daily_premium_bt as bt
 from iron_condor_paper import DEFAULTS, EXPIRY_HOUR, LAST_HOUR, market_filters, quiet_range
 from iron_condor_paper import IV_RANK_DAYS, RV_HOURS, atm_iv, iv_rank, iv_size_rule
+from iron_condor_paper import PAUSE_LOOKBACK_DAYS, delta_settlement, index_settlement, price_from_settled
 
 BAR = bt.BAR
 COINS = ("BTC", "ETH")
@@ -46,6 +55,7 @@ class Book:
         self.u, self.d, self.frm = u, bt.Day(u, day), frm
         self.sp = self.d.spot(need_from=frm - max(24, look_hours) * 3600)
         self.memo = {}
+        self.S_exp = self.S_src = None    # settlement price and its source (one_day sets them)
 
     def opt(self, typ, k):
         if (typ, k) not in self.memo:
@@ -87,12 +97,78 @@ class Book:
             return None
         h = bt.half_spread(self.u, m)
         px = max(m - h, 0.0) if sell_now else m + h
-        return px, h, bt.fee(S, m)       # fee on the mark, as in the study
+        return px, h, bt.fee(S, px)      # fee on the fill price, as the paper trade books it
 
 
 def settle(s, S):
     typ, ks, kl = s
     return max(0.0, min(abs(kl - ks), (S - ks) if typ == "C" else (ks - S)))
+
+
+def intrinsic(typ, k, S):
+    return max((S - k) if typ == "C" else (k - S), 0.0)
+
+
+_settle = {"data": {}}
+_settle_lock = threading.Lock()
+
+
+def _settle_file(u):
+    return os.path.join(bt.CACHE, f"ic_settlement_{u}.json")
+
+
+def settlement(u, day, k):
+    """(price, source) the coin's daily option of expiry day `day` settled at: "delta" = Delta's own
+    settlement, worked out from the settled value of its call or put at strike k (the strike must have been
+    listed), as the paper trade reads it (iron_condor_paper.settle_legs); without them "index" = Delta's rule
+    from its index (iron_condor_paper.index_settlement); (None, None) without either. Cached per coin in
+    CACHE/ic_settlement_<coin>.json (an index value only once the day is 3 days old, so a value Delta had not
+    published yet is read again)."""
+    key = day.strftime("%Y-%m-%d")
+    with _settle_lock:
+        got = _settle["data"].get(u)
+        if got is None:
+            try:
+                with open(_settle_file(u)) as f:
+                    got = json.load(f)
+            except Exception:
+                got = {}
+            _settle["data"][u] = got
+        if key in got:
+            return tuple(got[key])
+    texp = int(day.timestamp()) + bt.expiry_hour(u) * 3600
+    S, src, sure = None, None, True
+    try:
+        vc = delta_settlement(bt.option_symbol(u, "C", k, day))
+        vp = None if vc else delta_settlement(bt.option_symbol(u, "P", k, day))
+        if vc:
+            S = price_from_settled(k, "call", vc)
+        elif vp:
+            S = price_from_settled(k, "put", vp)
+        elif vc == 0 and vp == 0:
+            S = float(k)
+        src = "delta" if S is not None else None
+    except Exception:
+        sure = False                                    # network: not cached, read again next time
+    if S is None:
+        try:
+            S = index_settlement(u, texp)
+            src = "index" if S is not None else None
+        except Exception:
+            sure = False
+    if S is not None and sure and (src == "delta" or texp < time.time() - 3 * 86400):
+        with _settle_lock:
+            got = _settle["data"][u]
+            got[key] = [S, src]
+            try:                                        # a failed write only means it is read again next time
+                os.makedirs(bt.CACHE, exist_ok=True)
+                tmp = _settle_file(u) + f".{threading.get_ident()}.tmp"
+                with open(tmp, "w") as f:
+                    json.dump(got, f)
+                os.replace(tmp, _settle_file(u))
+            except OSError:
+                pass
+    return S, src
 
 
 def short_distances(s, up):
@@ -202,22 +278,26 @@ def simulate(bk, s, te, em, atm, up=None):
                 exits.update({(x[0], k): v for k, v in c[3].items()})
                 sides = [y for y in sides if y != x]
                 adj_note = f"{'call' if x[0] == 'C' else 'put'} side closed {_ist(t + BAR)}"
-    for typ, k in held:
-        S = bk.sp[texp - BAR]
-        cash += keep * max((S - k) if typ == "C" else (k - S), 0.0)
+    S = bk.S_exp if bk.S_exp is not None else bk.sp[texp - BAR]
+    for typ, k in held:            # Delta's fee on an option that expires in the money, as the paper trade books it
+        v = intrinsic(typ, k, S)
+        cash += keep * (v - bt.fee(S, v))
+        fees += keep * bt.fee(S, v)
     if sides:                      # held to expiry
-        S = bk.sp[texp - BAR]
         cash -= sum(settle(x, S) for x in sides)
         for typ, ks, kl in sides:
             for k in (ks, kl):
-                exits[(typ, k)] = max((S - k) if typ == "C" else (k - S), 0.0)
+                exits[(typ, k)] = intrinsic(typ, k, S)
+                cash -= bt.fee(S, exits[(typ, k)])
+                fees += bt.fee(S, exits[(typ, k)])
     for f in fills:
         f["exit"] = exits.get(("C" if f["leg"].endswith("call") else "P", f["strike"]))
     day = datetime.fromtimestamp(texp, timezone.utc).strftime("%Y-%m-%d")
     return {"day": day, "underlying": bk.u, "structure": s["structure"],
             "entry_time": bt._iso(te), "exit_time": bt._iso(t_exit), "spot": bk.sp[te], "em": em,
             "credit": credit, "fees": fees, "spread_cost": spr, "max_loss": risk, "pnl": cash, "r": cash / risk,
-            "reason": reason, "adjusted": adj_note, "fills": fills, "credit_ratio": credit / width}
+            "reason": reason, "adjusted": adj_note, "fills": fills, "credit_ratio": credit / width,
+            "settle_price": S if t_exit == texp else None, "settle_source": bk.S_src if t_exit == texp else None}
 
 
 def market(bk, te, em, trend_hours=24, quiet_hours=12):
@@ -227,7 +307,7 @@ def market(bk, te, em, trend_hours=24, quiet_hours=12):
     price range of the last quiet_hours hours in EM (iron_condor_paper.quiet_range)."""
     S = bk.sp[te]
     sig = bt.realized_sigma([bk.sp[t] for t in sorted(bk.sp) if te - bt.VOL_DAYS * 86400 <= t < te])
-    em_real = bt.expected_move(S, sig, (bk.d.texp - te) / 3600) if sig else None
+    em_real = bt.expected_move(S, sig, (bk.d.texp - te - BAR) / 3600) if sig else None   # from the candle's close
     th = int(trend_hours or 24)
     hist = [bk.sp[t] for t in sorted(bk.sp) if te - th * 3600 <= t < te]
     t0 = bk.sp.get(te - te % 86400)
@@ -265,12 +345,18 @@ def one_day(u, day, s, variants=None):
             return {"skip": "no at-the-money straddle"}
         em = (bk.opt("C", atm)[te] + bk.opt("P", atm)[te]) / 0.8
         m = market(bk, te, em, s.get("trend_hours"), s.get("quiet_hours"))
-        iv = atm_iv(bk.sp[te], atm, (bk.d.texp - te) / 3600, bk.opt("C", atm)[te], bk.opt("P", atm)[te])
+        iv = atm_iv(bk.sp[te], atm, (bk.d.texp - te - BAR) / 3600, bk.opt("C", atm)[te], bk.opt("P", atm)[te])
         ivx = {"iv_atm": iv, "iv_rv24": iv / m["rv24"] if iv and m["rv24"] else None}
         if variants is None:
             why = market_skip(s, m)
             if why:
                 return {"skip": why, **ivx}
+        bk.S_exp, bk.S_src = settlement(u, day, atm)
+        if bk.S_exp is None:       # neither Delta's settlement nor its index: the perp's last 30 minutes
+            px = [bk.sp[t] for t in range(bk.d.texp - 1800, bk.d.texp, BAR) if t in bk.sp]
+            if not px:
+                return {"skip": "no settlement price", **ivx}
+            bk.S_exp, bk.S_src = sum(px) / len(px), "perp"
         out = []
         for v in (variants or [s]):
             r = simulate(bk, v, te, em, atm, m["up"])
@@ -293,7 +379,7 @@ def entry_iv(u, day, hour):
         atm = bk.atm(S, te) if S else None
         if atm is None:
             return None
-        return atm_iv(S, atm, (bk.d.texp - te) / 3600, bk.opt("C", atm)[te], bk.opt("P", atm)[te])
+        return atm_iv(S, atm, (bk.d.texp - te - BAR) / 3600, bk.opt("C", atm)[te], bk.opt("P", atm)[te])
     finally:
         bk.d.save()
 
@@ -310,22 +396,47 @@ def size_by_iv(s, trades, ivs):
     return trades
 
 
-def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None):
-    """from/to: 'YYYY-MM-DD' expiry days (inclusive). Returns the report dict (daily_premium_bt._report format)."""
-    s = {**DEFAULTS, **(settings or {})}
-    coins = [u for u in s["coins"] if u in COINS] or list(COINS)
+def _days(from_date, to_date):
+    """(first day, last day, [days]) of the expiry days from/to ('YYYY-MM-DD', inclusive) that have settled."""
     d0 = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     d1 = datetime.strptime(to_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     last = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     if datetime.now(timezone.utc).hour < EXPIRY_HOUR + 1:
         last -= timedelta(days=1)                   # today's expiry has not settled yet
     d1 = min(d1, last)
-    days = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
+    return d0, d1, [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
+
+
+def collect_trades(from_date, to_date, settings=None):
+    """The trades (one_day, the market filters applied; no pause, no sizing) of the expiry days from/to: what
+    the losing-streak pause measures (iron_condor_paper._compute_pause, and run_backtest's warm-up)."""
+    s = {**DEFAULTS, **(settings or {})}
+    coins = [u for u in s["coins"] if u in COINS] or list(COINS)
+    jobs = [(u, d) for d in _days(from_date, to_date)[2] for u in coins]
+
+    def one(job):
+        try:
+            return one_day(*job, s)
+        except Exception as e:
+            return {"skip": f"data error: {e}"}
+    with ThreadPoolExecutor(4) as ex:
+        return [r for r in ex.map(one, jobs) if "skip" not in r]
+
+
+def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None):
+    """from/to: 'YYYY-MM-DD' expiry days (inclusive). Returns the report dict (daily_premium_bt._report format)."""
+    s = {**DEFAULTS, **(settings or {})}
+    coins = [u for u in s["coins"] if u in COINS] or list(COINS)
+    d0, d1, days = _days(from_date, to_date)
     jobs = [(u, d) for d in days for u in coins]
     # the IV rank needs the entry IVs of the IV_RANK_DAYS before the first day
     pre = [(u, d0 - timedelta(days=i)) for i in range(IV_RANK_DAYS, 0, -1) for u in coins] \
         if s.get("iv_rank_below") and days else []
+    # the losing-streak pause measures the trades of the PAUSE_LOOKBACK_DAYS before the first day too, as live
+    warm = [(u, d0 - timedelta(days=i)) for i in range(PAUSE_LOOKBACK_DAYS, 0, -1) for u in coins] \
+        if s.get("pause_days") and days else []
     results, ivs, done = {}, {}, 0
+    warm_trades = []
     lock = threading.Lock()
 
     def tick():
@@ -333,7 +444,7 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
         with lock:
             done += 1
             if progress:
-                progress(done, len(jobs) + len(pre))
+                progress(done, len(jobs) + len(pre) + len(warm))
 
     def one_iv(job):
         try:
@@ -351,9 +462,10 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
         tick()
         return job, r
 
-    with ThreadPoolExecutor(4) as ex:
+    with ThreadPoolExecutor(4) as ex:          # one phase at a time: the phases share cached days
         for (u, d), v in ex.map(one_iv, pre):
             ivs[(u, d.strftime("%Y-%m-%d"))] = v
+        warm_trades = [r for _, r in ex.map(one, warm) if "skip" not in r]
         for job, r in ex.map(one, jobs):
             results[job] = r
             ivs[(job[0], job[1].strftime("%Y-%m-%d"))] = r.get("iv_atm")
@@ -368,12 +480,19 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
                 trades.append(r)
     size_by_iv(s, trades, ivs)
     if s.get("pause_days"):
-        trades = bt.pause_below_average(trades, s["pause_days"], skips)
-    rs = {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd")}
+        paused = []
+        kept = bt.pause_below_average(warm_trades + trades, s["pause_days"], paused)
+        trades = [t for t in kept if t["day"] >= from_date]
+        skips += [x for x in paused if x["day"] >= from_date]
+    # sized from the start capital (the paper trade sizes from the account's strategy capital, not from its
+    # own results); a trade too small for one contract is skipped, as in the paper trade
+    rs = {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd"), "size_from_start": True,
+          "skip_zero_lots": True}
     rep = bt._report(trades, skips, rs, coins, start_capital, from_date, d1.strftime("%Y-%m-%d"))
     sm = rep["summary"]
     sm["stop_loss_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "STOP_LOSS")
     sm["adjusted_trades"] = sum(1 for t in rep["trades"] if t.get("adjusted"))
     sm["iv_sized_trades"] = sum(1 for t in rep["trades"] if t.get("size_mult", 1) < 1)
+    sm["settled_on_index"] = sum(1 for t in rep["trades"] if t.get("settle_source") in ("index", "perp"))
     rep["settings"] = s
     return rep

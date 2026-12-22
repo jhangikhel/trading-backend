@@ -5,6 +5,10 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
   * Entry at entry_hour_utc (default 16:00 UTC = 21:30 IST). An evening entry
     (13-17 UTC) takes the option that expires the next day at 12:00 UTC (17:30
     IST) and is held overnight; a daytime entry (0-10 UTC) takes the same day's.
+    The trade is placed at hh:05 (21:35 IST), when the entry hour's first
+    5-minute candle has closed: the backtest prices the entry at that candle's
+    close, and the live trade reads the same candles (the perp's 5-minute closes
+    for the price, the price history and the filters) as the backtest.
   * Expected move (EM) from the at-the-money straddle: (call + put) / 0.8.
   * structure "ic" (iron condor): short call k x EM above the price, short put
     k x EM below; wings w x EM further out.
@@ -17,8 +21,10 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
     hour before expiry. "none" = never.
   * Take profit when the profit if closed now reaches tp x the credit (tp empty =
     held to expiry); optional stop when the loss reaches sl x the credit. Checked once per 5-minute candle,
-    as in the backtest (iron_condor_bt.py). Otherwise settled at expiry on the
-    average price of the last 30 minutes.
+    as in the backtest (iron_condor_bt.py). Otherwise settled at expiry at
+    Delta's own settlement value of each option (Delta settles on the average of
+    its index over the last 30 minutes; the backtest uses the same values). Delta
+    charges its fee on the options that expire in the money (both use bt.fee).
   * Size: max loss at entry (widest wing - credit + fees) = risk_pct of the
     strategy capital (capital_pct of the paper account), never more than
     max_loss_usd.
@@ -82,7 +88,11 @@ EXPIRY_HOUR = 12
 ENTRY_HOURS = tuple(range(0, 11)) + tuple(range(13, 18))   # UTC; 13-17 take the next day's option
 WINDOW_MIN = 30
 RETRY_MIN = 20           # keep trying this long when a quote is missing
-SETTLE_DELAY_MIN = 6     # let the last 5-minute candle finish
+ENTRY_DELAY = 300        # seconds after the entry hour: the trade is placed when its first 5-minute candle has
+                         # closed, the prices the backtest takes for the entry
+SETTLE_DELAY_MIN = 6     # first look for Delta's settlement this long after expiry
+SETTLE_WAIT_MIN = 30     # Delta's settlement still not published this long after expiry: its rule from the index
+INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD"}   # Delta's settlement index of each coin's options
 LAST_HOUR = 3600         # no adjustment this close to expiry
 CHECK_SECONDS = 15
 RULES_VERSION = 2        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
@@ -202,10 +212,15 @@ def expiry_for(entry):
     return exp if entry.hour < EXPIRY_HOUR else exp + timedelta(days=1)
 
 
+def entry_start(s, now):
+    """Today's entry time: the entry hour + ENTRY_DELAY (hh:05)."""
+    return now.replace(hour=int(s["entry_hour_utc"]), minute=0, second=0, microsecond=0) + timedelta(seconds=ENTRY_DELAY)
+
+
 def next_entry(s=None, now=None):
     s = s or get_settings()
     now = now or datetime.now(timezone.utc)
-    t = now.replace(hour=int(s["entry_hour_utc"]), minute=0, second=0, microsecond=0)
+    t = entry_start(s, now)
     return t if now < t + timedelta(minutes=WINDOW_MIN) else t + timedelta(days=1)
 
 
@@ -297,20 +312,26 @@ def iv_size_rule(s, rank, iv_rv24):
     return m, f"{m:g}x size: " + "; ".join(why) + "."
 
 
-def market_now(u, spot, em, exp, now, quiet_hours=12):
-    """{iv_rv, pre_move, quiet_range, rv24} at live prices, measured as iron_condor_bt.market does: the
-    straddle's expected move / the move the last VOL_DAYS days of 5-minute closes imply; the move since
-    00:00 UTC in EM; the price range of the last quiet_hours hours in EM; the annual volatility of the
-    last RV_HOURS hours' 5-minute closes."""
-    end = int(now.timestamp())
+def perp_closes(u, te, quiet_hours=12):
+    """{candle start: close} of the perp's 5-minute candles the entry at candle te reads (te's own included):
+    the history behind the filters, as iron_condor_bt.Book holds it."""
     qh = int(quiet_hours or 12)
-    rows = bt._candles(bt.PERP[u], end - max(bt.VOL_DAYS * 24, qh) * 3600, end)
-    sig = bt.realized_sigma([rows[t] for t in sorted(rows) if end - bt.VOL_DAYS * 86400 <= t < end])
-    em_real = bt.expected_move(spot, sig, (exp - now).total_seconds() / 3600) if sig else None
-    t0 = rows.get(end - end % 86400)
+    return bt._candles(bt.PERP[u], te - max(bt.VOL_DAYS * 24, qh, RV_HOURS) * 3600, te + bt.BAR)
+
+
+def market_now(rows, te, spot, em, hours, quiet_hours=12):
+    """{iv_rv, pre_move, quiet_range, rv24} at the entry candle te (rows: perp_closes), measured as
+    iron_condor_bt.market does: the straddle's expected move / the move the last VOL_DAYS days of 5-minute
+    closes imply over `hours` (to expiry); the move since 00:00 UTC in EM; the price range of the last
+    quiet_hours hours in EM; the annual volatility of the last RV_HOURS hours' 5-minute closes. The windows
+    are the candles before te, as in the backtest."""
+    qh = int(quiet_hours or 12)
+    sig = bt.realized_sigma([rows[t] for t in sorted(rows) if te - bt.VOL_DAYS * 86400 <= t < te])
+    em_real = bt.expected_move(spot, sig, hours) if sig else None
+    t0 = rows.get(te - te % 86400)
     return {"iv_rv": em / em_real if em_real else None, "pre_move": abs(spot - t0) / em if t0 else None,
-            "quiet_range": quiet_range([rows[t] for t in rows if end - qh * 3600 <= t < end], em, qh),
-            "rv24": bt.realized_sigma([rows[t] for t in sorted(rows) if end - RV_HOURS * 3600 <= t < end])}
+            "quiet_range": quiet_range([rows[t] for t in rows if te - qh * 3600 <= t < te], em, qh),
+            "rv24": bt.realized_sigma([rows[t] for t in sorted(rows) if te - RV_HOURS * 3600 <= t < te])}
 
 
 def market_filters(s, m):
@@ -380,8 +401,17 @@ def plan(u, now=None, s=None):
     if iso is None:
         p["problems"].append(f"The {exp:%d %b} {u} options are not listed yet.")
         return p
+    # the price: the perp's close of the entry hour's first 5-minute candle (the backtest's entry price);
+    # an estimate before the entry uses the last closed candle
+    te = int(entry.timestamp()) - ENTRY_DELAY if now >= entry else (int(now.timestamp()) // bt.BAR - 1) * bt.BAR
+    rows = perp_closes(u, te, s.get("quiet_hours"))
+    spot = rows.get(te)
+    if spot is None:
+        if not p["estimate"]:
+            raise NotReady("The entry candle's price is not available yet.")
+        spot = rows[max(rows)] if rows else om.spot(u)
+    hours = (exp.timestamp() - te - bt.BAR) / 3600      # from the candle's close, as in the backtest
     ch = om.chain(u, iso)
-    spot = ch["spot"] or om.spot(u)
     book = {t: {r["strike"]: r[t] for r in ch["rows"] if r[t] and r[t].get("mark")} for t in ("call", "put")}
     got, why = pick(u, s, spot, *({k: q["mark"] for k, q in book[t].items()} for t in ("call", "put")))
     p["spot"] = spot
@@ -389,10 +419,9 @@ def plan(u, now=None, s=None):
         p["problems"].append(why)
         return p
     p.update(expected_move=got["em"], atm=got["atm"])
-    m = market_now(u, spot, got["em"], exp, now, s.get("quiet_hours"))
+    m = market_now(rows, te, spot, got["em"], hours, s.get("quiet_hours"))
     p.update(iv_rv=m["iv_rv"], pre_move=m["pre_move"], quiet_range=m["quiet_range"])
-    iv = atm_iv(spot, got["atm"], (exp - now).total_seconds() / 3600,
-                book["call"][got["atm"]]["mark"], book["put"][got["atm"]]["mark"])
+    iv = atm_iv(spot, got["atm"], hours, book["call"][got["atm"]]["mark"], book["put"][got["atm"]]["mark"])
     ivh = iv_history_now(s, exp, now)
     rank = iv_rank(iv, ivh["hist"].get(u) or []) if ivh and ivh.get("hist") else None
     iv_rv24 = iv / m["rv24"] if iv and m.get("rv24") else None
@@ -459,7 +488,7 @@ def _insert(u, day, status, p, s, note=None):
 
 
 def _enter(u, now, s):
-    start = now.replace(hour=int(s["entry_hour_utc"]), minute=0, second=0, microsecond=0)
+    start = entry_start(s, now)
     if not start <= now < start + timedelta(minutes=WINDOW_MIN):
         return
     day = expiry_for(start).strftime("%Y-%m-%d")
@@ -573,13 +602,73 @@ def _finish(t, status, spot, prices, why):
     return pnl
 
 
-def settle_price(u, expiry):
-    """Average price of the last 30 minutes before expiry."""
-    t = int(expiry.timestamp())
-    px = [v for k, v in bt._candles(bt.PERP[u], t - 1800, t).items() if t - 1800 <= k < t]
-    if len(px) < 4:
-        raise NotReady("Settlement prices are not available yet.")
-    return sum(px) / len(px)
+def delta_settlement(symbol):
+    """Delta's settlement value of an expired option, USD per coin (0 = expired worthless); None while Delta
+    has not published it (still live, not settled yet) or with no such option. Raises on a network error.
+    Shared with the backtest."""
+    for k in range(3):
+        try:
+            r = bt._sess.get(f"{bt.BASE}/products/{symbol}", timeout=20)
+            if r.status_code in (400, 404):             # invalid_contract: never listed
+                return None
+            r.raise_for_status()
+            p = r.json().get("result") or {}
+            v = p.get("settlement_price")
+            return float(v) if p.get("state") == "expired" and v not in (None, "") else None
+        except Exception:
+            if k == 2:
+                raise
+            time.sleep(1 + 2 * k)
+
+
+def index_settlement(u, texp):
+    """Delta's settlement rule from its index: the average of the index's 1-minute closes of the 30 minutes
+    before expiry (texp, UTC timestamp); None with fewer than 25 of them. Shared with the backtest."""
+    r = bt._sess.get(f"{bt.BASE}/history/candles", params={"resolution": "1m", "symbol": INDEX[u],
+                                                         "start": texp - 1800, "end": texp}, timeout=20)
+    r.raise_for_status()
+    px = [float(x["close"]) for x in r.json().get("result") or []
+          if texp - 1800 <= int(x["time"]) < texp and x.get("close") is not None]
+    return sum(px) / len(px) if len(px) >= 25 else None
+
+
+def price_from_settled(strike, typ, value):
+    """The settlement price from an option settled in the money: call strike + value, put strike - value."""
+    return strike + value if typ == "call" else strike - value
+
+
+def _intrinsic(l, px):
+    return max((px - l["strike"]) * (1 if l["leg"].endswith("call") else -1), 0.0)
+
+
+def settle_legs(t, now):
+    """(settlement price, {leg: settled value}, source) of an expired trade's open legs: Delta's published
+    settlement value of each option (the price is worked out from one settled in the money); still not
+    published SETTLE_WAIT_MIN after expiry, Delta's rule from its index (index_settlement). NotReady before."""
+    u, exp = t.underlying, _utc(t.expiry)
+    legs = _open_legs(t)
+    try:
+        vals = {l["leg"]: delta_settlement(l["symbol"]) for l in legs}
+    except Exception:
+        vals = {l["leg"]: None for l in legs}
+    if legs and all(v is not None for v in vals.values()):
+        itm = next((l for l in legs if vals[l["leg"]] > 0), None)
+        if itm is not None:
+            return price_from_settled(itm["strike"], itm["leg"].split("_")[1], vals[itm["leg"]]), vals, "Delta"
+        try:                                            # all expired worthless: the price only for the note
+            px = index_settlement(u, int(exp.timestamp()))
+        except Exception:
+            px = None
+        return px, vals, "Delta"
+    if now < exp + timedelta(minutes=SETTLE_WAIT_MIN):
+        raise NotReady("Delta has not published the settlement yet.")
+    try:
+        px = index_settlement(u, int(exp.timestamp()))
+    except Exception as e:
+        raise NotReady(f"Settlement index not available yet ({e}).")
+    if px is None:
+        raise NotReady("Settlement index not available yet.")
+    return px, {l["leg"]: _intrinsic(l, px) for l in legs}, "index"
 
 
 def _manage(t, now, s):
@@ -588,9 +677,14 @@ def _manage(t, now, s):
     if now >= exp:
         if now < exp + timedelta(minutes=SETTLE_DELAY_MIN):
             return
-        px = settle_price(u, exp)
-        _finish(t, "expired", px, {l["leg"]: max((px - l["strike"]) * (1 if l["leg"].endswith("call") else -1), 0.0)
-                                   for l in _open_legs(t)}, f"{u} settled at {px:,.2f}.")
+        px, vals, src = settle_legs(t, now)
+        if src == "Delta":
+            why = (f"{u} settled at {px:,.2f} (Delta's settlement)." if px is not None
+                   else f"{u} settled: every open option expired worthless (Delta's settlement).")
+        else:
+            why = (f"{u} settled at {px:,.2f} (Delta's settlement not published after {SETTLE_WAIT_MIN} minutes: "
+                   f"the 30-minute average of its index).")
+        _finish(t, "expired", px if px is not None else t.spot, vals, why)
         return
     bar = int(now.timestamp()) // bt.BAR
     if _checked.get(t.id) == bar:
@@ -645,9 +739,9 @@ def _compute_pause(s, day, key):
         d = datetime.strptime(day, "%Y-%m-%d")
         frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
         to = (d - timedelta(days=1)).strftime("%Y-%m-%d")
-        with _data_lock:
-            rep = ib.run_backtest(frm, to, {**s, "pause_days": None, "iv_rank_below": None})
-        paused, gap = bt.pause_check(rep["trades"], n, day)
+        with _data_lock:          # the trades the backtest's pause measures (also its 40-day warm-up)
+            trades = ib.collect_trades(frm, to, {**s, "pause_days": None, "iv_rank_below": None})
+        paused, gap = bt.pause_check(trades, n, day)
         if gap is None:
             msg = f"Not enough settled days yet for the {n}-day pause - trading."
         elif paused:
@@ -656,7 +750,7 @@ def _compute_pause(s, day, key):
         else:
             msg = f"Not paused: the strategy's running result is {gap:.2f} R above its {n}-day average."
         _pause["state"] = {"day": day, "paused": bool(paused), "gap_r": None if gap is None else round(gap, 3),
-                           "days": n, "trades": len(rep["trades"]), "message": msg, "key": key,
+                           "days": n, "trades": len(trades), "message": msg, "key": key,
                            "worked_out_at": datetime.now(timezone.utc).isoformat()}
         rm.log_decision("BTC/ETH", "IRON_CONDOR_PAUSE", f"Iron condor {day}: {msg}", {"gap_r": gap, "days": n},
                         strategy="iron_condor")
