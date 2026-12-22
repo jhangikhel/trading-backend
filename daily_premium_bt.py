@@ -96,7 +96,7 @@ DEFAULTS = {
     "entry_hours_utc": [2, 4, 5, 6, 7],  # 07:30, 09:30, 10:30, 11:30, 12:30 IST; one trade per coin at a time
     "entry_hour_utc": 6,     # (single entry, used per trade inside simulate_day)
     "k": 1.0,                # short strike at K x expected move (strike_rule "em"; also sets the size, see below)
-    "w": 1.0,                # wing W x expected move beyond the short
+    "w": 0.7,                # wing W x expected move beyond the short (0.7 tested best with the IV<=40% skip, Dec 2026)
     "strike_rule": "premium",  # "premium": sell the strike whose option price is short_premium x expected move
                                # (closer to the price than K x EM) / "em": sell the strike K x EM away
     "short_premium": 0.16,   # premium rule: the short option's price as a share of the expected move
