@@ -52,6 +52,7 @@ class SettingsIn(BaseModel):
     size_from_em_strikes: Optional[bool] = None
     risk_pct: Optional[float] = None
     capital_pct: Optional[float] = None
+    capital_usd: Optional[float] = None   # the strategy's own capital; null or 0 = capital_pct of the account
     max_lots: Optional[int] = None
     em_source: Optional[str] = None
     max_credit_ratio: Optional[float] = None
@@ -338,8 +339,8 @@ def start_backtest(body: BacktestIn):
     if body.start_capital:
         capital = body.start_capital
     else:
-        eq, _ = dp.account_equity("paper")
-        capital = (eq or 1000.0) * float(settings.get("capital_pct", 50)) / 100
+        cap, _ = dp.strategy_capital(s, "paper")   # the capital live sizes from
+        capital = cap or 1000.0
     job_id = uuid.uuid4().hex[:12]
     with _jobs_lock:
         for k in [k for k, j in _jobs.items() if j["started"] < datetime.now(timezone.utc) - timedelta(hours=6)]:

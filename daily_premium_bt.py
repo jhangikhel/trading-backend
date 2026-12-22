@@ -160,16 +160,23 @@ def expected_move(spot, sigma, hours):
     return spot * sigma * math.sqrt(max(hours, 0) / 8760)
 
 
-def pick_strikes(spot, em, calls, puts, k, w, step):
+def pick_strikes(spot, em, calls, puts, k, w, step, tries=None):
     """calls / puts: sorted lists of available strikes. Returns
-    {short_call, long_call, short_put, long_put} or None if the chain is too short."""
-    sc = [x for x in calls if x >= spot + k * em]
-    sp = [x for x in puts if x <= spot - k * em]
+    {short_call, long_call, short_put, long_put} or None if the chain is too short.
+    tries: look at most this many strike steps past each target, as Day.first_listed does."""
+    def up(start):
+        k0 = math.ceil(start / step) * step
+        return lambda x: x >= start and (tries is None or x <= k0 + (tries - 1) * step)
+    def down(start):
+        k0 = math.floor(start / step) * step
+        return lambda x: x <= start and (tries is None or x >= k0 - (tries - 1) * step)
+    f = up(spot + k * em); sc = [x for x in calls if f(x)]
+    f = down(spot - k * em); sp = [x for x in puts if f(x)]
     if not sc or not sp:
         return None
     short_call, short_put = sc[0], sp[-1]
-    lc = [x for x in calls if x >= short_call + max(step, w * em)]
-    lp = [x for x in puts if x <= short_put - max(step, w * em)]
+    f = up(short_call + max(step, w * em)); lc = [x for x in calls if f(x)]
+    f = down(short_put - max(step, w * em)); lp = [x for x in puts if f(x)]
     if not lc or not lp:
         return None
     return {"short_call": short_call, "long_call": lc[0], "short_put": short_put, "long_put": lp[-1]}
@@ -347,13 +354,16 @@ def simulate_day(u, day, s):
         texp = d.texp
         if te >= texp:
             return {"skip": "entry hour is at/after expiry"}
+        te0 = te          # the entry time (live opens the trade at it)
+        te = te - BAR     # prices at the entry time: a 5-minute bar's close is keyed by the bar's START,
+                          # so the price at te0 is the close of the bar that starts 5 minutes before it
         if te not in sp or (texp - BAR) not in sp:
             return {"skip": "no perp price"}
         spot = sp[te]
-        sigma = realized_sigma([sp[t] for t in sorted(sp) if te - VOL_DAYS * 86400 <= t < te])
+        sigma = realized_sigma([sp[t] for t in sorted(sp) if te0 - VOL_DAYS * 86400 <= t < te0])
         if not sigma:
             return {"skip": "not enough history for volatility"}
-        em_real = expected_move(spot, sigma, (texp - te) / 3600)
+        em_real = expected_move(spot, sigma, (texp - te0) / 3600)
         k, w, step = coin_kw(s, u) + (STEP[u],)
         atm = round(spot / step) * step
         ac, ac_s = d.first_listed("C", atm, +1, te, tries=3)
@@ -370,10 +380,14 @@ def simulate_day(u, day, s):
             return {"skip": "options cheap vs recent moves"}
         if s.get("max_iv_rv") and em_mkt and em_real and em_mkt / em_real > float(s["max_iv_rv"]):
             return {"skip": "options expensive vs recent moves"}
-        t0_px = sp.get(te - te % 86400)   # midnight UTC of the entry's own day
+        t0_px = sp.get(te0 - te0 % 86400)   # midnight UTC of the entry's own day
         pre_move = abs(spot - t0_px) / em if t0_px else 0.0
         if s.get("max_pre_move") and pre_move > float(s["max_pre_move"]):
             return {"skip": "big move before entry"}
+        premium = s.get("strike_rule", "em") == "premium"
+        # The K x EM spread (both sides) must be listed, also under the premium rule: its strikes are
+        # where the premium search starts, and a chain too short to reach them skips the day (a filter:
+        # removing it tested worse, Dec 2026). Live applies the same check (daily_premium.plan).
         sc, sc_s = d.first_listed("C", spot + k * em, +1, te)
         sp_, sp_s = d.first_listed("P", spot - k * em, -1, te)
         if sc is None or sp_ is None:
@@ -385,7 +399,7 @@ def simulate_day(u, day, s):
         legs = [("C", sc, lc, sc_s, lc_s), ("P", sp_, lp, sp_s, lp_s)]
         trend_avg = None
         th = int(s.get("trend_hours", 24))
-        hist = [sp[t] for t in sorted(sp) if te - th * 3600 <= t < te]
+        hist = [sp[t] for t in sorted(sp) if te0 - th * 3600 <= t < te0]
         if len(hist) < th * 6:
             return {"skip": "not enough history for the trend"}
         trend_avg = sum(hist) / len(hist)
@@ -485,7 +499,7 @@ def simulate_day(u, day, s):
         size_loss = em_max_loss if s.get("strike_rule", "em") == "premium" and s.get("size_from_em_strikes", True) else max_loss
         if sl_x and s.get("size_on_stop"):
             size_loss = min(max_loss, (sl_x - 1) * credit + 2 * fees)
-        return {"underlying": u, "day": day.strftime("%Y-%m-%d"), "entry_time": _iso(te), "exit_time": _iso(xt),
+        return {"underlying": u, "day": day.strftime("%Y-%m-%d"), "entry_time": _iso(te0), "exit_time": _iso(xt),
                 "spot": spot, "sigma": sigma, "expected_move": em, "em_realized": em_real, "em_market": em_mkt,
                 "pre_move": pre_move, "credit_ratio": credit / width, "settle": settle, "trend_avg": trend_avg,
                 "leg_prices": {f"{typ}{ks:g}": a[te] for typ, ks, kl, a, b in legs} | {f"{typ}{kl:g}": b[te] for typ, ks, kl, a, b in legs},
@@ -493,7 +507,7 @@ def simulate_day(u, day, s):
                 "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees,
                 "exit_fees": exit_fees, "spread_cost": spread_in + spread_out, "fills": fills, "exit_cost": exit_cost, "width": width,
                 "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason,
-                "atm_iv": annual_iv(em_mkt, spot, (texp - te) / 3600), "path": path}
+                "atm_iv": annual_iv(em_mkt, spot, (texp - te0) / 3600), "path": path}
     finally:
         d.save()
 

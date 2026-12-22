@@ -13,13 +13,15 @@ Each pass (at most every CHECK_SECONDS):
      longs) costs <= (1 - TP) x the credit received, the shorts are bought
      back first, then the longs sold.
   3. Entry (strikes: strike_rule "premium" sells the option priced about short_premium x the
-     expected move, sized as the K x EM spread would be; "em" sells K x EM away): if enabled, between ENTRY_HOUR:00 and ENTRY_HOUR:ENTRY_WINDOW_MIN
+     expected move; "em" sells K x EM away. Strikes are picked from mark prices as in the backtest;
+     the leg sold needs a bid and the leg bought an offer): if enabled, between ENTRY_HOUR:00 and ENTRY_HOUR:ENTRY_WINDOW_MIN
      UTC for each entry hour (default 02:00, 04:00, 05:00, 06:00, 07:00), one credit spread per
      underlying - skipped while that coin's earlier trade is still open (the side away from the
      24-hour trend; iron condors have their own section, iron_condor_paper.py) on the option
      expiring at 12:00 UTC the same day (an evening entry hour, 13-17 UTC, comes
      after that expiry and takes the next day's option). Lots: max loss <= risk_pct of the strategy capital
-     (capital_pct of the account equity), capped by max_lots and the risk
+     (capital_usd + this strategy's own P&L of the days before today, as the backtest compounds; not set:
+     capital_pct of the account equity), capped by max_lots and the risk
      config's max_option_contracts. Skipped when options are cheap: the straddle's expected
      move below min_iv_rv x the move the last 3 days' price swings imply, and when they are
      expensive: above max_iv_rv x that move. No entries on skip_weekdays (UTC; default Sunday).
@@ -43,7 +45,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 import app_logger
 import credential_store as cs
@@ -60,7 +62,9 @@ ENTRY_WINDOW_MIN = 30
 SOURCE = "daily_premium"
 LIVE_PHRASE = "SELL OPTIONS"
 
-SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 1000}
+SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 1000,
+                    "capital_usd": None,     # the strategy's own capital (USD) on capital_since; sizes from it + its own P&L
+                    "capital_since": None}   # UTC day capital_usd was set (set by save_settings)
 LIMITS = {"entry_hour_utc": (0, 17), "k": (0.25, 3.0), "short_premium": (0.03, 0.5), "w": (0.25, 4.0), "tp": (0.0, 0.95),
           "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
           "max_trades_per_day": (1, 20), "pause_below_avg_days": (2, 30), "low_iv_size": (0.0, 1.0)}
@@ -84,7 +88,17 @@ def save_settings(updates, phrase=None):
     cur = get_settings()
     new = dict(cur)
     for k, v in (updates or {}).items():
-        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "low_iv", "skip_weekdays"):
+        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "low_iv", "skip_weekdays", "capital_usd"):
+            continue
+        if k == "capital_since":
+            continue   # set together with capital_usd
+        if k == "capital_usd":
+            v = None if v in (None, "", 0) else float(v)
+            if v is not None and v < 10:
+                raise ValueError("capital_usd must be at least 10 USD (or empty: a share of the account)")
+            if v != cur.get("capital_usd"):
+                new["capital_since"] = datetime.now(timezone.utc).strftime("%Y-%m-%d") if v is not None else None
+            new[k] = v
             continue
         if k == "pause_below_avg_days" and v in (None, "", 0):
             new[k] = None
@@ -152,7 +166,8 @@ def reset_to_defaults():
     """Every setting back to the tested defaults - except On/Off and Paper/Live,
     which stay as they are (a reset must never start or stop real trading)."""
     cur = get_settings()
-    new = {**SETTING_DEFAULTS, "enabled": cur["enabled"], "mode": cur["mode"]}
+    new = {**SETTING_DEFAULTS, "enabled": cur["enabled"], "mode": cur["mode"],
+           "capital_usd": cur.get("capital_usd"), "capital_since": cur.get("capital_since")}   # the capital record stays
     with db.begin() as conn:
         done = conn.execute(dp_settings.update().where(dp_settings.c.id == 1)
                             .values(settings=new, updated_at=db.now_utc())).rowcount
@@ -182,6 +197,36 @@ def account_equity(mode):
         return None, f"balance error: {e}"
 
 
+def strategy_capital(s, mode):
+    """The capital trades are sized from, as the backtest compounds it: capital_usd (set on
+    capital_since) + the P&L of this strategy's trades of the UTC days before today (the backtest
+    sizes all of a day's trades from the balance at the start of that day). Real money: never more
+    than the account's available balance. capital_usd not set: capital_pct of the account equity.
+    Returns (capital or None, info)."""
+    if not s.get("capital_usd"):
+        eq, src = account_equity(mode)
+        info = {"source": f"{float(s['capital_pct']):g}% of the {src} account", "equity": eq}
+        return (None if eq is None else eq * float(s["capital_pct"]) / 100), info
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    since = s.get("capital_since") or today
+    with db.begin() as conn:
+        pnl = conn.execute(select(func.coalesce(func.sum(dp_trades.c.pnl_usd), 0.0)).where(
+            dp_trades.c.strategy.is_(None), dp_trades.c.mode == mode, dp_trades.c.pnl_usd.isnot(None),
+            dp_trades.c.trade_day >= since, dp_trades.c.trade_day < today)).scalar()
+    cap = float(s["capital_usd"]) + float(pnl or 0)
+    info = {"source": "strategy", "start": float(s["capital_usd"]), "since": since, "pnl": round(float(pnl or 0), 2)}
+    if mode == "live":
+        eq, src = account_equity("live")
+        info["equity"] = eq
+        if eq is None:
+            info["source"] = src
+            return None, info
+        if eq < cap:
+            info["capped_by_balance"] = eq
+            cap = eq
+    return cap, info
+
+
 # ---------------------------------------------------------------- planning
 def _next_expiry(u, now=None):
     """The daily option to trade now: today's until it expires, then tomorrow's."""
@@ -200,6 +245,11 @@ def _recent_closes(u, hours=bt.VOL_DAYS * 24):
     end = int(time.time())
     rows = bt._candles(bt.PERP[u], end - hours * 3600, end)
     return [rows[t] for t in sorted(rows)]
+
+
+def _quoted(legs):
+    """Every leg can be traded now: a bid on what is sold, an offer on what is bought."""
+    return all(q.get("bid" if a == "sell" else "ask") for _, q, a, _ in legs)
 
 
 def plan(u, s=None, mode=None):
@@ -221,13 +271,16 @@ def plan(u, s=None, mode=None):
     ch = om.chain(u, expiry)
     spot = ch.get("spot")
     out["spot"] = spot
-    calls = {r["strike"]: r["call"] for r in ch["rows"] if r.get("call") and r["call"].get("bid") and r["call"].get("ask")}
-    puts = {r["strike"]: r["put"] for r in ch["rows"] if r.get("put") and r["put"].get("bid") and r["put"].get("ask")}
+    # strikes are picked from mark prices, as the backtest does (its option history is mark prices);
+    # bid / ask are checked only on the legs actually traded (sell at the bid, buy at the ask)
+    calls = {r["strike"]: r["call"] for r in ch["rows"] if r.get("call") and r["call"].get("mark")}
+    puts = {r["strike"]: r["put"] for r in ch["rows"] if r.get("put") and r["put"].get("mark")}
     closes = _recent_closes(u)
     sigma = bt.realized_sigma(closes)
     em_real = bt.expected_move(spot, sigma, hours) if sigma else None
-    atm = min((k for k in calls if k in puts), key=lambda k: abs(k - spot), default=None)
-    em_mkt = ((calls[atm]["mark"] or 0) + (puts[atm]["mark"] or 0)) / 0.8 if atm is not None else None
+    step = bt.STEP[u]
+    atm = round(spot / step) * step   # as the backtest: the strike nearest the price, call and put both listed
+    em_mkt = (calls[atm]["mark"] + puts[atm]["mark"]) / 0.8 if atm in calls and atm in puts else None
     em = em_mkt if s.get("em_source", "straddle") == "straddle" else em_real
     out.update(sigma=sigma, expected_move=em, em_market=em_mkt, em_realized=em_real)
     if not em:
@@ -244,7 +297,10 @@ def plan(u, s=None, mode=None):
                                    f"{out['iv_rv']:.2f}x the recent move, max {float(s['max_iv_rv']):g}x) - skipped.")
             return out
     k_, w_ = bt.coin_kw(s, u)
-    k = bt.pick_strikes(spot, em, sorted(calls), sorted(puts), k_, w_, bt.STEP[u])
+    premium = s.get("strike_rule", "em") == "premium"
+    # The K x EM spread must be listed (both sides), also under the premium rule, as the backtest:
+    # a chain too short to reach it skips the day. Listed = has a mark price, searched as Day.first_listed.
+    k = bt.pick_strikes(spot, em, sorted(calls), sorted(puts), k_, w_, step, tries=12)
     if not k:
         out["problems"].append("The option chain doesn't reach the needed strikes.")
         return out
@@ -262,17 +318,20 @@ def plan(u, s=None, mode=None):
     widths = {side: widths[side]}
     cv = bt.CONTRACT_VALUE[u]
     size_per_lot = None   # premium rule: contracts counted from the K x EM spread (same size as before)
-    if s.get("strike_rule", "em") == "premium":
+    if premium and s.get("size_from_em_strikes", True):
+        if not _quoted(legs):
+            out["problems"].append("No bid / offer on the K x EM spread that sets the size.")
+            return out
         em_credit = sum(q["bid"] if a == "sell" else -q["ask"] for _, q, a, _ in legs)
         em_fees = sum(bt.fee(spot, q["bid"] if a == "sell" else q["ask"]) for _, q, a, _ in legs)
-        if s.get("size_from_em_strikes", True):
-            size_per_lot = (max(widths.values()) - em_credit + em_fees) * cv
+        size_per_lot = (max(widths.values()) - em_credit + em_fees) * cv
         out["em_strikes"] = {n: st for n, _, _, st in legs}
+    if premium:
         p_ = float(s.get("short_premium") or 0.16)
         longs, shorts, widths = [], [], {}
         for side_ in [x for x in ("put", "call") if any(l[0].endswith(x) for l in legs)]:
             book, q_ = (calls, 1) if side_ == "call" else (puts, -1)
-            got = bt.premium_strikes(spot, em, {x: book[x].get("mark") for x in book}, q_, p_, w_, bt.STEP[u])
+            got = bt.premium_strikes(spot, em, {x: book[x].get("mark") for x in book}, q_, p_, w_, step)
             if not got:
                 out["problems"].append(f"No {side_} option priced near {p_:g} x the expected move "
                                        f"({p_ * em:.2f}).")
@@ -282,6 +341,12 @@ def plan(u, s=None, mode=None):
             shorts.append((f"short_{side_}", book[ks], "sell", ks))
             widths[side_] = abs(kl - ks)
         legs = longs + shorts   # longs first: a short is never held uncovered
+    if not _quoted(legs):
+        out["legs"] = [{"leg": n, "symbol": q["symbol"], "strike": st, "action": a, "bid": q.get("bid"), "ask": q.get("ask"),
+                        "mark": q.get("mark")} for n, q, a, st in legs]
+        out["problems"].append("No bid on the option to sell or no offer on the option to buy: "
+                               + ", ".join(f"{a} {st:g}" for _, q, a, st in legs if not q.get("bid" if a == "sell" else "ask")) + ".")
+        return out
     credit = sum(q["bid"] if a == "sell" else -q["ask"] for _, q, a, _ in legs)
     width = max(widths.values())
     fees = sum(bt.fee(spot, q["bid"] if a == "sell" else q["ask"]) for _, q, a, _ in legs)
@@ -295,12 +360,11 @@ def plan(u, s=None, mode=None):
     if s.get("max_credit_ratio") and credit / width > float(s["max_credit_ratio"]):
         out["problems"].append("Credit too rich: the market expects a big move today - skipped.")
         return out
-    equity, source = account_equity(mode)
-    out.update(equity=equity, equity_source=source)
-    if equity is None:
-        out["problems"].append(f"Account equity unavailable ({source}).")
+    capital, cinfo = strategy_capital(s, mode)
+    out.update(equity=cinfo.get("equity"), equity_source=cinfo.get("source"), capital_info=cinfo)
+    if capital is None:
+        out["problems"].append(f"Capital unavailable ({cinfo.get('source')}).")
         return out
-    capital = equity * float(s["capital_pct"]) / 100
     per_lot = (width - credit) * cv + fees * cv
     sz = size_per_lot if size_per_lot and size_per_lot > 0 else per_lot
     lots = int(capital * float(s["risk_pct"]) / 100 // sz) if sz > 0 else 0
@@ -703,7 +767,11 @@ def status():
         done = conn.execute(select(dp_trades).where(dp_trades.c.status.in_(("take_profit", "expired", "closed")),
                                                     dp_trades.c.mode == s["mode"], dp_trades.c.strategy.is_(None))).all()
     pnls = [r.pnl_usd or 0 for r in done]
-    return {"settings": s, "next_entry": nxt.isoformat(), "last_check": _last.get("checked_at"),
+    try:
+        cap, cinfo = strategy_capital(s, s["mode"])
+    except Exception as e:
+        cap, cinfo = None, {"source": f"error: {e}"}
+    return {"settings": s, "capital": {"usd": None if cap is None else round(cap, 2), **cinfo}, "next_entry": nxt.isoformat(), "last_check": _last.get("checked_at"),
             "last_error": _last.get("error"), "account_mode": rm.get_mode(), "pause": pause_now(s, start=False), "overnight": ov.info(), "trend2130": t21.info(),
             "stats": {"trades": len(pnls), "wins": sum(1 for x in pnls if x > 0),
                       "win_rate": round(100 * sum(1 for x in pnls if x > 0) / len(pnls), 1) if pnls else None,
