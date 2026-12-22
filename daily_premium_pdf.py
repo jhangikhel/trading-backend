@@ -138,7 +138,7 @@ def _example_table(r, P):
 def _is_default(st):
     import daily_premium_bt as bt
     d = bt.DEFAULTS
-    keys = ("k", "w", "tp", "strike_rule", "short_premium", "risk_pct", "sides", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days")
+    keys = ("k", "w", "tp", "strike_rule", "short_premium", "risk_pct", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days")
     return (sorted(st.get("entry_hours_utc") or []) == sorted(d["entry_hours_utc"])
             and all(str(st.get(k)) == str(d[k]) for k in keys) and sorted(st["underlyings"]) == ["BTC", "ETH"])
 
@@ -195,8 +195,7 @@ def build_pdf(report, path=None):
                            ("TEXTCOLOR", (2, 0), (2, -1), colors.HexColor(MUTED)),
                            ("FONT", (1, 0), (1, -1), "Helvetica-Bold", 9), ("FONT", (3, 0), (3, -1), "Helvetica-Bold", 9)]))
     trend_rule = (f"Trend side only: put credit spread when the price is above its {st.get('trend_hours', 24)}-hour "
-                  f"average, call credit spread when below" if st.get("sides", "trend") == "trend" else
-                  "Both sides (iron condor)")
+                  f"average, call credit spread when below")
     strat = [["Strategy used", ""],
              ["Coins", ", ".join(st["underlyings"]) + " options expiring at the next 17:30 IST"],
              ["Entry times (IST)", hours_ist + " - one trade per coin at a time"
@@ -255,7 +254,6 @@ def build_pdf(report, path=None):
         story += [Paragraph("Return by month", H2), Image(mo_png, width=180 * mm, height=65 * mm)]
 
     # rules
-    trend = st.get("sides", "trend") == "trend"
     story += [PageBreak(), Paragraph("How the strategy trades", H2)]
     rules = [
         f"Entries every day at <b>{hours_ist} IST</b> on {', '.join(st['underlyings'])} options that expire the "
@@ -265,8 +263,7 @@ def build_pdf(report, path=None):
         f"<b>One trade per coin at a time</b>: "
         f"an entry is skipped while that coin's earlier trade is still open.",
         (f"<b>Trend side only</b>: price vs its {st.get('trend_hours', 24)}-hour average. Above it a <b>put credit "
-         f"spread</b> is sold below the price; below it a <b>call credit spread</b> above the price.") if trend else
-        "Both sides: an <b>iron condor</b> (put spread below and call spread above the price).",
+         f"spread</b> is sold below the price; below it a <b>call credit spread</b> above the price."),
         f"Expected move = the at-the-money straddle price (what the option market expects). Short strike "
         f"<b>{st['k']}x</b> that move from the price; protective long strike <b>{st['w']}x</b> further out, so the "
         f"maximum loss of every trade is fixed when it opens.",

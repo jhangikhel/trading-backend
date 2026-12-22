@@ -1,0 +1,250 @@
+"""
+Iron Condor section - backtest of iron_condor_paper.py's rules
+==============================================================
+Real Delta 5-minute option marks (the same data and cache as
+daily_premium_bt.py). Fills at the mark -/+ half the usual bid/ask spread, plus
+Delta's option fees; one trade per coin per day at the entry hour, checked once
+per 5-minute candle for take profit, stop and the tested-side close, otherwise
+settled at the last price before expiry. Sizing and compounding:
+daily_premium_bt._report (max loss at entry = risk % of the balance, capped in
+USD and contracts).
+
+The engine is research/dp_condor_fly.py (the condor / butterfly study) reduced
+to the rules the paper trade can run.
+"""
+import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+import daily_premium_bt as bt
+from iron_condor_paper import DEFAULTS, EXPIRY_HOUR, LAST_HOUR
+
+BAR = bt.BAR
+COINS = ("BTC", "ETH")
+GRID = {"BTC": (200, 1000), "ETH": (20, 100)}   # strike spacing near / far from the money
+
+
+class Book:
+    """Cached option lookups + fill prices of one coin-day (expiry day)."""
+
+    def __init__(self, u, day, frm):
+        self.u, self.d, self.frm = u, bt.Day(u, day), frm
+        self.sp = self.d.spot(need_from=frm - 86400)
+        self.memo = {}
+
+    def opt(self, typ, k):
+        if (typ, k) not in self.memo:
+            self.memo[(typ, k)] = self.d.option(typ, k, need_from=self.frm) or {}
+        return self.memo[(typ, k)]
+
+    def listed(self, typ, start, dr, t, tries=6):
+        near, far = GRID[self.u]
+        up = lambda x, st: (math.ceil(x / st) if dr > 0 else math.floor(x / st)) * st
+        k = up(start, near)
+        for i in range(tries):
+            if t in self.opt(typ, k):
+                return k
+            k = k + dr * near if i < 2 else up(k + dr, far)   # far strikes are listed on the wide grid only
+        return None
+
+    def atm(self, spot, t):
+        step = GRID[self.u][0]
+        c = round(spot / step) * step
+        for i in range(8):
+            for k in ([c] if i == 0 else sorted((c - i * step, c + i * step), key=lambda x: abs(x - spot))):
+                if t in self.opt("C", k) and t in self.opt("P", k):
+                    return k
+        return None
+
+    def spread(self, typ, target, width, t, short=None):
+        """(typ, short, long) with the short at/beyond `target` (or at `short`), or None."""
+        dr = 1 if typ == "C" else -1
+        ks = short if short is not None else self.listed(typ, target, dr, t)
+        if ks is None:
+            return None
+        kl = self.listed(typ, ks + dr * max(bt.STEP[self.u], width), dr, t)
+        return None if kl is None else (typ, ks, kl)
+
+    def fill(self, typ, k, t, sell_now):
+        """(price, half spread, fee) for selling (sell_now) or buying one option at t; None without a mark."""
+        m, S = self.opt(typ, k).get(t), self.sp.get(t)
+        if m is None or S is None:
+            return None
+        h = bt.half_spread(self.u, m)
+        px = max(m - h, 0.0) if sell_now else m + h
+        return px, h, bt.fee(S, m)       # fee on the mark, as in the study
+
+
+def settle(s, S):
+    typ, ks, kl = s
+    return max(0.0, min(abs(kl - ks), (S - ks) if typ == "C" else (ks - S)))
+
+
+def entry(bk, s, te, em, atm):
+    S = bk.sp[te]
+    w = float(s["w"]) * em
+    if s["structure"] == "fly":
+        sides = [bk.spread("C", atm, w, te, short=atm), bk.spread("P", atm, w, te, short=atm)]
+    else:
+        k = float(s["k"])
+        sides = [bk.spread("C", S + k * em, w, te), bk.spread("P", S - k * em, w, te)]
+    return None if None in sides else sides
+
+
+def tested(s, sides, S, em):
+    """The side (spread tuple) to close now, or None."""
+    if len(sides) < 2:
+        return None
+    c = next(x for x in sides if x[0] == "C")
+    p = next(x for x in sides if x[0] == "P")
+    trig = float(s["trigger"]) * em
+    if s["structure"] == "fly":
+        if abs(S - c[1]) < trig:
+            return None
+        return c if S > c[1] else p
+    if S >= c[1] - trig:
+        return c
+    if S <= p[1] + trig:
+        return p
+    return None
+
+
+def _ist(ts):
+    return datetime.fromtimestamp(ts + 19800, timezone.utc).strftime("%H:%M")
+
+
+def simulate(bk, s, te, em, atm):
+    """One trade (dict for daily_premium_bt._report) or {"skip": reason}."""
+    sides = entry(bk, s, te, em, atm)
+    if sides is None:
+        return {"skip": "strikes not listed"}
+    cash = credit = fees = spr = 0.0
+    fills = []
+    for typ, ks, kl in sides:
+        a, b = bk.fill(typ, ks, te, True), bk.fill(typ, kl, te, False)
+        cash += a[0] - b[0] - a[2] - b[2]
+        credit += a[0] - b[0]
+        fees += a[2] + b[2]
+        spr += a[1] + b[1]
+        fills += [{"leg": f"short_{'call' if typ == 'C' else 'put'}", "strike": ks, "action": "sell", "entry": a[0]},
+                  {"leg": f"long_{'call' if typ == 'C' else 'put'}", "strike": kl, "action": "buy", "entry": b[0]}]
+    width = max(abs(x[2] - x[1]) for x in sides)
+    if credit <= 0 or width <= cash:
+        return {"skip": "no usable credit"}
+    risk, texp = width - cash, bk.d.texp
+    tp, sl = float(s["tp"] or 0), float(s["sl"] or 0)
+    adjust = s["adjust"] == "close"
+    exits = {}                     # (typ, strike) -> exit price
+    adj_note, reason, t_exit = None, "EXPIRY", texp
+
+    def close_cost(side, t):
+        """(cost incl. fees, half spreads, {strike: price}) of buying the spread back at t, None without a price."""
+        a, b = bk.fill(side[0], side[1], t, False), bk.fill(side[0], side[2], t, True)
+        if a is None or b is None:
+            return None
+        return a[0] - b[0] + a[2] + b[2], a[1] + b[1], a[2] + b[2], {side[1]: a[0], side[2]: b[0]}
+
+    for t in range(te + BAR, texp, BAR):
+        cc = [close_cost(x, t) for x in sides]
+        if None in cc:
+            continue
+        pnl = cash - sum(c[0] for c in cc)
+        hit = "TAKE_PROFIT" if tp and pnl >= tp * credit else "STOP_LOSS" if sl and pnl <= -sl * credit else None
+        if hit:
+            for x, c in zip(sides, cc):
+                exits.update({(x[0], k): v for k, v in c[3].items()})
+                spr += c[1]
+                fees += c[2]
+            cash, sides, reason, t_exit = pnl, [], hit, t + BAR
+            break
+        if adjust and texp - t > LAST_HOUR:
+            x = tested(s, sides, bk.sp[t], em)
+            if x is not None:
+                c = cc[sides.index(x)]
+                cash -= c[0]
+                spr += c[1]
+                fees += c[2]
+                exits.update({(x[0], k): v for k, v in c[3].items()})
+                sides = [y for y in sides if y != x]
+                adj_note = f"{'call' if x[0] == 'C' else 'put'} side closed {_ist(t + BAR)}"
+    if sides:                      # held to expiry
+        S = bk.sp[texp - BAR]
+        cash -= sum(settle(x, S) for x in sides)
+        for typ, ks, kl in sides:
+            for k in (ks, kl):
+                exits[(typ, k)] = max((S - k) if typ == "C" else (k - S), 0.0)
+    for f in fills:
+        f["exit"] = exits.get(("C" if f["leg"].endswith("call") else "P", f["strike"]))
+    day = datetime.fromtimestamp(texp, timezone.utc).strftime("%Y-%m-%d")
+    return {"day": day, "underlying": bk.u, "structure": s["structure"],
+            "entry_time": bt._iso(te), "exit_time": bt._iso(t_exit), "spot": bk.sp[te], "em": em,
+            "credit": credit, "fees": fees, "spread_cost": spr, "max_loss": risk, "pnl": cash, "r": cash / risk,
+            "reason": reason, "adjusted": adj_note, "fills": fills, "credit_ratio": credit / width}
+
+
+def one_day(u, day, s):
+    h = int(s["entry_hour_utc"])
+    rel = h if h < EXPIRY_HOUR else h - 24          # hours from 00:00 UTC of the expiry day
+    te = int(day.timestamp()) + rel * 3600
+    bk = Book(u, day, te)
+    try:
+        if bk.d.texp - BAR not in bk.sp or te not in bk.sp:
+            return {"skip": "no price data"}
+        atm = bk.atm(bk.sp[te], te)
+        if atm is None:
+            return {"skip": "no at-the-money straddle"}
+        em = (bk.opt("C", atm)[te] + bk.opt("P", atm)[te]) / 0.8
+        r = simulate(bk, s, te, em, atm)
+        r["entry_hour"] = h
+        return r
+    finally:
+        bk.d.save()
+
+
+def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None):
+    """from/to: 'YYYY-MM-DD' expiry days (inclusive). Returns the report dict (daily_premium_bt._report format)."""
+    s = {**DEFAULTS, **(settings or {})}
+    coins = [u for u in s["coins"] if u in COINS] or list(COINS)
+    d0 = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    d1 = datetime.strptime(to_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    last = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    if datetime.now(timezone.utc).hour < EXPIRY_HOUR + 1:
+        last -= timedelta(days=1)                   # today's expiry has not settled yet
+    d1 = min(d1, last)
+    days = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
+    jobs = [(u, d) for d in days for u in coins]
+    results, done = {}, 0
+    lock = threading.Lock()
+
+    def one(job):
+        nonlocal done
+        try:
+            r = one_day(*job, s)
+        except Exception as e:
+            r = {"skip": f"data error: {e}"}
+        with lock:
+            done += 1
+            if progress:
+                progress(done, len(jobs))
+        return job, r
+
+    with ThreadPoolExecutor(4) as ex:
+        for job, r in ex.map(one, jobs):
+            results[job] = r
+    trades, skips = [], []
+    for d in days:
+        for u in coins:
+            r = results[(u, d)]
+            if "skip" in r:
+                skips.append({"day": d.strftime("%Y-%m-%d"), "underlying": u, "entry_hour": s["entry_hour_utc"],
+                              "reason": r["skip"]})
+            else:
+                trades.append(r)
+    rs = {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd")}
+    rep = bt._report(trades, skips, rs, coins, start_capital, from_date, d1.strftime("%Y-%m-%d"))
+    sm = rep["summary"]
+    sm["stop_loss_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "STOP_LOSS")
+    sm["adjusted_trades"] = sum(1 for t in rep["trades"] if t.get("adjusted"))
+    rep["settings"] = s
+    return rep

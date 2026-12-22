@@ -29,6 +29,8 @@ import breakout_api
 import portfolio_api
 import daily_premium
 import daily_premium_api
+import iron_condor_api
+import iron_condor_paper
 import options_api
 import options_tables_api
 import condor_manager_api
@@ -285,6 +287,7 @@ app.include_router(breakout_api.router)  # /breakout/levels (Breakouts chart)
 app.include_router(portfolio_api.router)
 app.include_router(backtest_jobs.router)  # /backtest-jobs: long backtests in the background
 app.include_router(daily_premium_api.router)
+app.include_router(iron_condor_api.router)  # /iron-condor (paper condors / butterflies)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
 app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Charts page text)
@@ -371,10 +374,13 @@ def _resume_trading_scheduler():
     options_trading.recover_interrupted()
     if options_trading.monitor_pass not in price_triggers.EXTRA_PASSES:
         price_triggers.EXTRA_PASSES.append(options_trading.monitor_pass)
-    # Daily Premium (same-day option condors) runs in the same price loop.
+    # Daily Premium (option credit spreads) runs in the same price loop.
     daily_premium.recover_interrupted()
     if daily_premium.monitor_pass not in price_triggers.EXTRA_PASSES:
         price_triggers.EXTRA_PASSES.append(daily_premium.monitor_pass)
+    # Iron Condor section (paper evening condors / butterflies), same loop.
+    if iron_condor_paper.monitor_pass not in price_triggers.EXTRA_PASSES:
+        price_triggers.EXTRA_PASSES.append(iron_condor_paper.monitor_pass)
     price_triggers.ensure_monitor_running()
 
 

@@ -113,9 +113,8 @@ DEFAULTS = {
     "pause_below_avg_days": 8,  # losing-streak pause: no new entries on a day when the strategy's running
                                 # result (every trade counted, also the skipped ones) is below its average
                                 # of the last N settled days (None = off)
-    "sides": "trend",         # trend: only the credit spread on the side away from the trend (put spread
-                              # above the moving average, call spread below) / both: iron condor
-    "trend_hours": 24,        # moving average of the perp's 5-minute closes for "trend"
+    "trend_hours": 24,        # trend side: put spread above this moving average of the perp's 5-minute
+                              # closes, call spread below (iron condors live in iron_condor_bt.py)
     "sl_x": None,             # stop-loss: close when buying back costs sl_x x the credit (None = no stop)
     "size_on_stop": False,    # size by the loss at the stop instead of the full max loss
     "sl_confirm": 1,          # stop only after this many 5-minute checks in a row at/above the stop
@@ -375,14 +374,13 @@ def simulate_day(u, day, s):
             return {"skip": "wing strikes not listed"}
         legs = [("C", sc, lc, sc_s, lc_s), ("P", sp_, lp, sp_s, lp_s)]
         trend_avg = None
-        if s.get("sides", "both") == "trend":
-            th = int(s.get("trend_hours", 72))
-            hist = [sp[t] for t in sorted(sp) if te - th * 3600 <= t < te]
-            if len(hist) < th * 6:
-                return {"skip": "not enough history for the trend"}
-            trend_avg = sum(hist) / len(hist)
-            up = spot > trend_avg
-            legs = [l for l in legs if l[0] == ("P" if up else "C")]
+        th = int(s.get("trend_hours", 24))
+        hist = [sp[t] for t in sorted(sp) if te - th * 3600 <= t < te]
+        if len(hist) < th * 6:
+            return {"skip": "not enough history for the trend"}
+        trend_avg = sum(hist) / len(hist)
+        up = spot > trend_avg
+        legs = [l for l in legs if l[0] == ("P" if up else "C")]
         def cost_in(legs):
             c = f = 0.0
             for typ, ks, kl, a, b in legs:

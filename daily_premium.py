@@ -16,7 +16,7 @@ Each pass (at most every CHECK_SECONDS):
      expected move, sized as the K x EM spread would be; "em" sells K x EM away): if enabled, between ENTRY_HOUR:00 and ENTRY_HOUR:ENTRY_WINDOW_MIN
      UTC for each entry hour (default 02:00, 04:00, 05:00, 06:00, 07:00), one credit spread per
      underlying - skipped while that coin's earlier trade is still open (the side away from the
-     24-hour trend; or a full iron condor with sides=both) on the option
+     24-hour trend; iron condors have their own section, iron_condor_paper.py) on the option
      expiring at 12:00 UTC the same day (an evening entry hour, 13-17 UTC, comes
      after that expiry and takes the next day's option). Lots: max loss <= risk_pct of the strategy capital
      (capital_pct of the account equity), capped by max_lots and the risk
@@ -105,9 +105,6 @@ def save_settings(updates, phrase=None):
             if not isinstance(v, dict):
                 raise ValueError(f"{k} must be an object like {{\"XAUT\": 0.5}}")
             v = {c: float(x) for c, x in v.items() if c in bt.UNDERLYINGS and 0.25 <= float(x) <= 4.0}
-        elif k == "sides":
-            if v not in ("trend", "both"):
-                raise ValueError("sides must be trend or both")
         elif k == "em_source":
             if v not in ("straddle", "realized"):
                 raise ValueError("em_source must be straddle or realized")
@@ -245,18 +242,15 @@ def plan(u, s=None, mode=None):
     legs = [("long_put", puts[k["long_put"]], "buy", k["long_put"]), ("long_call", calls[k["long_call"]], "buy", k["long_call"]),
             ("short_put", puts[k["short_put"]], "sell", k["short_put"]), ("short_call", calls[k["short_call"]], "sell", k["short_call"])]
     widths = {"put": k["short_put"] - k["long_put"], "call": k["long_call"] - k["short_call"]}
-    if s.get("sides", "trend") == "trend":
-        n = int(s.get("trend_hours", 24)) * 12
-        if len(closes) < n:
-            out["problems"].append("Not enough price history for the trend.")
-            return out
-        avg = sum(closes[-n:]) / n
-        side = "put" if spot > avg else "call"
-        out.update(trend="up" if side == "put" else "down", trend_average=avg, side=side)
-        legs = [l for l in legs if l[0].endswith(side)]
-        widths = {side: widths[side]}
-    else:
-        out["side"] = "both"
+    n = int(s.get("trend_hours", 24)) * 12
+    if len(closes) < n:
+        out["problems"].append("Not enough price history for the trend.")
+        return out
+    avg = sum(closes[-n:]) / n
+    side = "put" if spot > avg else "call"
+    out.update(trend="up" if side == "put" else "down", trend_average=avg, side=side)
+    legs = [l for l in legs if l[0].endswith(side)]
+    widths = {side: widths[side]}
     cv = bt.CONTRACT_VALUE[u]
     size_per_lot = None   # premium rule: contracts counted from the K x EM spread (same size as before)
     if s.get("strike_rule", "em") == "premium":

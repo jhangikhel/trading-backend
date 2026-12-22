@@ -59,7 +59,6 @@ class SettingsIn(BaseModel):
     min_iv_rv: Optional[float] = None
     max_iv_rv: Optional[float] = None
     pause_below_avg_days: Optional[int] = None
-    sides: Optional[str] = None
     trend_hours: Optional[int] = None
     max_risk_usd: Optional[float] = None
     max_trades_per_day: Optional[int] = None
@@ -95,7 +94,6 @@ class BacktestIn(BaseModel):
     min_iv_rv: Optional[float] = Field(None, ge=0, le=3)
     max_iv_rv: Optional[float] = Field(None, ge=0, le=5)
     pause_below_avg_days: Optional[int] = Field(None, ge=0, le=30)
-    sides: Optional[str] = None
     trend_hours: Optional[int] = Field(None, ge=2, le=66)
     max_risk_usd: Optional[float] = Field(None, gt=0)
     max_trades_per_day: Optional[int] = Field(None, ge=1, le=20)
@@ -123,7 +121,7 @@ def reset_settings():
     return dp.reset_to_defaults()
 
 
-@router.get("/preview", summary="Today's iron condor at live prices (no order is placed)")
+@router.get("/preview", summary="Today's trend-side credit spread at live prices (no order is placed)")
 def preview(underlying: str = Query("BTC")):
     u = underlying.upper()
     if u not in bt.UNDERLYINGS:
@@ -131,7 +129,7 @@ def preview(underlying: str = Query("BTC")):
     try:
         return dp.plan(u)
     except Exception as e:
-        raise HTTPException(502, f"Could not price today's condor: {e}")
+        raise HTTPException(502, f"Could not price today's spread: {e}")
 
 
 @router.put("/overnight", summary="Overnight ETH call spread (paper only): on/off and risk per trade")
