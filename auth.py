@@ -18,7 +18,8 @@ changing the password (or bumping token_version) revokes every older token.
 Authorization (applied to every route by api.py):
   - public:          GET /health, POST /auth/login, API docs
   - any signed-in user (role viewer or admin): all GET endpoints,
-                     GET /auth/me, POST /auth/change-password
+                     GET /auth/me, POST /auth/change-password, and every
+                     /journal/ call (each user's own, private trading journal)
   - admin only:      every other POST/PUT/PATCH/DELETE, GET /logs and GET /users
 
 Brute-force protection: 5 wrong passwords lock the account for 15 minutes
@@ -61,6 +62,7 @@ JWT_SECRET = _secret
 
 PUBLIC_PATHS = {"/health", "/auth/login", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json", "/"}
 SELF_SERVICE_PATHS = {"/auth/change-password"}   # non-GET, but allowed for any signed-in user
+SELF_SERVICE_PREFIXES = ("/journal/",)            # the same: journal.py only ever touches the caller's own rows
 ADMIN_GET_PREFIXES = ("/logs", "/users", "/ai/", "/alerts/")
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -224,7 +226,8 @@ async def authorize(request: Request, token: str = Depends(oauth2_scheme)):
         return None
     user = user_from_token(token)
     needs_admin = (
-        (request.method not in SAFE_METHODS and path not in SELF_SERVICE_PATHS)
+        (request.method not in SAFE_METHODS and path not in SELF_SERVICE_PATHS
+         and not path.startswith(SELF_SERVICE_PREFIXES))
         or (request.method == "GET" and path.startswith(ADMIN_GET_PREFIXES))
     )
     if needs_admin and user["role"] != "admin":

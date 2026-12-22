@@ -12,6 +12,7 @@ Single source of truth for the schema of every persisted table:
   analysis    market_tickers, trade_plans, options_plans, options_summaries,
               iron_condors, option_chain_snapshots
   backtests   backtest_runs, backtest_trades, backtest_equity_points
+  journal     journal_entries, journal_trade_notes, journal_reviews
 
 Settings are read from the environment, with a local .env file as fallback
 (template: .env.example). Connection: DATABASE_URL, e.g.
@@ -735,6 +736,56 @@ gc_trades = Table(
     Column("closed_at", UtcDateTime, nullable=True),
     Index("ix_gc_trades_day", "underlying", "trade_day"),
     Index("ix_gc_trades_status", "status"),
+)
+
+
+# Trading journal (journal.py): each user's own notes, private to that user. One entry per user, section and
+# IST day; notes and mistake tags per trade (shared by the section's journal and the combined one); AI reviews.
+journal_entries = Table(
+    "journal_entries", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("user_id", BigInteger, nullable=False),            # users.id
+    Column("section", String(8), nullable=False),             # dp / ic / gc / zones / all
+    Column("day", String(10), nullable=False),                # IST calendar day YYYY-MM-DD
+    Column("followed_plan", String(8), nullable=True),        # yes / partly / no
+    Column("discipline", SmallInteger, nullable=True),        # 1-5
+    Column("emotions", JSONText, nullable=True),              # ["calm", "fearful", ...]
+    Column("mistakes", JSONText, nullable=True),              # mistake tags (journal.MISTAKES ids or own words)
+    Column("went_well", Text, nullable=True),
+    Column("went_wrong", Text, nullable=True),
+    Column("lessons", Text, nullable=True),
+    Column("notes", Text, nullable=True),
+    Column("ai", JSONText, nullable=True),                    # last AI analysis of the day {provider, model, at, ...}
+    Column("created_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+    Index("ux_journal_entries_day", "user_id", "section", "day", unique=True),
+)
+
+journal_trade_notes = Table(
+    "journal_trade_notes", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("user_id", BigInteger, nullable=False),
+    Column("trade_key", String(80), nullable=False),          # dp:12 / ic:5 / gc:3 / fut:<symbol>:<opened_at>
+    Column("section", String(8), nullable=False),             # the trade's section: dp / ic / gc / zones / futures
+    Column("day", String(10), nullable=False),                # IST day the trade is journaled on
+    Column("note", Text, nullable=True),
+    Column("mistakes", JSONText, nullable=True),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+    Index("ux_journal_trade_notes_key", "user_id", "trade_key", unique=True),
+    Index("ix_journal_trade_notes_day", "user_id", "day"),
+)
+
+journal_reviews = Table(
+    "journal_reviews", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("user_id", BigInteger, nullable=False),
+    Column("section", String(8), nullable=False),
+    Column("start_day", String(10), nullable=False),
+    Column("end_day", String(10), nullable=False),
+    Column("ai", JSONText, nullable=False),                   # {provider, model, summary, recurring_mistakes, ...}
+    Column("stats", JSONText, nullable=True),                 # the numbers the AI was given
+    Column("created_at", UtcDateTime, nullable=False, default=now_utc),
+    Index("ix_journal_reviews_user", "user_id", "section", "created_at"),
 )
 
 

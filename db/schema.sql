@@ -196,6 +196,56 @@ CREATE TABLE IF NOT EXISTS iron_condors (
 
 CREATE INDEX ix_iron_condors_batch_id_id ON iron_condors (batch_id, id);
 
+CREATE TABLE IF NOT EXISTS journal_entries (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	user_id BIGINT NOT NULL, 
+	section VARCHAR(8) NOT NULL, 
+	day VARCHAR(10) NOT NULL, 
+	followed_plan VARCHAR(8), 
+	discipline SMALLINT, 
+	emotions LONGTEXT, 
+	mistakes LONGTEXT, 
+	went_well TEXT, 
+	went_wrong TEXT, 
+	lessons TEXT, 
+	notes TEXT, 
+	ai LONGTEXT, 
+	created_at DATETIME(6) NOT NULL, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE UNIQUE INDEX ux_journal_entries_day ON journal_entries (user_id, section, day);
+
+CREATE TABLE IF NOT EXISTS journal_reviews (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	user_id BIGINT NOT NULL, 
+	section VARCHAR(8) NOT NULL, 
+	start_day VARCHAR(10) NOT NULL, 
+	end_day VARCHAR(10) NOT NULL, 
+	ai LONGTEXT NOT NULL, 
+	stats LONGTEXT, 
+	created_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_journal_reviews_user ON journal_reviews (user_id, section, created_at);
+
+CREATE TABLE IF NOT EXISTS journal_trade_notes (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	user_id BIGINT NOT NULL, 
+	trade_key VARCHAR(80) NOT NULL, 
+	section VARCHAR(8) NOT NULL, 
+	day VARCHAR(10) NOT NULL, 
+	note TEXT, 
+	mistakes LONGTEXT, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_journal_trade_notes_day ON journal_trade_notes (user_id, day);
+CREATE UNIQUE INDEX ux_journal_trade_notes_key ON journal_trade_notes (user_id, trade_key);
+
 CREATE TABLE IF NOT EXISTS market_tickers (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	batch_id VARCHAR(32) NOT NULL, 

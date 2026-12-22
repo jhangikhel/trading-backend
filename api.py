@@ -61,6 +61,7 @@ import chart_analysis_api
 import price_triggers
 import trade_controls
 import trade_controls_api
+import journal_api
 from trading_api import router as trading_router
 
 app = FastAPI(
@@ -296,6 +297,7 @@ app.include_router(iron_condor_api.router)  # /iron-condor (paper condors / butt
 app.include_router(gold_condor_api.router)  # /gold-condor (the same, Gold only)
 app.include_router(combo_api.router)  # /combo (Iron condor + Daily premium + Gold condor from one pot)
 app.include_router(trade_controls_api.router)  # /trade-controls, /ai, /alerts (close one side, levels, AI, loss e-mail)
+app.include_router(journal_api.router)  # /journal (each user's own trading journal + AI review)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
 app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Charts page text)
