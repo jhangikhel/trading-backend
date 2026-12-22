@@ -8,16 +8,17 @@ One trade per coin (BTC, ETH) each evening, next to the same-day strategy
   * Trend: price above its 24-hour average (perp 5-minute closes) = sell a put
     spread, otherwise sell a call spread.
   * Expected move from the at-the-money straddle: (call + put) / 0.8. Short
-    strike the first one at least 0.65 x the move away (1 x until 22 Dec 2026),
-    long strike the first one at least another 1 x the move further out.
-  * Stop: closed when the open loss reaches 1 x the credit, checked once per
-    5-minute candle, as in the test (more frequent checks would stop out more
-    trades). No profit target: otherwise held to expiry.
+    strike the first one at least 1 x the move away, long strike the first one
+    at least another 1.5 x the move further out (from 23 Dec 2026; before that
+    0.65 x / 1 x, and 1 x / 1 x until 22 Dec 2026).
+  * Take profit: closed when the profit if closed now reaches 50% of the credit.
+  * Stop: closed when the open loss reaches 2 x the credit. Both are checked once
+    per 5-minute candle, as in the test. Otherwise held to expiry.
+  * Risk 30% of the strategy capital per trade (no $400 cap).
 
-Rules = the variant ("tr", 1.0, 1.0, None, None, None, 1.0) at hour -8 of
-research/dp_condor_fly.py, with the short strike moved to 0.65 x: in the test (every
-day, $100 risked per trade) profit per trade +39% in 2025 ($0.38 -> $0.53) and in
-2026 ($0.74 -> $1.03), win rate about 1 point lower, largest drop about twice as deep.
+Rules = the variant ("tr", 1.0, 1.5, None, None, 0.5, 2.0) at hour -8 of
+research/dp_condor_fly.py. In the test at 30% risk, compounding from $1,000 with no
+cap: win rate 84% (2025) / 86% (2026), return +70% / +152%, largest drop 27% / 26%.
 
 The trade is kept only in dp_trades (strategy="trend2130"). Fills are the live
 bid/ask; no order is ever sent to the exchange and the result is not part of
@@ -42,10 +43,10 @@ EXPIRY_HOUR = 12
 WINDOW_MIN = 30
 RETRY_MIN = 20           # keep trying this long when a quote is missing
 SETTLE_DELAY_MIN = 6     # let the last 5-minute candle finish
-K, W, STOP_X = 0.65, 1.0, 1.0
+K, W, STOP_X, TP_X = 1.0, 1.5, 2.0, 0.5   # short strike, width (x expected move); stop, take profit (x credit)
 SETTINGS_ID = 3          # dp_settings row (1 = same-day strategy, 2 = overnight ETH trade)
-DEFAULTS = {"enabled": True, "risk_pct": 10.0, "max_loss_usd": 400.0, "max_lots": 1000}
-DONE = ("expired", "stop_loss", "closed")
+DEFAULTS = {"enabled": True, "risk_pct": 30.0, "max_loss_usd": 100000.0, "max_lots": 1000}
+DONE = ("expired", "take_profit", "stop_loss", "closed")
 
 _checked = {}            # {trade id: 5-minute candle of the last stop check}
 
@@ -68,8 +69,8 @@ def save_settings(updates):
         s["enabled"] = bool(updates["enabled"])
     if updates.get("risk_pct") is not None:
         v = float(updates["risk_pct"])
-        if not 0.5 <= v <= 20:
-            raise ValueError("Risk per trade must be between 0.5% and 20%.")
+        if not 0.5 <= v <= 50:
+            raise ValueError("Risk per trade must be between 0.5% and 50%.")
         s["risk_pct"] = v
     if "max_loss_usd" in updates:
         v = updates["max_loss_usd"]
@@ -180,6 +181,7 @@ def plan(u, now=None):
         p["problems"].append("The capital is too small for one contract.")
     p.update(lots=lots, credit=credit, width=width, entry_fees=fee1 * cv * lots, max_loss_usd=loss1 * lots,
              max_profit_usd=(credit - fee1) * cv * lots, stop_loss_usd=STOP_X * credit * cv * lots,
+             take_profit_usd=TP_X * credit * cv * lots,
              legs=[{"leg": f"long_{typ}", "symbol": side[typ][k2]["symbol"], "strike": k2, "action": "buy",
                     "contracts": lots, "price": ask},
                    {"leg": f"short_{typ}", "symbol": side[typ][k1]["symbol"], "strike": k1, "action": "sell",
@@ -278,7 +280,7 @@ def _live_exits(t):
 
 
 def _manage(t, now):
-    """Settle an expired trade, or check the stop of a running one."""
+    """Settle an expired trade, or check the take profit and the stop of a running one."""
     u, exp = t.underlying, _utc(t.expiry)
     if now >= exp:
         if now < exp + timedelta(minutes=SETTLE_DELAY_MIN):
@@ -295,8 +297,11 @@ def _manage(t, now):
     if any(m is None for m in marks.values()):
         return                        # tried again on the next pass
     spot = om.spot(u)
-    if open_loss(u, t.legs, t.credit, t.spot, marks, spot) >= STOP_X * t.credit:
-        _finish(t, "stop_loss", spot, _live_exits(t), "Stop-loss: the open loss reached the credit received")
+    loss = open_loss(u, t.legs, t.credit, t.spot, marks, spot)
+    if -loss >= TP_X * t.credit:
+        _finish(t, "take_profit", spot, _live_exits(t), f"Take profit: the profit reached {TP_X:.0%} of the credit received")
+    elif loss >= STOP_X * t.credit:
+        _finish(t, "stop_loss", spot, _live_exits(t), f"Stop-loss: the open loss reached {STOP_X:g} x the credit received")
     _checked[t.id] = bar
 
 
@@ -328,10 +333,12 @@ def info():
         rows = conn.execute(select(dp_trades).where(dp_trades.c.strategy == STRATEGY)).all()
     pnls = [r.pnl_usd or 0 for r in rows if r.status in DONE]
     wins = sum(1 for x in pnls if x > 0)
-    return {"settings": get_settings(), "mode": "paper", "coins": list(COINS), "next_entry": next_entry().isoformat(),
+    return {"settings": get_settings(), "mode": "paper", "rules": {"short_x_move": K, "width_x_move": W,
+            "take_profit_pct_of_credit": TP_X * 100, "stop_loss_x_credit": STOP_X}, "coins": list(COINS), "next_entry": next_entry().isoformat(),
             "open_trades": [{"id": r.id, "underlying": r.underlying, "lots": r.lots, "spot": r.spot, "credit": r.credit,
                              "legs": r.legs, "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd,
-                             "stop_loss_usd": STOP_X * r.credit * bt.CONTRACT_VALUE[r.underlying] * r.lots}
+                             "stop_loss_usd": STOP_X * r.credit * bt.CONTRACT_VALUE[r.underlying] * r.lots,
+                             "take_profit_usd": TP_X * r.credit * bt.CONTRACT_VALUE[r.underlying] * r.lots}
                             for r in rows if r.status == "open"],
             "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
                       "win_rate": round(100 * wins / len(pnls), 1) if pnls else None}}
