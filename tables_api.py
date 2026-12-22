@@ -558,6 +558,28 @@ def backtest_by_symbol(run_id: str, p: GridParams = Depends(grid_params), sel: d
     return query_list(items, p, kinds, search=("symbol",), default_sort="symbol", sums=("total_pnl",))
 
 
+@router.get("/backtest/runs/{run_id}/by-strategy", summary="Per-strategy stats of one backtest run (paged)")
+def backtest_by_strategy(run_id: str, p: GridParams = Depends(grid_params), sel: dict = Depends(bt_selection)):
+    """Price Action vs SMC in a portfolio run (one row in a single-strategy run),
+    over the report selection when one is given."""
+    stored, picked, _ = _bt_selected(run_id, sel)
+    names = list(stored.get("by_strategy") or {})
+    names += sorted({t["strategy"] for t in picked if t.get("strategy")} - set(names))
+    items = []
+    for name in names:
+        group = [t for t in picked if t.get("strategy") == name]
+        stats, _ = _bt_stats(group)
+        gross_win = sum(t["pnl"] for t in group if (t.get("pnl") or 0) > 0)
+        gross_loss = sum(-t["pnl"] for t in group if (t.get("pnl") or 0) < 0)
+        items.append({"strategy": name, **stats,
+                      "profit_factor": round(gross_win / gross_loss, 2) if gross_loss else None,
+                      "avg_r": round(sum(t.get("r_multiple") or 0 for t in group) / len(group), 3) if group else None,
+                      "fees": round(sum(t.get("fees") or 0 for t in group), 2)})
+    kinds = {"strategy": "text", "trades": "number", "wins": "number", "losses": "number", "time_exits": "number",
+             "win_rate": "number", "profit_factor": "number", "avg_r": "number", "fees": "number", "total_pnl": "number"}
+    return query_list(items, p, kinds, search=("strategy",), default_sort="strategy", sums=("total_pnl", "fees"))
+
+
 @router.get("/backtest/runs/{run_id}/by-tier", summary="Per-confluence-tier stats of one backtest run (paged)")
 def backtest_by_tier(run_id: str, p: GridParams = Depends(grid_params), sel: dict = Depends(bt_selection)):
     s = _run_summary(run_id)
