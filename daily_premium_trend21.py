@@ -8,14 +8,16 @@ One trade per coin (BTC, ETH) each evening, next to the same-day strategy
   * Trend: price above its 24-hour average (perp 5-minute closes) = sell a put
     spread, otherwise sell a call spread.
   * Expected move from the at-the-money straddle: (call + put) / 0.8. Short
-    strike the first one at least 1 x the move away, long strike the first one
-    at least another 1 x the move further out.
+    strike the first one at least 0.65 x the move away (1 x until 22 Dec 2026),
+    long strike the first one at least another 1 x the move further out.
   * Stop: closed when the open loss reaches 1 x the credit, checked once per
     5-minute candle, as in the test (more frequent checks would stop out more
     trades). No profit target: otherwise held to expiry.
 
 Rules = the variant ("tr", 1.0, 1.0, None, None, None, 1.0) at hour -8 of
-research/dp_condor_fly.py.
+research/dp_condor_fly.py, with the short strike moved to 0.65 x: in the test (every
+day, $100 risked per trade) profit per trade +39% in 2025 ($0.38 -> $0.53) and in
+2026 ($0.74 -> $1.03), win rate about 1 point lower, largest drop about twice as deep.
 
 The trade is kept only in dp_trades (strategy="trend2130"). Fills are the live
 bid/ask; no order is ever sent to the exchange and the result is not part of
@@ -40,7 +42,7 @@ EXPIRY_HOUR = 12
 WINDOW_MIN = 30
 RETRY_MIN = 20           # keep trying this long when a quote is missing
 SETTLE_DELAY_MIN = 6     # let the last 5-minute candle finish
-K, W, STOP_X = 1.0, 1.0, 1.0
+K, W, STOP_X = 0.65, 1.0, 1.0
 SETTINGS_ID = 3          # dp_settings row (1 = same-day strategy, 2 = overnight ETH trade)
 DEFAULTS = {"enabled": True, "risk_pct": 10.0, "max_loss_usd": 400.0, "max_lots": 1000}
 DONE = ("expired", "stop_loss", "closed")
