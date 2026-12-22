@@ -517,30 +517,33 @@ def balance():
     return data
 
 
-@router.get("/balance/paper", summary="Paper account: starting equity + realized paper P&L, and the paper-only strategies kept outside it")
+@router.get("/balance/paper", summary="Paper balance: starting equity + realized paper P&L + Iron condor and DP Overnight results")
 def paper_balance():
-    """equity = paper_starting_equity + every realized paper trade (futures, and options after fees) - the
-    number Daily Premium sizes its paper trades from. Iron Condor and the Daily Premium Overnight / Trend 21:30
-    trades are simulated on their own and are not part of it: their settled P&L is listed under separate."""
+    """equity = paper_starting_equity + every realized paper trade (futures, and options after fees)
+    + the settled P&L of Iron condor and Daily Premium Overnight (simulated on their own, listed under included).
+    account_equity = without them: the number Daily Premium / Iron condor size their paper trades from.
+    DP Trend 21:30 stays outside the balance (listed under separate)."""
     import db
     from sqlalchemy import func, select
     cfg = rm.get_config()
     start = float(cfg.get("paper_starting_equity") or 0)
     realized = rm.total_paper_pnl()
     done = ("expired", "take_profit", "stop_loss", "closed")
-    separate = []
+    ic, dp = db.ic_trades, db.dp_trades
+    included, separate = [], []
     with db.begin() as conn:
-        for label, table, where in (
-                ("Iron condor", db.ic_trades, db.ic_trades.c.status.in_(done)),
-                ("DP Overnight", db.dp_trades, db.dp_trades.c.status.in_(done) & (db.dp_trades.c.strategy == "overnight")),
-                ("DP Trend 21:30", db.dp_trades, db.dp_trades.c.status.in_(done) & (db.dp_trades.c.strategy == "trend2130"))):
+        for label, table, where, into in (
+                ("Iron condor", ic, ic.c.status.in_(done), included),
+                ("DP Overnight", dp, dp.c.status.in_(done) & (dp.c.strategy == "overnight"), included),
+                ("DP Trend 21:30", dp, dp.c.status.in_(done) & (dp.c.strategy == "trend2130"), separate)):
             n, pnl = conn.execute(select(func.count(), func.coalesce(func.sum(table.c.pnl_usd), 0.0)).where(where)).one()
             if n:
-                separate.append({"name": label, "trades": n, "pnl": round(float(pnl or 0), 2)})
-    return {"starting": round(start, 2), "realized_pnl": round(realized, 2), "equity": round(start + realized, 2),
-            "account_mode": rm.get_mode(), "separate": separate,
+                into.append({"name": label, "trades": n, "pnl": round(float(pnl or 0), 2)})
+    extra = sum(x["pnl"] for x in included)
+    return {"starting": round(start, 2), "realized_pnl": round(realized, 2),
+            "account_equity": round(start + realized, 2), "equity": round(start + realized + extra, 2),
+            "included": included, "separate": separate, "account_mode": rm.get_mode(),
             "fetched_at": datetime.now(timezone.utc).isoformat()}
-
 
 # ---------------- Open-position P&L ----------------
 @router.get("/positions/pnl", summary="Unrealized P&L of every open position at the current mark price")
