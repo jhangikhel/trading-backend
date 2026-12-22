@@ -29,6 +29,8 @@ import breakout_api
 import portfolio_api
 import daily_premium
 import daily_premium_api
+import gold_condor_api
+import gold_condor_paper
 import iron_condor_api
 import iron_condor_paper
 import options_api
@@ -288,6 +290,7 @@ app.include_router(portfolio_api.router)
 app.include_router(backtest_jobs.router)  # /backtest-jobs: long backtests in the background
 app.include_router(daily_premium_api.router)
 app.include_router(iron_condor_api.router)  # /iron-condor (paper condors / butterflies)
+app.include_router(gold_condor_api.router)  # /gold-condor (the same, Gold only)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
 app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Charts page text)
@@ -378,9 +381,10 @@ def _resume_trading_scheduler():
     daily_premium.recover_interrupted()
     if daily_premium.monitor_pass not in price_triggers.EXTRA_PASSES:
         price_triggers.EXTRA_PASSES.append(daily_premium.monitor_pass)
-    # Iron Condor section (paper evening condors / butterflies), same loop.
-    if iron_condor_paper.monitor_pass not in price_triggers.EXTRA_PASSES:
-        price_triggers.EXTRA_PASSES.append(iron_condor_paper.monitor_pass)
+    # Iron condor and Gold condor sections (paper condors / butterflies), same loop.
+    for extra in (iron_condor_paper.monitor_pass, gold_condor_paper.monitor_pass):
+        if extra not in price_triggers.EXTRA_PASSES:
+            price_triggers.EXTRA_PASSES.append(extra)
     price_triggers.ensure_monitor_running()
 
 

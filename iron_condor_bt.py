@@ -39,13 +39,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import daily_premium_bt as bt
-from iron_condor_paper import DEFAULTS, EXPIRY_HOUR, LAST_HOUR, market_filters, quiet_range
-from iron_condor_paper import IV_RANK_DAYS, RV_HOURS, atm_iv, iv_rank, iv_size_rule
+import iron_condor_paper as icp
+from iron_condor_paper import IV_RANK_DAYS, LAST_HOUR, RV_HOURS, atm_iv, iv_rank, iv_size_rule, market_filters, quiet_range
 from iron_condor_paper import PAUSE_LOOKBACK_DAYS, delta_settlement, index_settlement, price_from_settled
 
 BAR = bt.BAR
-COINS = ("BTC", "ETH")
-GRID = {"BTC": (200, 1000), "ETH": (20, 100)}   # strike spacing near / far from the money
+GRID = {"BTC": (200, 1000), "ETH": (20, 100), "XAUT": (10, 20)}   # strike spacing near / far from the money
 
 
 class Book:
@@ -319,9 +318,9 @@ def market(bk, te, em, trend_hours=24, quiet_hours=12):
             "rv24": bt.realized_sigma([bk.sp[t] for t in sorted(bk.sp) if te - RV_HOURS * 3600 <= t < te])}
 
 
-def market_skip(s, m):
+def market_skip(s, m, day=None):
     """The Daily Premium entry filters (iron_condor_paper.market_filters): a skip reason, or None."""
-    why = market_filters(s, m)
+    why = market_filters(s, m, day)
     if why:
         return why
     if s.get("tilt") and s["structure"] == "ic" and m["up"] is None:
@@ -334,7 +333,7 @@ def one_day(u, day, s, variants=None):
     a list then, one result per variant, with the market filters NOT applied (iv_rv / pre_move / up are
     on each trade, to filter afterwards)."""
     h = int(s["entry_hour_utc"])
-    rel = h if h < EXPIRY_HOUR else h - 24          # hours from 00:00 UTC of the expiry day
+    rel = h if h < bt.expiry_hour(u) else h - 24    # hours from 00:00 UTC of the expiry day
     te = int(day.timestamp()) + rel * 3600
     bk = Book(u, day, te, max(bt.VOL_DAYS * 24, int(s.get("trend_hours") or 24), int(s.get("quiet_hours") or 12)))
     try:
@@ -348,7 +347,7 @@ def one_day(u, day, s, variants=None):
         iv = atm_iv(bk.sp[te], atm, (bk.d.texp - te - BAR) / 3600, bk.opt("C", atm)[te], bk.opt("P", atm)[te])
         ivx = {"iv_atm": iv, "iv_rv24": iv / m["rv24"] if iv and m["rv24"] else None}
         if variants is None:
-            why = market_skip(s, m)
+            why = market_skip(s, m, day)
             if why:
                 return {"skip": why, **ivx}
         bk.S_exp, bk.S_src = settlement(u, day, atm)
@@ -396,23 +395,31 @@ def size_by_iv(s, trades, ivs):
     return trades
 
 
-def _days(from_date, to_date):
-    """(first day, last day, [days]) of the expiry days from/to ('YYYY-MM-DD', inclusive) that have settled."""
+def _days(from_date, to_date, expiry_hour):
+    """(first day, last day, [days]) of the expiry days from/to ('YYYY-MM-DD', inclusive) that have settled
+    (expiry_hour: the section's expiry, UTC)."""
     d0 = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     d1 = datetime.strptime(to_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     last = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    if datetime.now(timezone.utc).hour < EXPIRY_HOUR + 1:
+    if datetime.now(timezone.utc).hour < expiry_hour + 1:
         last -= timedelta(days=1)                   # today's expiry has not settled yet
     d1 = min(d1, last)
     return d0, d1, [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
 
 
-def collect_trades(from_date, to_date, settings=None):
-    """The trades (one_day, the market filters applied; no pause, no sizing) of the expiry days from/to: what
-    the losing-streak pause measures (iron_condor_paper._compute_pause, and run_backtest's warm-up)."""
-    s = {**DEFAULTS, **(settings or {})}
-    coins = [u for u in s["coins"] if u in COINS] or list(COINS)
-    jobs = [(u, d) for d in _days(from_date, to_date)[2] for u in coins]
+def _section(settings, section):
+    """(section, settings, coins) of a run: section's defaults under the given settings, its coins only."""
+    sec = section or icp.SECTION
+    s = {**sec.defaults, **(settings or {})}
+    return sec, s, [u for u in s["coins"] if u in sec.coins] or list(sec.coins)
+
+
+def collect_trades(from_date, to_date, settings=None, section=None):
+    """The trades (one_day, the market filters applied; no pause, no sizing, no skip_weekdays) of the expiry
+    days from/to: what the losing-streak pause measures (iron_condor_paper.CondorSection._compute_pause, and
+    run_backtest's warm-up). section: as run_backtest."""
+    sec, s, coins = _section(settings, section)
+    jobs = [(u, d) for d in _days(from_date, to_date, sec.expiry_hour)[2] for u in coins]
 
     def one(job):
         try:
@@ -423,11 +430,12 @@ def collect_trades(from_date, to_date, settings=None):
         return [r for r in ex.map(one, jobs) if "skip" not in r]
 
 
-def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None):
-    """from/to: 'YYYY-MM-DD' expiry days (inclusive). Returns the report dict (daily_premium_bt._report format)."""
-    s = {**DEFAULTS, **(settings or {})}
-    coins = [u for u in s["coins"] if u in COINS] or list(COINS)
-    d0, d1, days = _days(from_date, to_date)
+def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None, section=None):
+    """from/to: 'YYYY-MM-DD' expiry days (inclusive). section: the iron_condor_paper.CondorSection whose coins
+    and defaults apply (default: the BTC/ETH Iron Condor). Returns the report dict (daily_premium_bt._report format).
+    No-trade weekdays (skip_weekdays) are dropped after the losing-streak pause, which still counts them."""
+    sec, s, coins = _section(settings, section)
+    d0, d1, days = _days(from_date, to_date, sec.expiry_hour)
     jobs = [(u, d) for d in days for u in coins]
     # the IV rank needs the entry IVs of the IV_RANK_DAYS before the first day
     pre = [(u, d0 - timedelta(days=i)) for i in range(IV_RANK_DAYS, 0, -1) for u in coins] \
@@ -484,6 +492,16 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
         kept = bt.pause_below_average(warm_trades + trades, s["pause_days"], paused)
         trades = [t for t in kept if t["day"] >= from_date]
         skips += [x for x in paused if x["day"] >= from_date]
+    if s.get("skip_weekdays"):
+        keep = []
+        for t in trades:
+            why = icp.weekday_skip(s, t["day"])
+            if why:
+                skips.append({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                              "reason": why})
+            else:
+                keep.append(t)
+        trades = keep
     # sized from the start capital (the paper trade sizes from the account's strategy capital, not from its
     # own results); a trade too small for one contract is skipped, as in the paper trade
     rs = {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd"), "size_from_start": True,

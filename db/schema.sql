@@ -102,6 +102,41 @@ CREATE TABLE IF NOT EXISTS dp_trades (
 CREATE INDEX ix_dp_trades_day ON dp_trades (underlying, trade_day, mode);
 CREATE INDEX ix_dp_trades_status ON dp_trades (status);
 
+CREATE TABLE IF NOT EXISTS gc_settings (
+	id INTEGER NOT NULL AUTO_INCREMENT, 
+	settings LONGTEXT NOT NULL, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS gc_trades (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	underlying VARCHAR(8) NOT NULL, 
+	trade_day VARCHAR(10) NOT NULL, 
+	entry_hour INTEGER, 
+	structure VARCHAR(8), 
+	mode VARCHAR(10) NOT NULL, 
+	status VARCHAR(12) NOT NULL, 
+	expiry DATETIME(6), 
+	lots INTEGER, 
+	spot FLOAT(53), 
+	expected_move FLOAT(53), 
+	legs LONGTEXT, 
+	credit FLOAT(53), 
+	max_loss_usd FLOAT(53), 
+	max_profit_usd FLOAT(53), 
+	fees_usd FLOAT(53), 
+	pnl_usd FLOAT(53), 
+	adjustments INTEGER, 
+	note TEXT, 
+	opened_at DATETIME(6) NOT NULL, 
+	closed_at DATETIME(6), 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_gc_trades_day ON gc_trades (underlying, trade_day);
+CREATE INDEX ix_gc_trades_status ON gc_trades (status);
+
 CREATE TABLE IF NOT EXISTS ic_settings (
 	id INTEGER NOT NULL AUTO_INCREMENT, 
 	settings LONGTEXT NOT NULL, 
@@ -375,6 +410,7 @@ CREATE TABLE IF NOT EXISTS price_triggers (
 	triggered_at DATETIME(6), 
 	fired_price FLOAT(53), 
 	result TEXT, 
+	source VARCHAR(20), 
 	PRIMARY KEY (id), 
 	CONSTRAINT ck_price_triggers_direction CHECK (direction IN ('above', 'below')), 
 	CONSTRAINT ck_price_triggers_side CHECK (side IN ('buy', 'sell')), 

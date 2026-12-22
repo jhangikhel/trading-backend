@@ -43,6 +43,14 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
     min_quiet_range x EM. Tested at 0.7 x over 12 hours: in 2025-2026 it cut the
     big losses and raised the return, but on 2024 (not used to pick it) it cost a
     third of the profit, so it is left off.
+  * No-trade weekdays (skip_weekdays, only in sections whose defaults have it -
+    Gold): no trade on an option that expires on these UTC weekdays. The
+    losing-streak pause still counts those days' trades, as Daily Premium does.
+  * Days without the options-price check (iv_off_weekdays, same sections): on an
+    option expiring on these weekdays min_iv_rv / max_iv_rv are not checked. Gold
+    needs it for Saturday: the market is shut from Friday 21:00 UTC, so Saturday's
+    option prices a small move and looks "cheap" against the weekdays' moves, yet
+    those were the best days to sell.
   * IV sizing (iv_rank_below / iv_rv24_above, ON by default): the trade is still
     taken, at iv_size (0.5) x the normal contracts, when
     - the at-the-money implied volatility (Black-Scholes, r = 0, average of the
@@ -62,6 +70,10 @@ losing-streak pause, risk 5% of the strategy capital per trade, half size on
 the IV days above. Version 1 was
 "study version B" of research/dp_condor_fly.py (iron condor, k 0.8, w 1.0, close
 the tested side at 0.25 x EM, take profit 70%), which lost money in 2025.
+
+The engine is CondorSection: one per section, with its coins, option expiry,
+tested defaults, tables and running state. SECTION below is the BTC/ETH Iron
+Condor section; gold_condor_paper.py makes the Gold one with the same rules.
 
 Trades are kept in ic_trades. Fills are the live bid/ask; no order is ever sent
 to the exchange and the result is not part of the account P&L.
@@ -92,7 +104,7 @@ ENTRY_DELAY = 300        # seconds after the entry hour: the trade is placed whe
                          # closed, the prices the backtest takes for the entry
 SETTLE_DELAY_MIN = 6     # first look for Delta's settlement this long after expiry
 SETTLE_WAIT_MIN = 30     # Delta's settlement still not published this long after expiry: its rule from the index
-INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD"}   # Delta's settlement index of each coin's options
+INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD", "XAUT": ".DEXAUTUSD"}   # Delta's settlement index of each coin's options
 LAST_HOUR = 3600         # no adjustment this close to expiry
 CHECK_SECONDS = 15
 RULES_VERSION = 2        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
@@ -118,112 +130,15 @@ RV_HOURS = 24            # realized volatility window of iv_rv24
 PAUSE_LOOKBACK_DAYS = 40   # days of backtested trades behind the losing-streak pause
 DONE = ("expired", "take_profit", "stop_loss", "closed")
 STRUCTURES = {"ic": "Iron condor", "fly": "Iron butterfly"}
-
-_checked = {}            # {trade id: 5-minute candle of the last check}
-_lock = threading.Lock()
-_last = {"at": 0.0, "error": None, "checked_at": None}
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+WEEKDAY_LISTS = {"skip_weekdays": "No-trade days", "iv_off_weekdays": "Days without the options-price check"}
 
 
 class NotReady(Exception):
     """A price is missing right now - worth trying again in a few seconds."""
 
 
-# ---------------------------------------------------------------- settings
-def _load():
-    with db.begin() as conn:
-        row = conn.execute(select(ic_settings.c.settings).where(ic_settings.c.id == 1)).first()
-    d = row.settings if row and isinstance(row.settings, dict) else {}
-    if row is not None and int(d.get("rules_version") or 1) < RULES_VERSION:
-        d = {k: d[k] for k in KEEP_ON_UPGRADE if k in d}       # older rules: the new tested defaults apply
-    return {k: d.get(k, v) for k, v in DEFAULTS.items()}, row is not None
-
-
-def get_settings():
-    return _load()[0]
-
-
-def clean_settings(updates, base):
-    """base + the valid updates; ValueError on a bad value. Shared with the backtest."""
-    s = dict(base)
-    for k, v in (updates or {}).items():
-        if k not in DEFAULTS or k == "rules_version":
-            continue
-        if k in OPTIONAL and v in (None, "", 0):
-            s[k] = None
-            continue
-        if v is None:
-            continue
-        if k in LIMITS:
-            lo, hi = LIMITS[k]
-            v = float(v)
-            if not lo <= v <= hi:
-                raise ValueError(f"{k} must be between {lo:g} and {hi:g}.")
-            v = int(v) if k in ("max_lots", "pause_days", "quiet_hours") else v
-        elif k == "max_loss_usd":
-            v = float(v)
-            if v < 10:
-                raise ValueError("Max loss per trade must be at least $10 (or empty for no limit).")
-        elif k == "entry_hour_utc":
-            v = int(v)
-            if v not in ENTRY_HOURS:
-                raise ValueError("Entry time must be 05:30-15:30 IST (same-day option) or 18:30-22:30 IST (next day's).")
-        elif k == "structure":
-            if v not in STRUCTURES:
-                raise ValueError("Structure must be ic (iron condor) or fly (iron butterfly).")
-        elif k == "adjust":
-            if v not in ("none", "close"):
-                raise ValueError("Adjustment must be none or close.")
-        elif k == "coins":
-            v = [u for u in COINS if u in v]
-            if not v:
-                raise ValueError("Choose at least one of BTC, ETH.")
-        elif k == "enabled":
-            v = bool(v)
-        s[k] = v
-    if s.get("min_iv_rv") and s.get("max_iv_rv") and float(s["min_iv_rv"]) >= float(s["max_iv_rv"]):
-        raise ValueError("The 'options cheap' level must be below the 'options expensive' level.")
-    return s
-
-
-def save_settings(updates):
-    cur, exists = _load()
-    s = clean_settings(updates, cur)
-    with db.begin() as conn:
-        if exists:
-            conn.execute(update(ic_settings).where(ic_settings.c.id == 1).values(settings=s, updated_at=db.now_utc()))
-        else:
-            conn.execute(insert(ic_settings).values(id=1, settings=s, updated_at=db.now_utc()))
-    changed = {k: s[k] for k in s if s[k] != cur.get(k)}
-    if changed:
-        rm.log_decision("BTC/ETH", "IRON_CONDOR_SETTINGS", f"Iron condor settings changed: {changed}", changed,
-                        strategy="iron_condor")
-    return s
-
-
-def reset_settings():
-    """Back to the tested defaults; On/Off is kept."""
-    return save_settings({**DEFAULTS, "enabled": get_settings()["enabled"]})
-
-
 # ---------------------------------------------------------------- the rules
-def expiry_for(entry):
-    """The option an entry at this time trades: same day 12:00 UTC, or the next day's for an evening entry."""
-    exp = entry.replace(hour=EXPIRY_HOUR, minute=0, second=0, microsecond=0)
-    return exp if entry.hour < EXPIRY_HOUR else exp + timedelta(days=1)
-
-
-def entry_start(s, now):
-    """Today's entry time: the entry hour + ENTRY_DELAY (hh:05)."""
-    return now.replace(hour=int(s["entry_hour_utc"]), minute=0, second=0, microsecond=0) + timedelta(seconds=ENTRY_DELAY)
-
-
-def next_entry(s=None, now=None):
-    s = s or get_settings()
-    now = now or datetime.now(timezone.utc)
-    t = entry_start(s, now)
-    return t if now < t + timedelta(minutes=WINDOW_MIN) else t + timedelta(days=1)
-
-
 def pick(u, s, spot, calls, puts):
     """({structure, em, atm, sides: [(typ, short, long)]}, None) from {strike: mark} of calls and puts, or (None, reason).
     typ is "call" / "put"; strikes are the first listed at or beyond each target, as in the backtest."""
@@ -334,9 +249,17 @@ def market_now(rows, te, spot, em, hours, quiet_hours=12):
             "rv24": bt.realized_sigma([rows[t] for t in sorted(rows) if te - RV_HOURS * 3600 <= t < te])}
 
 
-def market_filters(s, m):
-    """The Daily Premium entry filters (shared with the backtest): a skip reason, or None."""
+def _weekday(day):
+    """0 (Monday) .. 6 (Sunday) of a 'YYYY-MM-DD' string, date or datetime."""
+    return (datetime.strptime(day, "%Y-%m-%d") if isinstance(day, str) else day).weekday()
+
+
+def market_filters(s, m, expiry_day=None):
+    """The Daily Premium entry filters (shared with the backtest): a skip reason, or None.
+    expiry_day: the option's expiry day; on the weekdays in iv_off_weekdays the options-price check is off."""
     iv = m.get("iv_rv")
+    if expiry_day is not None and _weekday(expiry_day) in (s.get("iv_off_weekdays") or []):
+        iv = None
     if s.get("min_iv_rv") and iv is not None and iv < float(s["min_iv_rv"]):
         return (f"Options are cheap vs the last {bt.VOL_DAYS} days' moves (priced move {iv:.2f}x the recent move, "
                 f"needs {float(s['min_iv_rv']):g}x).")
@@ -353,6 +276,15 @@ def market_filters(s, m):
         if q < lvl:
             return (f"Quiet market: the price moved only {q:.2f}x the expected move in the last {qh} hours "
                     f"(needs {lvl:g}x).")
+    return None
+
+
+def weekday_skip(s, expiry_day):
+    """A skip reason when the option expires on one of the no-trade weekdays (skip_weekdays), else None.
+    expiry_day: 'YYYY-MM-DD' (UTC) or a date."""
+    wd = _weekday(expiry_day)
+    if wd in (s.get("skip_weekdays") or []):
+        return f"No trades on options expiring on a {WEEKDAYS[wd]} (setting)."
     return None
 
 
@@ -374,95 +306,6 @@ def pnl_now(t, marks, spot):
     return pnl
 
 
-# ---------------------------------------------------------------- the plan
-def _capital(s):
-    import daily_premium as dp
-    eq = dp.account_equity("paper")[0] or 0
-    return eq * float(s["capital_pct"]) / 100
-
-
-def _lots_cap(s):
-    return min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
-
-
-def plan(u, now=None, s=None):
-    """The next (or current) trade at live prices. Places nothing."""
-    if u not in COINS:
-        raise ValueError(f"Coin must be one of {', '.join(COINS)}.")
-    s = s or get_settings()
-    now = now or datetime.now(timezone.utc)
-    entry = next_entry(s, now)
-    exp = expiry_for(entry)
-    p = {"underlying": u, "structure": s["structure"], "entry_time": entry.isoformat(),
-         "trade_day": exp.strftime("%Y-%m-%d"), "expiry": exp.isoformat(), "estimate": now < entry,
-         "problems": [], "legs": []}
-    iso = next((e["expiry"] for e in om.expiries(u)
-                if datetime.fromisoformat(e["expiry"].replace("Z", "+00:00")) == exp), None)
-    if iso is None:
-        p["problems"].append(f"The {exp:%d %b} {u} options are not listed yet.")
-        return p
-    # the price: the perp's close of the entry hour's first 5-minute candle (the backtest's entry price);
-    # an estimate before the entry uses the last closed candle
-    te = int(entry.timestamp()) - ENTRY_DELAY if now >= entry else (int(now.timestamp()) // bt.BAR - 1) * bt.BAR
-    rows = perp_closes(u, te, s.get("quiet_hours"))
-    spot = rows.get(te)
-    if spot is None:
-        if not p["estimate"]:
-            raise NotReady("The entry candle's price is not available yet.")
-        spot = rows[max(rows)] if rows else om.spot(u)
-    hours = (exp.timestamp() - te - bt.BAR) / 3600      # from the candle's close, as in the backtest
-    ch = om.chain(u, iso)
-    book = {t: {r["strike"]: r[t] for r in ch["rows"] if r[t] and r[t].get("mark")} for t in ("call", "put")}
-    got, why = pick(u, s, spot, *({k: q["mark"] for k, q in book[t].items()} for t in ("call", "put")))
-    p["spot"] = spot
-    if got is None:
-        p["problems"].append(why)
-        return p
-    p.update(expected_move=got["em"], atm=got["atm"])
-    m = market_now(rows, te, spot, got["em"], hours, s.get("quiet_hours"))
-    p.update(iv_rv=m["iv_rv"], pre_move=m["pre_move"], quiet_range=m["quiet_range"])
-    iv = atm_iv(spot, got["atm"], hours, book["call"][got["atm"]]["mark"], book["put"][got["atm"]]["mark"])
-    ivh = iv_history_now(s, exp, now)
-    rank = iv_rank(iv, ivh["hist"].get(u) or []) if ivh and ivh.get("hist") else None
-    iv_rv24 = iv / m["rv24"] if iv and m.get("rv24") else None
-    size, size_note = iv_size_rule(s, rank, iv_rv24)
-    p.update(iv_atm=iv, iv_rank=rank, iv_rv24=iv_rv24, size=size, size_note=size_note,
-             iv_rank_note=ivh.get("message") if ivh and not ivh.get("hist") else None)
-    why = market_filters(s, m)
-    if why:
-        p["problems"].append(why)          # the legs are still filled in, to show what the trade would be
-    legs, credit, fee1, width = [], 0.0, 0.0, 0.0
-    for typ, k1, k2 in got["sides"]:
-        bid, ask = book[typ][k1].get("bid"), book[typ][k2].get("ask")
-        if not bid or not ask:
-            raise NotReady("No live bid/ask for one of the strikes.")
-        credit += bid - ask
-        fee1 += bt.fee(spot, bid) + bt.fee(spot, ask)
-        width = max(width, abs(k2 - k1))
-        legs += [{"leg": f"long_{typ}", "symbol": book[typ][k2]["symbol"], "strike": k2, "action": "buy", "price": ask},
-                 {"leg": f"short_{typ}", "symbol": book[typ][k1]["symbol"], "strike": k1, "action": "sell", "price": bid}]
-    cv = bt.CONTRACT_VALUE[u]
-    if credit <= 0 or width <= credit - fee1:
-        p["problems"].append("No usable credit at live prices.")
-        return p
-    loss1 = (width - credit + fee1) * cv
-    budget = _capital(s) * float(s["risk_pct"]) / 100
-    if s["max_loss_usd"]:
-        budget = min(budget, float(s["max_loss_usd"]))
-    lots = int(max(0, min(_lots_cap(s), int(budget / loss1))) * size)   # IV sizing after every cap
-    if lots < 1:
-        p["problems"].append("The capital is too small for one contract"
-                             + (f" at {size:g}x size." if size < 1 else "."))
-    for l in legs:
-        l["contracts"] = lots
-    p.update(lots=lots, credit=credit, width=width, entry_fees=fee1 * cv * lots, max_loss_usd=loss1 * lots,
-             max_profit_usd=(credit - fee1) * cv * lots,
-             take_profit_usd=float(s["tp"]) * credit * cv * lots if s["tp"] else None,
-             stop_loss_usd=float(s["sl"]) * credit * cv * lots if s["sl"] else None,
-             adjust_at=_adjust_levels(s, legs, got["em"]), legs=legs)
-    return p
-
-
 def _adjust_levels(s, legs, em):
     """{side: price at which that side is closed} for the adjustment, or None."""
     if s["adjust"] != "close":
@@ -474,69 +317,12 @@ def _adjust_levels(s, legs, em):
     return {"call": sh["call"] - trig, "put": sh["put"] + trig}
 
 
-# ---------------------------------------------------------------- entry
-def _insert(u, day, status, p, s, note=None):
-    with db.begin() as conn:
-        r = conn.execute(insert(ic_trades).values(
-            underlying=u, trade_day=day, entry_hour=int(s["entry_hour_utc"]), structure=s["structure"], mode="paper",
-            status=status, expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
-            lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
-            legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
-            max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), adjustments=0, note=note,
-            opened_at=db.now_utc(), closed_at=None if status == "open" else db.now_utc()))
-        return r.inserted_primary_key[0]
-
-
-def _enter(u, now, s):
-    start = entry_start(s, now)
-    if not start <= now < start + timedelta(minutes=WINDOW_MIN):
-        return
-    day = expiry_for(start).strftime("%Y-%m-%d")
-    with db.begin() as conn:
-        if conn.execute(select(ic_trades.c.id).where(ic_trades.c.underlying == u, ic_trades.c.trade_day == day)).first():
-            return
-    pz = pause_now(s, start.strftime("%Y-%m-%d"))
-    if pz and pz.get("computing"):
-        if now < start + timedelta(minutes=RETRY_MIN):
-            return                    # still being worked out: try again on the next pass
-        pz = None                     # not ready in time: trade as normal
-    if pz and pz.get("paused"):
-        tid = _insert(u, day, "skipped", {"expiry": expiry_for(start).isoformat()}, s, pz["message"])
-        rm.log_decision(u, "IRON_CONDOR_SKIP", f"Iron condor {u} #{tid} skipped: {pz['message']}", None,
-                        strategy="iron_condor")
-        return
-    ivh = iv_history_now(s, expiry_for(start), now)
-    if ivh and ivh.get("computing") and now < start + timedelta(minutes=RETRY_MIN):
-        return                        # IV rank still being worked out: try again on the next pass
-    try:
-        p = plan(u, now, s)
-    except Exception as e:     # missing quote, network: try again on the next pass, then give up for today
-        if now < start + timedelta(minutes=RETRY_MIN):
-            return
-        p = {"problems": [f"No usable prices: {e}"], "expiry": expiry_for(start).isoformat()}
-    if p["problems"]:
-        note = " ".join(p["problems"])
-        if p.get("iv_rv") is not None and "recent move" not in note:
-            note += f" Options {p['iv_rv']:.2f}x the recent move."
-        tid = _insert(u, day, "skipped", {k: p.get(k) for k in ("expiry", "spot", "expected_move")}, s, note)
-        rm.log_decision(u, "IRON_CONDOR_SKIP", f"Iron condor {u} #{tid} skipped: {note}", None, strategy="iron_condor")
-        return
-    tid = _insert(u, day, "open", p, s, p.get("size_note"))
-    _checked[tid] = int(now.timestamp()) // bt.BAR      # first check on the next candle
-    legs = ", ".join(f"{l['action']} {l['strike']:g}{'C' if l['leg'].endswith('call') else 'P'} @ {l['price']:,.2f}"
-                     for l in p["legs"])
-    rm.log_decision(u, "IRON_CONDOR_OPEN",
-                    f"{STRUCTURES[s['structure']]} {u} #{tid} (paper): {legs}; {p['lots']} contracts, "
-                    f"max loss {p['max_loss_usd']:.2f} USD"
-                    + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else "")
-                    + (f"; {p['size_note']}" if p.get("size_note") else ""),
-                    {"trade_id": tid, "iv_rv": p.get("iv_rv"), "iv_atm": p.get("iv_atm"), "iv_rank": p.get("iv_rank"),
-                     "iv_rv24": p.get("iv_rv24"), "size": p.get("size")}, strategy="iron_condor")
-
-
-# ---------------------------------------------------------------- exit
 def _utc(d):
     return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
+
+
+def _open_legs(t):
+    return [l for l in t.legs if "exit_price" not in l]
 
 
 def _exit_prices(t, names):
@@ -551,10 +337,6 @@ def _exit_prices(t, names):
             raise ValueError("No seller for a sold option right now - try again in a minute.")
         out[l["leg"]] = x or 0.0
     return out
-
-
-def _open_legs(t):
-    return [l for l in t.legs if "exit_price" not in l]
 
 
 def _book(t, prices, spot):
@@ -573,33 +355,6 @@ def _book(t, prices, spot):
         else:
             pnl += sgn * l["price"] * cv * lots
     return legs, pnl - fees, fees
-
-
-def _adjust(t, side, spot):
-    names = {f"short_{side}", f"long_{side}"}
-    legs, pnl, fees = _book(t, _exit_prices(t, names), spot)
-    sh = next(l for l in t.legs if l["leg"] == f"short_{side}")
-    note = ((t.note + " ") if t.note else "") + (
-        f"{side.capitalize()} side bought back at {t.underlying} {spot:,.2f} (short strike {sh['strike']:g}).")
-    with db.begin() as conn:
-        n = conn.execute(update(ic_trades).where(ic_trades.c.id == t.id, ic_trades.c.status == "open").values(
-            legs=legs, fees_usd=fees, adjustments=(t.adjustments or 0) + 1, note=note)).rowcount
-    if n:
-        rm.log_decision(t.underlying, "IRON_CONDOR_ADJUST", f"Iron condor {t.underlying} #{t.id}: {note}",
-                        {"trade_id": t.id, "side": side}, strategy="iron_condor")
-
-
-def _finish(t, status, spot, prices, why):
-    legs, pnl, fees = _book(t, prices, spot)
-    note = ((t.note + " ") if t.note else "") + why
-    with db.begin() as conn:
-        n = conn.execute(update(ic_trades).where(ic_trades.c.id == t.id, ic_trades.c.status == "open").values(
-            status=status, legs=legs, pnl_usd=pnl, fees_usd=fees, note=note, closed_at=db.now_utc())).rowcount
-    _checked.pop(t.id, None)
-    if n:
-        rm.log_decision(t.underlying, "IRON_CONDOR_DONE", f"Iron condor {t.underlying} #{t.id} {status}: P&L {pnl:.2f} USD",
-                        {"trade_id": t.id, "pnl": pnl}, strategy="iron_condor")
-    return pnl
 
 
 def delta_settlement(symbol):
@@ -671,206 +426,17 @@ def settle_legs(t, now):
     return px, {l["leg"]: _intrinsic(l, px) for l in legs}, "index"
 
 
-def _manage(t, now, s):
-    """Settle an expired trade, or check take profit, stop and adjustment of a running one."""
-    u, exp = t.underlying, _utc(t.expiry)
-    if now >= exp:
-        if now < exp + timedelta(minutes=SETTLE_DELAY_MIN):
-            return
-        px, vals, src = settle_legs(t, now)
-        if src == "Delta":
-            why = (f"{u} settled at {px:,.2f} (Delta's settlement)." if px is not None
-                   else f"{u} settled: every open option expired worthless (Delta's settlement).")
-        else:
-            why = (f"{u} settled at {px:,.2f} (Delta's settlement not published after {SETTLE_WAIT_MIN} minutes: "
-                   f"the 30-minute average of its index).")
-        _finish(t, "expired", px if px is not None else t.spot, vals, why)
-        return
-    bar = int(now.timestamp()) // bt.BAR
-    if _checked.get(t.id) == bar:
-        return
-    q = om.tickers(u)
-    marks = {l["symbol"]: (q.get(l["symbol"]) or {}).get("mark") for l in _open_legs(t)}
-    if any(m is None for m in marks.values()):
-        return                        # tried again on the next pass
-    spot = om.spot(u)
-    pnl = pnl_now(t, marks, spot)
-    tp, sl = float(s["tp"] or 0), float(s["sl"] or 0)
-    open_names = {l["leg"] for l in _open_legs(t)}
-    if tp and pnl >= tp * t.credit:
-        _finish(t, "take_profit", spot, _exit_prices(t, open_names), f"Take profit: the profit reached {tp:.0%} of the credit.")
-    elif sl and pnl <= -sl * t.credit:
-        _finish(t, "stop_loss", spot, _exit_prices(t, open_names), f"Stop-loss: the loss reached {sl:g} x the credit.")
-    elif s["adjust"] == "close" and (exp - now).total_seconds() > LAST_HOUR:
-        side = tested_side(t.structure or "ic", t.legs, spot, t.expected_move, float(s["trigger"]))
-        if side:
-            _adjust(t, side, spot)
-    _checked[t.id] = bar
+def _capital(s):
+    import daily_premium as dp
+    eq = dp.account_equity("paper")[0] or 0
+    return eq * float(s["capital_pct"]) / 100
 
 
-def close_trade(tid, why="Closed by hand."):
-    """Close an open paper trade at the live bid/ask."""
-    with db.begin() as conn:
-        t = conn.execute(select(ic_trades).where(ic_trades.c.id == tid)).first()
-    if t is None:
-        raise LookupError(f"Iron condor trade #{tid} not found")
-    if t.status != "open":
-        raise ValueError(f"Trade #{tid} is {t.status}")
-    if datetime.now(timezone.utc) >= _utc(t.expiry):
-        raise ValueError("The options have expired; the trade settles by itself within a few minutes.")
-    pnl = _finish(t, "closed", om.spot(t.underlying) or t.spot, _exit_prices(t, {l["leg"] for l in _open_legs(t)}), why)
-    return {"ok": True, "message": f"Iron condor {t.underlying} #{tid} closed (paper): P&L {pnl:.2f} USD"}
+def _lots_cap(s):
+    return min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
 
 
-# ---------------------------------------------------------------- losing-streak pause
-_pause = {"key": None, "state": None, "running": False, "error_at": 0.0}
 _data_lock = threading.Lock()      # the pause and the IV history read the same cached days: one at a time
-
-
-def _pause_key(s, day):
-    rules = {k: s.get(k) for k in DEFAULTS if k not in ("enabled", "pause_days", "capital_pct", "max_lots") + IV_KEYS}
-    return day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
-
-
-def _compute_pause(s, day, key):
-    import iron_condor_bt as ib
-    try:
-        n = int(s["pause_days"])
-        d = datetime.strptime(day, "%Y-%m-%d")
-        frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-        to = (d - timedelta(days=1)).strftime("%Y-%m-%d")
-        with _data_lock:          # the trades the backtest's pause measures (also its 40-day warm-up)
-            trades = ib.collect_trades(frm, to, {**s, "pause_days": None, "iv_rank_below": None})
-        paused, gap = bt.pause_check(trades, n, day)
-        if gap is None:
-            msg = f"Not enough settled days yet for the {n}-day pause - trading."
-        elif paused:
-            msg = (f"Paused (losing streak): the strategy's running result is {-gap:.2f} R below its {n}-day "
-                   f"average (R = one trade's max loss). Skipped days still count; trading resumes once they recover.")
-        else:
-            msg = f"Not paused: the strategy's running result is {gap:.2f} R above its {n}-day average."
-        _pause["state"] = {"day": day, "paused": bool(paused), "gap_r": None if gap is None else round(gap, 3),
-                           "days": n, "trades": len(trades), "message": msg, "key": key,
-                           "worked_out_at": datetime.now(timezone.utc).isoformat()}
-        rm.log_decision("BTC/ETH", "IRON_CONDOR_PAUSE", f"Iron condor {day}: {msg}", {"gap_r": gap, "days": n},
-                        strategy="iron_condor")
-    except Exception as e:
-        _pause["error_at"] = time.time()
-        _pause["state"] = {"day": day, "paused": False, "error": str(e), "key": key,
-                           "message": f"Could not work out the losing-streak pause ({e}) - trading as normal, retrying."}
-        app_logger.log_error("iron_condor", f"Iron condor pause check failed: {e}", {"traceback": traceback.format_exc()})
-    finally:
-        _pause["running"] = False
-
-
-def pause_now(s, day, start=True):
-    """The losing-streak pause for entries on `day` (UTC 'YYYY-MM-DD'): None = rule off, {"computing": True}
-    = being worked out (in a background thread), else {"paused": bool, "message": ...}. start=False only reads."""
-    if not s.get("pause_days"):
-        return None
-    key = _pause_key(s, day)
-    st = _pause["state"]
-    if st is not None and st.get("key") == key and not (st.get("error") and time.time() - _pause["error_at"] > 600):
-        return {k: v for k, v in st.items() if k != "key"}
-    if start and not _pause["running"]:
-        _pause["running"] = True
-        threading.Thread(target=_compute_pause, args=(dict(s), day, key), daemon=True, name="ic-pause").start()
-    return {"computing": True, "day": day, "message": "Working out the losing-streak pause..."}
-
-
-_ivh = {"key": None, "hist": None, "running": False, "error": None, "error_at": 0.0}
-
-
-def _compute_iv_history(exp_day, hour, key):
-    import iron_condor_bt as ib
-    try:
-        d = datetime.strptime(exp_day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        jobs = [(u, d - timedelta(days=i)) for u in COINS for i in range(1, IV_RANK_DAYS + 1)]
-
-        def one(job):
-            try:
-                return job[0], ib.entry_iv(job[0], job[1], hour), None
-            except Exception as e:
-                return job[0], None, e
-        with _data_lock, ThreadPoolExecutor(4) as ex:
-            got = list(ex.map(one, jobs))
-        hist = {u: [iv for v, iv, _ in got if v == u and iv] for u in COINS}
-        errors = [e for _, _, e in got if e is not None]
-        msg = "IV rank: " + ", ".join(f"{u} {len(hist[u])} of the last {IV_RANK_DAYS} days" for u in COINS) + "."
-        _ivh.update(key=key, hist=hist, message=msg, error=str(errors[0]) if errors else None,
-                    error_at=time.time() if errors else 0.0)
-        if errors:
-            app_logger.log_error("iron_condor", f"Iron condor IV history: {len(errors)} days failed ({errors[0]})", None)
-    except Exception as e:
-        _ivh.update(key=key, hist=None, message=f"IV rank not available ({e}) - retrying.", error=str(e),
-                    error_at=time.time())
-        app_logger.log_error("iron_condor", f"Iron condor IV history failed: {e}", {"traceback": traceback.format_exc()})
-    finally:
-        _ivh["running"] = False
-
-
-def iv_history_now(s, exp, now=None, start=True):
-    """The entry IVs of the IV_RANK_DAYS expiry days before `exp` (the trade's expiry datetime) for the IV
-    rank: {"hist": {coin: [iv, ...]}, "message"}; {"computing": True, "message"} while a background thread
-    reads them from Delta's history (only settled days: the cache keeps whatever it fetched); None when the
-    IV-rank rule is off. start=False only reads."""
-    if not s.get("iv_rank_below"):
-        return None
-    now = now or datetime.now(timezone.utc)
-    ready_at = exp - timedelta(days=1) + timedelta(minutes=SETTLE_DELAY_MIN)    # the last of those days settled
-    if now < ready_at:
-        return {"computing": True, "message": f"IV rank: worked out from {ready_at:%d %b %H:%M} UTC."}
-    key = f"{exp:%Y-%m-%d}|{int(s['entry_hour_utc'])}"
-    if _ivh["key"] == key and _ivh["hist"] is not None and not (_ivh["error"] and time.time() - _ivh["error_at"] > 600):
-        return {"hist": _ivh["hist"], "message": _ivh.get("message")}
-    if start and not _ivh["running"]:
-        _ivh["running"] = True
-        threading.Thread(target=_compute_iv_history, args=(exp.strftime("%Y-%m-%d"), int(s["entry_hour_utc"]), key),
-                         daemon=True, name="ic-iv-history").start()
-    return {"computing": True, "message": f"IV rank: reading the last {IV_RANK_DAYS} days of option prices..."}
-
-
-# ---------------------------------------------------------------- loop / view
-def run_pass(now=None):
-    now = now or datetime.now(timezone.utc)
-    s = get_settings()
-    if s["enabled"] and s.get("pause_days"):
-        try:                                                    # worked out ahead of the entry
-            pause_now(s, next_entry(s, now).strftime("%Y-%m-%d"))
-        except Exception as e:
-            app_logger.log_error("iron_condor", f"Iron condor pause: {e}", {"traceback": traceback.format_exc()})
-    if s["enabled"] and s.get("iv_rank_below"):
-        try:                                                    # also ahead of the entry
-            iv_history_now(s, expiry_for(next_entry(s, now)), now)
-        except Exception as e:
-            app_logger.log_error("iron_condor", f"Iron condor IV history: {e}", {"traceback": traceback.format_exc()})
-    with db.begin() as conn:
-        rows = conn.execute(select(ic_trades).where(ic_trades.c.status == "open")).all()
-    jobs = [(_manage, t, t.underlying) for t in rows]           # also when switched off: an open trade must still finish
-    jobs += [(_enter, u, u) for u in s["coins"]] if s["enabled"] else []
-    for fn, x, u in jobs:                                       # one coin's error must not stop the other
-        try:
-            fn(x, now, s)
-        except NotReady:
-            pass
-        except Exception as e:
-            app_logger.log_error("iron_condor", f"Iron condor {u}: {e}", {"step": fn.__name__,
-                                                                         "traceback": traceback.format_exc()})
-
-
-def monitor_pass(prices_for=None):
-    """Called from the price-monitor loop (api.py adds it to price_triggers.EXTRA_PASSES)."""
-    if time.time() - _last["at"] < CHECK_SECONDS or not _lock.acquire(blocking=False):
-        return
-    try:
-        _last["at"] = time.time()
-        run_pass()
-        _last.update(error=None, checked_at=db.iso(db.now_utc()))
-    except Exception as e:
-        _last["error"] = str(e)
-        app_logger.log_error("iron_condor", f"Iron condor pass failed: {e}", {"traceback": traceback.format_exc()})
-    finally:
-        _lock.release()
 
 
 def trade_view(r):
@@ -880,26 +446,558 @@ def trade_view(r):
     return d
 
 
-def status():
-    s = get_settings()
-    with db.begin() as conn:
-        rows = conn.execute(select(ic_trades).where(ic_trades.c.status.in_(DONE + ("open",)))).all()
-    pnls = [r.pnl_usd or 0 for r in rows if r.status in DONE]
-    wins = sum(1 for x in pnls if x > 0)
-    cv = bt.CONTRACT_VALUE
-    opens = []
-    for r in rows:
-        if r.status != "open":
-            continue
-        d = trade_view(r)
-        d.update(take_profit_usd=float(s["tp"]) * r.credit * cv[r.underlying] * r.lots if s["tp"] else None,
-                 stop_loss_usd=float(s["sl"]) * r.credit * cv[r.underlying] * r.lots if s["sl"] else None,
-                 adjust_at=_adjust_levels({**s, "structure": r.structure or "ic"}, r.legs, r.expected_move)
-                 if r.adjustments == 0 else None)
-        opens.append(d)
-    return {"settings": s, "defaults": DEFAULTS, "mode": "paper", "coins": list(COINS),
-            "next_entry": next_entry(s).isoformat(), "last_check": _last.get("checked_at"),
-            "pause": pause_now(s, next_entry(s).strftime("%Y-%m-%d"), start=False),
-            "last_error": _last.get("error"), "open_trades": opens,
-            "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
-                      "win_rate": round(100 * wins / len(pnls), 1) if pnls else None}}
+def _hhmm_ist(h):
+    m = (int(h) * 60 + 330) % 1440
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def _entry_hours_text(hours, expiry_hour):
+    """'05:30-15:30 IST (same-day option) or 18:30-22:30 IST (next day's)' from the allowed UTC hours."""
+    def runs(hs):
+        out = []
+        for h in hs:
+            if out and h == out[-1][1] + 1:
+                out[-1][1] = h
+            else:
+                out.append([h, h])
+        return " / ".join(_hhmm_ist(a) if a == b else f"{_hhmm_ist(a)}-{_hhmm_ist(b)}" for a, b in out)
+    same = [h for h in hours if h < expiry_hour]
+    nxt = [h for h in hours if h > expiry_hour]
+    parts = ([f"{runs(same)} IST (same-day option)"] if same else []) + ([f"{runs(nxt)} IST (next day's)"] if nxt else [])
+    return " or ".join(parts)
+
+
+# ---------------------------------------------------------------- one section
+def entry_start(s, now):
+    """Today's entry time: the entry hour + ENTRY_DELAY (hh:05)."""
+    return now.replace(hour=int(s["entry_hour_utc"]), minute=0, second=0, microsecond=0) + timedelta(seconds=ENTRY_DELAY)
+
+
+class CondorSection:
+    """One paper condor section: its coins (one daily option expiry hour for all of them), tested defaults,
+    tables and running state. The rules are the functions above, shared by every section."""
+
+    def __init__(self, key, title, coins, expiry_hour, entry_hours, defaults, limits, keep_on_upgrade,
+                 settings_table, trades_table, own_lots_cap=False):
+        self.key = key                          # strategy name in the decision log, app-log source
+        self.act = key.upper()                  # decision actions: <KEY>_OPEN, _SKIP, _DONE, ...
+        self.title = title                      # "Iron condor" - in messages
+        self.coins = tuple(coins)
+        self.label = "/".join(self.coins)       # decision-log symbol of section-wide rows (settings, pause)
+        self.expiry_hour = int(expiry_hour)     # UTC hour the daily option settles
+        self.entry_hours = tuple(entry_hours)   # allowed UTC entry hours
+        self.entry_hours_text = _entry_hours_text(self.entry_hours, self.expiry_hour)
+        self.defaults = dict(defaults)          # with rules_version
+        self.rules_version = int(self.defaults["rules_version"])
+        self.limits = dict(limits)
+        self.keep_on_upgrade = tuple(keep_on_upgrade)
+        self.settings_t, self.trades_t = settings_table, trades_table
+        self.own_lots_cap = bool(own_lots_cap)  # True: only max_lots caps the contracts (see lots_cap)
+        self._checked = {}            # {trade id: 5-minute candle of the last check}
+        self._lock = threading.Lock()
+        self._last = {"at": 0.0, "error": None, "checked_at": None}
+        self._pause = {"key": None, "state": None, "running": False, "error_at": 0.0}
+        self._ivh = {"key": None, "hist": None, "running": False, "error": None, "error_at": 0.0}
+
+    def lots_cap(self, s):
+        """Max contracts per leg, live and in the backtest: max_lots and the Risk management
+        max_option_contracts - or only max_lots when the section has its own cap (Gold: one contract
+        is 0.001 oz, so a cap sized for BTC/ETH contracts would cut every trade to ~$0.40 of risk)."""
+        return int(s["max_lots"]) if self.own_lots_cap else _lots_cap(s)
+
+    def _log(self, symbol, what, msg, details=None):
+        rm.log_decision(symbol, f"{self.act}_{what}", msg, details, strategy=self.key)
+
+    # ------------------------------------------------------------ settings
+    def _load(self):
+        st = self.settings_t
+        with db.begin() as conn:
+            row = conn.execute(select(st.c.settings).where(st.c.id == 1)).first()
+        d = row.settings if row and isinstance(row.settings, dict) else {}
+        if row is not None and int(d.get("rules_version") or 1) < self.rules_version:
+            d = {k: d[k] for k in self.keep_on_upgrade if k in d}   # older rules: the new tested defaults apply
+        return {k: d.get(k, v) for k, v in self.defaults.items()}, row is not None
+
+    def get_settings(self):
+        return self._load()[0]
+
+    def clean_settings(self, updates, base):
+        """base + the valid updates; ValueError on a bad value. Shared with the backtest."""
+        s = dict(base)
+        for k, v in (updates or {}).items():
+            if k not in self.defaults or k == "rules_version":
+                continue
+            if k in OPTIONAL and v in (None, "", 0):
+                s[k] = None
+                continue
+            if v is None:
+                continue
+            if k in self.limits:
+                lo, hi = self.limits[k]
+                v = float(v)
+                if not lo <= v <= hi:
+                    raise ValueError(f"{k} must be between {lo:g} and {hi:g}.")
+                v = int(v) if k in ("max_lots", "pause_days", "quiet_hours") else v
+            elif k == "max_loss_usd":
+                v = float(v)
+                if v < 10:
+                    raise ValueError("Max loss per trade must be at least $10 (or empty for no limit).")
+            elif k == "entry_hour_utc":
+                v = int(v)
+                if v not in self.entry_hours:
+                    raise ValueError(f"Entry time must be {self.entry_hours_text}.")
+            elif k == "structure":
+                if v not in STRUCTURES:
+                    raise ValueError("Structure must be ic (iron condor) or fly (iron butterfly).")
+            elif k == "adjust":
+                if v not in ("none", "close"):
+                    raise ValueError("Adjustment must be none or close.")
+            elif k == "coins":
+                v = [u for u in self.coins if u in v]
+                if not v:
+                    raise ValueError(f"Choose at least one of {', '.join(self.coins)}.")
+            elif k in WEEKDAY_LISTS:
+                try:
+                    v = sorted({int(x) for x in v})
+                except (TypeError, ValueError):
+                    raise ValueError(f"{WEEKDAY_LISTS[k]} must be a list of weekdays, 0 = Monday ... 6 = Sunday.")
+                if any(not 0 <= x <= 6 for x in v):
+                    raise ValueError(f"{WEEKDAY_LISTS[k]} must be weekdays 0 (Monday) to 6 (Sunday).")
+            elif k == "enabled":
+                v = bool(v)
+            s[k] = v
+        if s.get("min_iv_rv") and s.get("max_iv_rv") and float(s["min_iv_rv"]) >= float(s["max_iv_rv"]):
+            raise ValueError("The 'options cheap' level must be below the 'options expensive' level.")
+        return s
+
+    def save_settings(self, updates):
+        cur, exists = self._load()
+        s = self.clean_settings(updates, cur)
+        st = self.settings_t
+        with db.begin() as conn:
+            if exists:
+                conn.execute(update(st).where(st.c.id == 1).values(settings=s, updated_at=db.now_utc()))
+            else:
+                conn.execute(insert(st).values(id=1, settings=s, updated_at=db.now_utc()))
+        changed = {k: s[k] for k in s if s[k] != cur.get(k)}
+        if changed:
+            self._log(self.label, "SETTINGS", f"{self.title} settings changed: {changed}", changed)
+        return s
+
+    def reset_settings(self):
+        """Back to the tested defaults; On/Off is kept."""
+        return self.save_settings({**self.defaults, "enabled": self.get_settings()["enabled"]})
+
+    # ------------------------------------------------------------ the plan
+    def expiry_for(self, entry):
+        """The option an entry at this time trades: the same day's, or the next day's after that day's expiry."""
+        exp = entry.replace(hour=self.expiry_hour, minute=0, second=0, microsecond=0)
+        return exp if entry.hour < self.expiry_hour else exp + timedelta(days=1)
+
+    def next_entry(self, s=None, now=None):
+        s = s or self.get_settings()
+        now = now or datetime.now(timezone.utc)
+        t = entry_start(s, now)
+        return t if now < t + timedelta(minutes=WINDOW_MIN) else t + timedelta(days=1)
+
+    def plan(self, u, now=None, s=None):
+        """The next (or current) trade at live prices. Places nothing."""
+        if u not in self.coins:
+            raise ValueError(f"Coin must be one of {', '.join(self.coins)}.")
+        s = s or self.get_settings()
+        now = now or datetime.now(timezone.utc)
+        entry = self.next_entry(s, now)
+        exp = self.expiry_for(entry)
+        p = {"underlying": u, "structure": s["structure"], "entry_time": entry.isoformat(),
+             "trade_day": exp.strftime("%Y-%m-%d"), "expiry": exp.isoformat(), "estimate": now < entry,
+             "problems": [], "legs": []}
+        why = weekday_skip(s, exp.date())
+        if why:
+            p["problems"].append(why)
+            return p
+        iso = next((e["expiry"] for e in om.expiries(u)
+                    if datetime.fromisoformat(e["expiry"].replace("Z", "+00:00")) == exp), None)
+        if iso is None:
+            p["problems"].append(f"The {exp:%d %b} {u} options are not listed yet.")
+            return p
+        # the price: the perp's close of the entry hour's first 5-minute candle (the backtest's entry price);
+        # an estimate before the entry uses the last closed candle
+        te = int(entry.timestamp()) - ENTRY_DELAY if now >= entry else (int(now.timestamp()) // bt.BAR - 1) * bt.BAR
+        rows = perp_closes(u, te, s.get("quiet_hours"))
+        spot = rows.get(te)
+        if spot is None:
+            if not p["estimate"]:
+                raise NotReady("The entry candle's price is not available yet.")
+            spot = rows[max(rows)] if rows else om.spot(u)
+        hours = (exp.timestamp() - te - bt.BAR) / 3600      # from the candle's close, as in the backtest
+        ch = om.chain(u, iso)
+        book = {t: {r["strike"]: r[t] for r in ch["rows"] if r[t] and r[t].get("mark")} for t in ("call", "put")}
+        got, why = pick(u, s, spot, *({k: q["mark"] for k, q in book[t].items()} for t in ("call", "put")))
+        p["spot"] = spot
+        if got is None:
+            p["problems"].append(why)
+            return p
+        p.update(expected_move=got["em"], atm=got["atm"])
+        m = market_now(rows, te, spot, got["em"], hours, s.get("quiet_hours"))
+        p.update(iv_rv=m["iv_rv"], pre_move=m["pre_move"], quiet_range=m["quiet_range"])
+        iv = atm_iv(spot, got["atm"], hours, book["call"][got["atm"]]["mark"], book["put"][got["atm"]]["mark"])
+        ivh = self.iv_history_now(s, exp, now)
+        rank = iv_rank(iv, ivh["hist"].get(u) or []) if ivh and ivh.get("hist") else None
+        iv_rv24 = iv / m["rv24"] if iv and m.get("rv24") else None
+        size, size_note = iv_size_rule(s, rank, iv_rv24)
+        p.update(iv_atm=iv, iv_rank=rank, iv_rv24=iv_rv24, size=size, size_note=size_note,
+                 iv_rank_note=ivh.get("message") if ivh and not ivh.get("hist") else None)
+        why = market_filters(s, m, exp.date())
+        if why:
+            p["problems"].append(why)          # the legs are still filled in, to show what the trade would be
+        legs, credit, fee1, width = [], 0.0, 0.0, 0.0
+        for typ, k1, k2 in got["sides"]:
+            bid, ask = book[typ][k1].get("bid"), book[typ][k2].get("ask")
+            if not bid or not ask:
+                raise NotReady("No live bid/ask for one of the strikes.")
+            credit += bid - ask
+            fee1 += bt.fee(spot, bid) + bt.fee(spot, ask)
+            width = max(width, abs(k2 - k1))
+            legs += [{"leg": f"long_{typ}", "symbol": book[typ][k2]["symbol"], "strike": k2, "action": "buy", "price": ask},
+                     {"leg": f"short_{typ}", "symbol": book[typ][k1]["symbol"], "strike": k1, "action": "sell", "price": bid}]
+        cv = bt.CONTRACT_VALUE[u]
+        if credit <= 0 or width <= credit - fee1:
+            p["problems"].append("No usable credit at live prices.")
+            return p
+        loss1 = (width - credit + fee1) * cv
+        budget = _capital(s) * float(s["risk_pct"]) / 100
+        if s["max_loss_usd"]:
+            budget = min(budget, float(s["max_loss_usd"]))
+        lots = int(max(0, min(self.lots_cap(s), int(budget / loss1))) * size)   # IV sizing after every cap
+        if lots < 1:
+            p["problems"].append("The capital is too small for one contract"
+                                 + (f" at {size:g}x size." if size < 1 else "."))
+        for l in legs:
+            l["contracts"] = lots
+        p.update(lots=lots, credit=credit, width=width, entry_fees=fee1 * cv * lots, max_loss_usd=loss1 * lots,
+                 max_profit_usd=(credit - fee1) * cv * lots,
+                 take_profit_usd=float(s["tp"]) * credit * cv * lots if s["tp"] else None,
+                 stop_loss_usd=float(s["sl"]) * credit * cv * lots if s["sl"] else None,
+                 adjust_at=_adjust_levels(s, legs, got["em"]), legs=legs)
+        return p
+
+    # ------------------------------------------------------------ entry
+    def _insert(self, u, day, status, p, s, note=None):
+        with db.begin() as conn:
+            r = conn.execute(insert(self.trades_t).values(
+                underlying=u, trade_day=day, entry_hour=int(s["entry_hour_utc"]), structure=s["structure"],
+                mode="paper", status=status, expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
+                lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
+                legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
+                max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), adjustments=0, note=note,
+                opened_at=db.now_utc(), closed_at=None if status == "open" else db.now_utc()))
+            return r.inserted_primary_key[0]
+
+    def _skip(self, u, day, p, s, note):
+        tid = self._insert(u, day, "skipped", p, s, note)
+        self._log(u, "SKIP", f"{self.title} {u} #{tid} skipped: {note}")
+
+    def _enter(self, u, now, s):
+        start = entry_start(s, now)
+        if not start <= now < start + timedelta(minutes=WINDOW_MIN):
+            return
+        exp = self.expiry_for(start)
+        day = exp.strftime("%Y-%m-%d")
+        T = self.trades_t
+        with db.begin() as conn:
+            if conn.execute(select(T.c.id).where(T.c.underlying == u, T.c.trade_day == day)).first():
+                return
+        why = weekday_skip(s, exp.date())
+        if why:
+            self._skip(u, day, {"expiry": exp.isoformat()}, s, why)
+            return
+        pz = self.pause_now(s, start.strftime("%Y-%m-%d"))
+        if pz and pz.get("computing"):
+            if now < start + timedelta(minutes=RETRY_MIN):
+                return                    # still being worked out: try again on the next pass
+            pz = None                     # not ready in time: trade as normal
+        if pz and pz.get("paused"):
+            self._skip(u, day, {"expiry": exp.isoformat()}, s, pz["message"])
+            return
+        ivh = self.iv_history_now(s, exp, now)
+        if ivh and ivh.get("computing") and now < start + timedelta(minutes=RETRY_MIN):
+            return                        # IV rank still being worked out: try again on the next pass
+        try:
+            p = self.plan(u, now, s)
+        except Exception as e:     # missing quote, network: try again on the next pass, then give up for today
+            if now < start + timedelta(minutes=RETRY_MIN):
+                return
+            p = {"problems": [f"No usable prices: {e}"], "expiry": exp.isoformat()}
+        if p["problems"]:
+            note = " ".join(p["problems"])
+            if p.get("iv_rv") is not None and "recent move" not in note:
+                note += f" Options {p['iv_rv']:.2f}x the recent move."
+            self._skip(u, day, {k: p.get(k) for k in ("expiry", "spot", "expected_move")}, s, note)
+            return
+        tid = self._insert(u, day, "open", p, s, p.get("size_note"))
+        self._checked[tid] = int(now.timestamp()) // bt.BAR      # first check on the next candle
+        legs = ", ".join(f"{l['action']} {l['strike']:g}{'C' if l['leg'].endswith('call') else 'P'} @ {l['price']:,.2f}"
+                         for l in p["legs"])
+        self._log(u, "OPEN", f"{STRUCTURES[s['structure']]} {u} #{tid} (paper): {legs}; {p['lots']} contracts, "
+                             f"max loss {p['max_loss_usd']:.2f} USD"
+                  + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else "")
+                  + (f"; {p['size_note']}" if p.get("size_note") else ""),
+                  {"trade_id": tid, "iv_rv": p.get("iv_rv"), "iv_atm": p.get("iv_atm"), "iv_rank": p.get("iv_rank"),
+                   "iv_rv24": p.get("iv_rv24"), "size": p.get("size")})
+
+    # ------------------------------------------------------------ exit
+    def _adjust(self, t, side, spot):
+        names = {f"short_{side}", f"long_{side}"}
+        legs, pnl, fees = _book(t, _exit_prices(t, names), spot)
+        sh = next(l for l in t.legs if l["leg"] == f"short_{side}")
+        note = ((t.note + " ") if t.note else "") + (
+            f"{side.capitalize()} side bought back at {t.underlying} {spot:,.2f} (short strike {sh['strike']:g}).")
+        T = self.trades_t
+        with db.begin() as conn:
+            n = conn.execute(update(T).where(T.c.id == t.id, T.c.status == "open").values(
+                legs=legs, fees_usd=fees, adjustments=(t.adjustments or 0) + 1, note=note)).rowcount
+        if n:
+            self._log(t.underlying, "ADJUST", f"{self.title} {t.underlying} #{t.id}: {note}",
+                      {"trade_id": t.id, "side": side})
+
+    def _finish(self, t, status, spot, prices, why):
+        legs, pnl, fees = _book(t, prices, spot)
+        note = ((t.note + " ") if t.note else "") + why
+        T = self.trades_t
+        with db.begin() as conn:
+            n = conn.execute(update(T).where(T.c.id == t.id, T.c.status == "open").values(
+                status=status, legs=legs, pnl_usd=pnl, fees_usd=fees, note=note, closed_at=db.now_utc())).rowcount
+        self._checked.pop(t.id, None)
+        if n:
+            self._log(t.underlying, "DONE", f"{self.title} {t.underlying} #{t.id} {status}: P&L {pnl:.2f} USD",
+                      {"trade_id": t.id, "pnl": pnl})
+        return pnl
+
+    def _manage(self, t, now, s):
+        """Settle an expired trade, or check take profit, stop and adjustment of a running one."""
+        u, exp = t.underlying, _utc(t.expiry)
+        if now >= exp:
+            if now < exp + timedelta(minutes=SETTLE_DELAY_MIN):
+                return
+            px, vals, src = settle_legs(t, now)
+            if src == "Delta":
+                why = (f"{u} settled at {px:,.2f} (Delta's settlement)." if px is not None
+                       else f"{u} settled: every open option expired worthless (Delta's settlement).")
+            else:
+                why = (f"{u} settled at {px:,.2f} (Delta's settlement not published after {SETTLE_WAIT_MIN} minutes: "
+                       f"the 30-minute average of its index).")
+            self._finish(t, "expired", px if px is not None else t.spot, vals, why)
+            return
+        bar = int(now.timestamp()) // bt.BAR
+        if self._checked.get(t.id) == bar:
+            return
+        q = om.tickers(u)
+        marks = {l["symbol"]: (q.get(l["symbol"]) or {}).get("mark") for l in _open_legs(t)}
+        if any(m is None for m in marks.values()):
+            return                        # tried again on the next pass
+        spot = om.spot(u)
+        pnl = pnl_now(t, marks, spot)
+        tp, sl = float(s["tp"] or 0), float(s["sl"] or 0)
+        open_names = {l["leg"] for l in _open_legs(t)}
+        if tp and pnl >= tp * t.credit:
+            self._finish(t, "take_profit", spot, _exit_prices(t, open_names),
+                         f"Take profit: the profit reached {tp:.0%} of the credit.")
+        elif sl and pnl <= -sl * t.credit:
+            self._finish(t, "stop_loss", spot, _exit_prices(t, open_names), f"Stop-loss: the loss reached {sl:g} x the credit.")
+        elif s["adjust"] == "close" and (exp - now).total_seconds() > LAST_HOUR:
+            side = tested_side(t.structure or "ic", t.legs, spot, t.expected_move, float(s["trigger"]))
+            if side:
+                self._adjust(t, side, spot)
+        self._checked[t.id] = bar
+
+    def close_trade(self, tid, why="Closed by hand."):
+        """Close an open paper trade at the live bid/ask."""
+        T = self.trades_t
+        with db.begin() as conn:
+            t = conn.execute(select(T).where(T.c.id == tid)).first()
+        if t is None:
+            raise LookupError(f"{self.title} trade #{tid} not found")
+        if t.status != "open":
+            raise ValueError(f"Trade #{tid} is {t.status}")
+        if datetime.now(timezone.utc) >= _utc(t.expiry):
+            raise ValueError("The options have expired; the trade settles by itself within a few minutes.")
+        pnl = self._finish(t, "closed", om.spot(t.underlying) or t.spot,
+                           _exit_prices(t, {l["leg"] for l in _open_legs(t)}), why)
+        return {"ok": True, "message": f"{self.title} {t.underlying} #{tid} closed (paper): P&L {pnl:.2f} USD"}
+
+    # ------------------------------------------------------------ losing-streak pause
+    def _pause_key(self, s, day):
+        rules = {k: s.get(k) for k in self.defaults
+                 if k not in ("enabled", "pause_days", "capital_pct", "max_lots") + IV_KEYS}
+        return day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
+
+    def _compute_pause(self, s, day, key):
+        import iron_condor_bt as ib
+        try:
+            n = int(s["pause_days"])
+            d = datetime.strptime(day, "%Y-%m-%d")
+            frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+            to = (d - timedelta(days=1)).strftime("%Y-%m-%d")
+            # the trades the backtest's pause measures (also its 40-day warm-up); every day counts, also the
+            # no-trade weekdays (as Daily Premium's pause)
+            with _data_lock:
+                trades = ib.collect_trades(frm, to, {**s, "pause_days": None, "iv_rank_below": None}, section=self)
+            paused, gap = bt.pause_check(trades, n, day)
+            if gap is None:
+                msg = f"Not enough settled days yet for the {n}-day pause - trading."
+            elif paused:
+                msg = (f"Paused (losing streak): the strategy's running result is {-gap:.2f} R below its {n}-day "
+                       f"average (R = one trade's max loss). Skipped days still count; trading resumes once they recover.")
+            else:
+                msg = f"Not paused: the strategy's running result is {gap:.2f} R above its {n}-day average."
+            self._pause["state"] = {"day": day, "paused": bool(paused), "gap_r": None if gap is None else round(gap, 3),
+                                    "days": n, "trades": len(trades), "message": msg, "key": key,
+                                    "worked_out_at": datetime.now(timezone.utc).isoformat()}
+            self._log(self.label, "PAUSE", f"{self.title} {day}: {msg}", {"gap_r": gap, "days": n})
+        except Exception as e:
+            self._pause["error_at"] = time.time()
+            self._pause["state"] = {"day": day, "paused": False, "error": str(e), "key": key,
+                                    "message": f"Could not work out the losing-streak pause ({e}) - trading as normal, retrying."}
+            app_logger.log_error(self.key, f"{self.title} pause check failed: {e}", {"traceback": traceback.format_exc()})
+        finally:
+            self._pause["running"] = False
+
+    def pause_now(self, s, day, start=True):
+        """The losing-streak pause for entries on `day` (UTC 'YYYY-MM-DD'): None = rule off, {"computing": True}
+        = being worked out (in a background thread), else {"paused": bool, "message": ...}. start=False only reads."""
+        if not s.get("pause_days"):
+            return None
+        key = self._pause_key(s, day)
+        st = self._pause["state"]
+        if st is not None and st.get("key") == key and not (st.get("error") and time.time() - self._pause["error_at"] > 600):
+            return {k: v for k, v in st.items() if k != "key"}
+        if start and not self._pause["running"]:
+            self._pause["running"] = True
+            threading.Thread(target=self._compute_pause, args=(dict(s), day, key), daemon=True,
+                             name=f"{self.key}-pause").start()
+        return {"computing": True, "day": day, "message": "Working out the losing-streak pause..."}
+
+    # ------------------------------------------------------------ IV history (IV rank)
+    def _compute_iv_history(self, exp_day, hour, key):
+        import iron_condor_bt as ib
+        try:
+            d = datetime.strptime(exp_day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            jobs = [(u, d - timedelta(days=i)) for u in self.coins for i in range(1, IV_RANK_DAYS + 1)]
+
+            def one(job):
+                try:
+                    return job[0], ib.entry_iv(job[0], job[1], hour), None
+                except Exception as e:
+                    return job[0], None, e
+            with _data_lock, ThreadPoolExecutor(4) as ex:
+                got = list(ex.map(one, jobs))
+            hist = {u: [iv for v, iv, _ in got if v == u and iv] for u in self.coins}
+            errors = [e for _, _, e in got if e is not None]
+            msg = "IV rank: " + ", ".join(f"{u} {len(hist[u])} of the last {IV_RANK_DAYS} days" for u in self.coins) + "."
+            self._ivh.update(key=key, hist=hist, message=msg, error=str(errors[0]) if errors else None,
+                             error_at=time.time() if errors else 0.0)
+            if errors:
+                app_logger.log_error(self.key, f"{self.title} IV history: {len(errors)} days failed ({errors[0]})", None)
+        except Exception as e:
+            self._ivh.update(key=key, hist=None, message=f"IV rank not available ({e}) - retrying.", error=str(e),
+                             error_at=time.time())
+            app_logger.log_error(self.key, f"{self.title} IV history failed: {e}", {"traceback": traceback.format_exc()})
+        finally:
+            self._ivh["running"] = False
+
+    def iv_history_now(self, s, exp, now=None, start=True):
+        """The entry IVs of the IV_RANK_DAYS expiry days before `exp` (the trade's expiry datetime) for the IV
+        rank: {"hist": {coin: [iv, ...]}, "message"}; {"computing": True, "message"} while a background thread
+        reads them from Delta's history (only settled days: the cache keeps whatever it fetched); None when the
+        IV-rank rule is off. start=False only reads."""
+        if not s.get("iv_rank_below"):
+            return None
+        now = now or datetime.now(timezone.utc)
+        ready_at = exp - timedelta(days=1) + timedelta(minutes=SETTLE_DELAY_MIN)    # the last of those days settled
+        if now < ready_at:
+            return {"computing": True, "message": f"IV rank: worked out from {ready_at:%d %b %H:%M} UTC."}
+        key = f"{exp:%Y-%m-%d}|{int(s['entry_hour_utc'])}"
+        ivh = self._ivh
+        if ivh["key"] == key and ivh["hist"] is not None and not (ivh["error"] and time.time() - ivh["error_at"] > 600):
+            return {"hist": ivh["hist"], "message": ivh.get("message")}
+        if start and not ivh["running"]:
+            ivh["running"] = True
+            threading.Thread(target=self._compute_iv_history, args=(exp.strftime("%Y-%m-%d"), int(s["entry_hour_utc"]), key),
+                             daemon=True, name=f"{self.key}-iv-history").start()
+        return {"computing": True, "message": f"IV rank: reading the last {IV_RANK_DAYS} days of option prices..."}
+
+    # ------------------------------------------------------------ loop / view
+    def run_pass(self, now=None):
+        now = now or datetime.now(timezone.utc)
+        s = self.get_settings()
+        if s["enabled"] and s.get("pause_days"):
+            try:                                                    # worked out ahead of the entry
+                self.pause_now(s, self.next_entry(s, now).strftime("%Y-%m-%d"))
+            except Exception as e:
+                app_logger.log_error(self.key, f"{self.title} pause: {e}", {"traceback": traceback.format_exc()})
+        if s["enabled"] and s.get("iv_rank_below"):
+            try:                                                    # also ahead of the entry
+                self.iv_history_now(s, self.expiry_for(self.next_entry(s, now)), now)
+            except Exception as e:
+                app_logger.log_error(self.key, f"{self.title} IV history: {e}", {"traceback": traceback.format_exc()})
+        T = self.trades_t
+        with db.begin() as conn:
+            rows = conn.execute(select(T).where(T.c.status == "open")).all()
+        jobs = [(self._manage, t, t.underlying) for t in rows]      # also when switched off: an open trade must still finish
+        jobs += [(self._enter, u, u) for u in s["coins"] if u in self.coins] if s["enabled"] else []
+        for fn, x, u in jobs:                                       # one coin's error must not stop the other
+            try:
+                fn(x, now, s)
+            except NotReady:
+                pass
+            except Exception as e:
+                app_logger.log_error(self.key, f"{self.title} {u}: {e}", {"step": fn.__name__,
+                                                                          "traceback": traceback.format_exc()})
+
+    def monitor_pass(self, prices_for=None):
+        """Called from the price-monitor loop (api.py adds it to price_triggers.EXTRA_PASSES)."""
+        if time.time() - self._last["at"] < CHECK_SECONDS or not self._lock.acquire(blocking=False):
+            return
+        try:
+            self._last["at"] = time.time()
+            self.run_pass()
+            self._last.update(error=None, checked_at=db.iso(db.now_utc()))
+        except Exception as e:
+            self._last["error"] = str(e)
+            app_logger.log_error(self.key, f"{self.title} pass failed: {e}", {"traceback": traceback.format_exc()})
+        finally:
+            self._lock.release()
+
+    def status(self):
+        s = self.get_settings()
+        T = self.trades_t
+        with db.begin() as conn:
+            rows = conn.execute(select(T).where(T.c.status.in_(DONE + ("open",)))).all()
+        pnls = [r.pnl_usd or 0 for r in rows if r.status in DONE]
+        wins = sum(1 for x in pnls if x > 0)
+        cv = bt.CONTRACT_VALUE
+        opens = []
+        for r in rows:
+            if r.status != "open":
+                continue
+            d = trade_view(r)
+            d.update(take_profit_usd=float(s["tp"]) * r.credit * cv[r.underlying] * r.lots if s["tp"] else None,
+                     stop_loss_usd=float(s["sl"]) * r.credit * cv[r.underlying] * r.lots if s["sl"] else None,
+                     adjust_at=_adjust_levels({**s, "structure": r.structure or "ic"}, r.legs, r.expected_move)
+                     if r.adjustments == 0 else None)
+            opens.append(d)
+        nxt = self.next_entry(s)
+        return {"settings": s, "defaults": self.defaults, "mode": "paper", "coins": list(self.coins),
+                "expiry_hour_utc": self.expiry_hour, "entry_hours_utc": list(self.entry_hours),
+                "next_entry": nxt.isoformat(), "next_expiry": self.expiry_for(nxt).isoformat(),
+                "last_check": self._last.get("checked_at"),
+                "pause": self.pause_now(s, nxt.strftime("%Y-%m-%d"), start=False),
+                "last_error": self._last.get("error"), "open_trades": opens,
+                "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
+                          "win_rate": round(100 * wins / len(pnls), 1) if pnls else None}}
+
+
+# The BTC/ETH Iron Condor section.
+SECTION = CondorSection("iron_condor", "Iron condor", COINS, EXPIRY_HOUR, ENTRY_HOURS, DEFAULTS, LIMITS,
+                        KEEP_ON_UPGRADE, ic_settings, ic_trades)
+monitor_pass = SECTION.monitor_pass        # api.py adds it to the price-monitor loop

@@ -676,6 +676,43 @@ ic_trades = Table(
 )
 
 
+# Gold Condor section (gold_condor_paper.py): the same engine on Gold (XAUT) only, paper only.
+# Same columns as ic_settings / ic_trades.
+gc_settings = Table(
+    "gc_settings", metadata,
+    Column("id", Integer, primary_key=True),                 # 1 = the paper strategy
+    Column("settings", JSONText, nullable=False),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+)
+
+gc_trades = Table(
+    "gc_trades", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("underlying", String(8), nullable=False),          # XAUT
+    Column("trade_day", String(10), nullable=False),          # UTC date of the expiry
+    Column("entry_hour", Integer, nullable=True),             # UTC entry hour
+    Column("structure", String(8), nullable=True),            # ic (iron condor) / fly (iron butterfly)
+    Column("mode", String(10), nullable=False),               # paper
+    Column("status", String(12), nullable=False),             # open / take_profit / stop_loss / expired / closed / skipped
+    Column("expiry", UtcDateTime, nullable=True),
+    Column("lots", Integer, nullable=True),
+    Column("spot", Money, nullable=True),
+    Column("expected_move", Money, nullable=True),
+    Column("legs", JSONText, nullable=True),                  # [{leg, symbol, strike, action, price, exit_price, exit_spot}]
+    Column("credit", Money, nullable=True),                   # per 1 coin, both sides, at the fill prices
+    Column("max_loss_usd", Money, nullable=True),
+    Column("max_profit_usd", Money, nullable=True),
+    Column("fees_usd", Money, nullable=True),
+    Column("pnl_usd", Money, nullable=True),
+    Column("adjustments", Integer, nullable=True),            # sides closed early (tested side)
+    Column("note", Text, nullable=True),
+    Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("closed_at", UtcDateTime, nullable=True),
+    Index("ix_gc_trades_day", "underlying", "trade_day"),
+    Index("ix_gc_trades_status", "status"),
+)
+
+
 # ---------------------------------------------------------------- engine
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 _engine = None
