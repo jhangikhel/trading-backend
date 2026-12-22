@@ -79,10 +79,9 @@ class CloseIn(BaseModel):
     confirm: bool = False
 
 
-class BacktestIn(BaseModel):
-    from_date: date
-    to_date: date
-    start_capital: Optional[float] = Field(None, gt=0)
+class BacktestRulesIn(BaseModel):
+    """The rules a backtest may change (the saved settings fill the rest). Also the Daily premium part
+    of the combined backtest (combo_api)."""
     underlyings: Optional[List[str]] = None
     entry_hour_utc: Optional[int] = Field(None, ge=0, le=17)
     entry_hours_utc: Optional[List[int]] = None
@@ -104,6 +103,12 @@ class BacktestIn(BaseModel):
     trend_hours: Optional[int] = Field(None, ge=2, le=66)
     max_risk_usd: Optional[float] = Field(None, gt=0)
     max_trades_per_day: Optional[int] = Field(None, ge=1, le=20)
+
+
+class BacktestIn(BacktestRulesIn):
+    from_date: date
+    to_date: date
+    start_capital: Optional[float] = Field(None, gt=0)
 
 
 @router.get("/status", summary="Daily Premium settings, next entry and results so far")
@@ -315,6 +320,23 @@ def _run_job(job_id, body, settings, capital):
             _jobs[job_id].update(status="error", error=str(e))
 
 
+def backtest_settings(body, s=None):
+    """The saved settings s (default: read now) with the body's rules over them, and the live contracts cap
+    (shared with the combined backtest). HTTPException 400 on bad entry hours."""
+    if body.entry_hours_utc:
+        try:
+            body.entry_hours_utc = bt.check_entry_hours(body.entry_hours_utc)
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, str(e))
+    s = s or dp.get_settings()
+    over = body.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "start_capital"})
+    settings = {k: s[k] for k in bt.DEFAULTS if k in s}
+    settings.update({k: v for k, v in over.items() if v is not None or k in ("max_credit_ratio", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "skip_weekdays", "low_iv")})
+    # same size limit as real entries: max contracts of the strategy and of the risk settings
+    settings["lots_cap"] = min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
+    return settings
+
+
 @router.post("/backtest", summary="Start a Daily Premium backtest (runs in the background)")
 def start_backtest(body: BacktestIn):
     if body.to_date < body.from_date:
@@ -325,17 +347,8 @@ def start_backtest(body: BacktestIn):
         raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")
     if body.from_date < date(2025, 1, 1):
         raise HTTPException(400, "Option history starts in 2025.")
-    if body.entry_hours_utc:
-        try:
-            body.entry_hours_utc = bt.check_entry_hours(body.entry_hours_utc)
-        except (TypeError, ValueError) as e:
-            raise HTTPException(400, str(e))
     s = dp.get_settings()
-    over = body.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "start_capital"})
-    settings = {k: s[k] for k in bt.DEFAULTS if k in s}
-    settings.update({k: v for k, v in over.items() if v is not None or k in ("max_credit_ratio", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "skip_weekdays", "low_iv")})
-    # same size limit as real entries: max contracts of the strategy and of the risk settings
-    settings["lots_cap"] = min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
+    settings = backtest_settings(body, s)
     if body.start_capital:
         capital = body.start_capital
     else:

@@ -448,6 +448,30 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
     """from/to: 'YYYY-MM-DD' expiry days (inclusive). section: the iron_condor_paper.CondorSection whose coins
     and defaults apply (default: the BTC/ETH Iron Condor). Returns the report dict (daily_premium_bt._report format).
     No-trade weekdays (skip_weekdays) are dropped after the losing-streak pause, which still counts them."""
+    trades, skips, s, coins, to_day = select_trades(from_date, to_date, settings, progress, section)
+    rep = bt._report(trades, skips, sizing_settings(s, coins), coins, start_capital, from_date, to_day)
+    sm = rep["summary"]
+    sm["stop_loss_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "STOP_LOSS")
+    sm["adjusted_trades"] = sum(1 for t in rep["trades"] if t.get("adjusted"))
+    sm["iv_sized_trades"] = sum(1 for t in rep["trades"] if t.get("size_mult", 1) < 1)
+    sm["settled_on_index"] = sum(1 for t in rep["trades"] if t.get("settle_source") in ("index", "perp"))
+    rep["settings"] = s
+    return rep
+
+
+def sizing_settings(s, coins):
+    """The settings daily_premium_bt sizes a condor with: max_loss_usd is its $ cap per trade; sized from
+    the start capital (the paper trade sizes from the account's strategy capital, not from its own results);
+    a trade too small for one contract is skipped, as in the paper trade."""
+    return {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd"), "size_from_start": True,
+            "skip_zero_lots": True}
+
+
+def select_trades(from_date, to_date, settings=None, progress=None, section=None):
+    """The trades the section's rules take, in per-coin units, before sizing (every filter here works in R;
+    the losing-streak pause with its warm-up and the no-trade weekdays applied). Returns (trades, skips,
+    settings, coins, last expiry day 'YYYY-MM-DD'). Shared with the combined backtest (combo_bt), which
+    sizes them from one pot."""
     sec, s, coins = _section(settings, section)
     d0, d1, days = _days(from_date, to_date, sec.expiry_hour)
     jobs = [(u, d) for d in days for u in coins]
@@ -516,15 +540,4 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
             else:
                 keep.append(t)
         trades = keep
-    # sized from the start capital (the paper trade sizes from the account's strategy capital, not from its
-    # own results); a trade too small for one contract is skipped, as in the paper trade
-    rs = {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd"), "size_from_start": True,
-          "skip_zero_lots": True}
-    rep = bt._report(trades, skips, rs, coins, start_capital, from_date, d1.strftime("%Y-%m-%d"))
-    sm = rep["summary"]
-    sm["stop_loss_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "STOP_LOSS")
-    sm["adjusted_trades"] = sum(1 for t in rep["trades"] if t.get("adjusted"))
-    sm["iv_sized_trades"] = sum(1 for t in rep["trades"] if t.get("size_mult", 1) < 1)
-    sm["settled_on_index"] = sum(1 for t in rep["trades"] if t.get("settle_source") in ("index", "perp"))
-    rep["settings"] = s
-    return rep
+    return trades, skips, s, coins, d1.strftime("%Y-%m-%d")

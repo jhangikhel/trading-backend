@@ -1,0 +1,214 @@
+"""
+Combined backtest - Iron condor + Daily premium + Gold condor trading from ONE pot
+=================================================================================
+Each strategy picks its trades with its own rules, exactly as its own backtest does
+(iron_condor_bt.select_trades / daily_premium_bt.select_trades: every filter there works
+in R, so no capital is needed yet). Then one balance pays for all of them:
+
+  * the expiry days of all the strategies are walked in order; each day starts from the
+    pot's balance at that moment;
+  * every strategy sizes its trades of that day with its own size rules (risk %, $ cap, contracts
+    cap, IV / calm-market share - daily_premium_bt.size_day) from share_pct % of:
+      - that balance: Daily premium, which compounds like its own backtest;
+      - the starting pot: the condors, whose own backtest and paper trade size from the strategy
+        capital and not from their own results (iron_condor_bt.sizing_settings); a condor trade too
+        small for one contract is skipped, as there;
+  * the day's P&L of all of them goes back into the one pot, so a strategy's win or loss
+    changes what the others trade with from the next day on.
+
+Timing: Daily premium enters 02-07 UTC and settles 12:00 UTC the same day; Iron condor enters
+16:05 UTC the day before and settles 12:00 UTC; Gold condor enters 17:05 UTC the day before
+and settles 16:00 UTC. So everything that settles on a day was opened after the day before's
+results were known - the start-of-day balance Daily premium sizes from is already final.
+
+With one strategy at 100 % the result is that strategy's own backtest.
+"""
+import numpy as np
+
+import daily_premium_bt as bt
+import iron_condor_bt as icbt
+import iron_condor_paper as icp
+import gold_condor_paper as gcp
+
+ORDER = ("ic", "dp", "gc")
+TITLES = {"ic": "Iron condor", "dp": "Daily premium", "gc": "Gold condor"}
+GOLD_FROM = "2026-07-24"      # Delta's Gold options began 24 Jul 2026
+
+
+def _select(key, from_date, to_date, settings, progress):
+    """(trades, skips, settings to show, settings to size with, coins, last day) of one strategy."""
+    if key == "dp":
+        trades, skips, s, unders, to_day = bt.select_trades(from_date, to_date, settings, progress)
+        return trades, skips, s, s, unders, to_day
+    sec = icp.SECTION if key == "ic" else gcp.SECTION
+    trades, skips, s, coins, to_day = icbt.select_trades(from_date, to_date, settings, progress, section=sec)
+    return trades, skips, s, icbt.sizing_settings(s, coins), coins, to_day
+
+
+def strategy_from(key, from_date):
+    """First day a strategy can be tested from (Gold: when its options began)."""
+    return max(from_date, GOLD_FROM) if key == "gc" else from_date
+
+
+def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None):
+    """from/to: 'YYYY-MM-DD' (inclusive). parts: {key: {"settings": {...}, "share_pct": 1-100}} for the
+    strategies to run (keys ic / dp / gc; settings as each strategy's own backtest takes them, with lots_cap).
+    progress(key, done, total). Returns the report (daily_premium_bt._report format plus the per-strategy
+    parts: strategies, together, months[].by, equity_curve[].cum / .day_pnl, trades[].strategy)."""
+    keys = [k for k in ORDER if k in parts]
+    sel, notes = {}, []
+    for k in keys:
+        f = strategy_from(k, from_date)
+        if f > to_date:
+            notes.append(f"{TITLES[k]}: no option history in this period (it starts on {GOLD_FROM}).")
+            continue
+        cb = (lambda done, total, k=k: progress(k, done, total)) if progress else None
+        trades, skips, shown, sizing, coins, to_day = _select(k, f, to_date, parts[k].get("settings") or {}, cb)
+        trades = bt.drop_calm(trades, sizing, skips)
+        sel[k] = {"trades": trades, "skips": skips, "shown": shown, "sizing": sizing, "coins": coins,
+                  "from": f, "to": to_day, "share": float(parts[k].get("share_pct") or 100) / 100}
+        if f != from_date:
+            notes.append(f"{TITLES[k]}: tested from {f} (its options began then).")
+    last = max((p["to"] for p in sel.values()), default=to_date)
+
+    equity = float(start_capital)
+    peak, max_dd = equity, 0.0
+    cum = {k: 0.0 for k in sel}
+    curve = [{"time": from_date + "T00:00:00+00:00", "day": from_date, "equity": round(equity, 2),
+              "cum": dict(cum), "day_pnl": {k: 0.0 for k in sel}}]
+    by_day = {}
+    for k, p in sel.items():
+        for t in p["trades"]:
+            by_day.setdefault(t["day"], {}).setdefault(k, []).append(t)
+    out, month, days = [], {}, []
+    for day in sorted(by_day):
+        start_eq = equity
+        rows, day_k, counted = [], {}, {}
+        for k in keys:
+            if k not in by_day[day]:
+                continue
+            p = sel[k]
+            day_eq = max(start_eq, 0.0) * p["share"]      # its share of the pot now
+            base = float(start_capital) * p["share"] if p["sizing"].get("size_from_start") else day_eq
+            sized, counted[k] = bt.size_day(by_day[day][k], p["sizing"], day_eq, base, p["skips"])
+            if not sized:                                 # all too small for one contract
+                continue
+            pnl_k = 0.0
+            for t, cv, lots, per_lot_loss in sized:
+                row = bt.sized_row(t, cv, lots, per_lot_loss, start_eq, 0.0)
+                row.update(strategy=k, sized_from=base)
+                pnl_k += row["pnl_usd"]
+                rows.append(row)
+            day_k[k] = pnl_k
+        rows.sort(key=lambda r: (r.get("exit_time") or day, ORDER.index(r["strategy"])))
+        bal = start_eq
+        for row in rows:
+            bal += row["pnl_usd"]
+            row["balance_after"] = bal
+        out.extend(rows)
+        day_pnl = sum(day_k.values())
+        equity += day_pnl
+        for k, v in day_k.items():
+            cum[k] += v
+        peak = max(peak, equity)
+        max_dd = max(max_dd, (peak - equity) / peak if peak > 0 else 0)
+        curve.append({"time": day + "T12:00:00+00:00", "day": day, "equity": round(equity, 2),
+                      "cum": {k: round(v, 2) for k, v in cum.items()},
+                      "day_pnl": {k: round(day_k.get(k, 0.0), 2) for k in sel}})
+        if day_k:
+            days.append({"day": day, "start": start_eq, "pnl": day_pnl, "by": day_k})
+        m = month.setdefault(day[:7], {"month": day[:7], "start": start_eq, "trades": 0, "wins": 0, "pnl": 0.0,
+                                       "by": {}})
+        for k, tk in counted.items():                     # counted as each strategy's own backtest counts them
+            if not tk:
+                continue
+            b = m["by"].setdefault(k, {"trades": 0, "wins": 0, "pnl": 0.0})
+            b["trades"] += len(tk)
+            b["wins"] += sum(1 for t in tk if t["pnl"] > 0)
+            b["pnl"] += day_k.get(k, 0.0)
+        m["trades"] += sum(len(tk) for tk in counted.values())
+        m["wins"] += sum(1 for tk in counted.values() for t in tk if t["pnl"] > 0)
+        m["pnl"] += day_pnl
+        m["end"] = equity
+
+    months = bt.month_rows(month, out)
+    for row in months:
+        row["by"] = {k: {"trades": b["trades"], "wins": b["wins"], "pnl": round(b["pnl"], 2)}
+                     for k, b in month[row["month"]]["by"].items()}
+    skips = [{**s, "strategy": k} for k, p in sel.items() for s in p["skips"]]
+    skips.sort(key=lambda s: (s["day"], ORDER.index(s["strategy"])))
+    summary = bt.summarize(out, months, len(skips), start_capital, equity, max_dd, from_date, last)
+    summary["stop_loss_exits"] = sum(1 for t in out if t["reason"] == "STOP_LOSS")
+    summary.update(_day_stats(days))
+    unders = sorted({u for p in sel.values() for u in p["coins"]})
+    return {"summary": summary,
+            "strategies": {k: _strategy(k, p, out, days, start_capital) for k, p in sel.items()},
+            "together": _together(days, list(sel)),
+            "settings": {k: p["shown"] for k, p in sel.items()},
+            "shares": {k: round(100 * p["share"], 2) for k, p in sel.items()},
+            "notes": notes, "by_underlying": bt.by_underlying(out, unders), "months": months,
+            "equity_curve": curve, "trades": [bt._round(t) for t in out], "skipped": skips}
+
+
+def _day_stats(days):
+    worst = min(days, key=lambda d: d["pnl"], default=None)
+    best = max(days, key=lambda d: d["pnl"], default=None)
+    return {"days_traded": len(days), "losing_days": sum(1 for d in days if d["pnl"] < 0),
+            "worst_day": worst["day"] if worst else None,
+            "worst_day_usd": round(worst["pnl"], 2) if worst else None,
+            "worst_day_pct": round(100 * worst["pnl"] / worst["start"], 2) if worst and worst["start"] > 0 else None,
+            "best_day": best["day"] if best else None,
+            "best_day_usd": round(best["pnl"], 2) if best else None}
+
+
+def _strategy(k, p, out, days, start_capital):
+    """One strategy's part of the combined result."""
+    rows = [t for t in out if t["strategy"] == k]
+    r = np.array([t["r"] for t in rows]) if rows else np.array([])
+    gains, losses = (r[r > 0].sum(), -r[r < 0].sum()) if len(r) else (0, 0)
+    mine = [d for d in days if k in d["by"]]
+    run, top, dd = 0.0, 0.0, 0.0
+    for d in days:
+        run += d["by"].get(k, 0.0)
+        top = max(top, run)
+        dd = max(dd, top - run)
+    pnl = sum(t["pnl_usd"] for t in rows)
+    return {"title": TITLES[k], "share_pct": round(100 * p["share"], 2), "from_date": p["from"], "to_date": p["to"],
+            "coins": p["coins"], "trades": len(rows), "wins": int((r > 0).sum()) if len(r) else 0,
+            "win_rate": round(100 * float((r > 0).mean()), 1) if len(r) else None,
+            "profit_factor": round(float(gains / losses), 2) if losses else None,
+            "pnl": round(pnl, 2), "pnl_pct_of_start": round(100 * pnl / start_capital, 2) if start_capital else None,
+            "fees": round(sum(t.get("fees_usd", 0) for t in rows), 2),
+            "spread_cost": round(sum(t.get("spread_usd", 0) for t in rows), 2),
+            "take_profit_exits": sum(1 for t in rows if t["reason"] == "TAKE_PROFIT"),
+            "stop_loss_exits": sum(1 for t in rows if t["reason"] == "STOP_LOSS"),
+            "expiry_exits": sum(1 for t in rows if t["reason"] == "EXPIRY"),
+            "skipped": len(p["skips"]), "days": len(mine),
+            "losing_days": sum(1 for d in mine if d["by"][k] < 0),
+            "worst_day_usd": round(min(d["by"][k] for d in mine), 2) if mine else None,
+            "best_trade_usd": round(max(t["pnl_usd"] for t in rows), 2) if rows else None,
+            "worst_trade_usd": round(min(t["pnl_usd"] for t in rows), 2) if rows else None,
+            "max_drawdown_usd": round(dd, 2),
+            "by_underlying": bt.by_underlying(rows, p["coins"])}
+
+
+def _together(days, keys):
+    """How the strategies' days line up: days two or more traded and all of them lost, and per pair
+    the days both traded, both lost, and the correlation of their day results (% of the pot)."""
+    multi = [d for d in days if len(d["by"]) >= 2]
+    pairs = []
+    for i, a in enumerate(keys):
+        for b in keys[i + 1:]:
+            both = [d for d in days if a in d["by"] and b in d["by"]]
+            corr = None
+            if len(both) >= 5:
+                xa = np.array([d["by"][a] / d["start"] for d in both if d["start"] > 0])
+                xb = np.array([d["by"][b] / d["start"] for d in both if d["start"] > 0])
+                if len(xa) >= 5 and xa.std() > 0 and xb.std() > 0:
+                    corr = round(float(np.corrcoef(xa, xb)[0, 1]), 2)
+            pairs.append({"a": a, "b": b, "days_both": len(both),
+                          "both_lost": sum(1 for d in both if d["by"][a] < 0 and d["by"][b] < 0),
+                          "correlation": corr})
+    return {"days_two_or_more": len(multi),
+            "days_all_lost": sum(1 for d in multi if all(v < 0 for v in d["by"].values())),
+            "pairs": pairs}

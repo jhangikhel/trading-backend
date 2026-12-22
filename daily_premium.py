@@ -771,7 +771,7 @@ def status():
         cap, cinfo = strategy_capital(s, s["mode"])
     except Exception as e:
         cap, cinfo = None, {"source": f"error: {e}"}
-    return {"settings": s, "capital": {"usd": None if cap is None else round(cap, 2), **cinfo}, "next_entry": nxt.isoformat(), "last_check": _last.get("checked_at"),
+    return {"settings": s, "defaults": SETTING_DEFAULTS, "capital": {"usd": None if cap is None else round(cap, 2), **cinfo}, "next_entry": nxt.isoformat(), "last_check": _last.get("checked_at"),
             "last_error": _last.get("error"), "account_mode": rm.get_mode(), "pause": pause_now(s, start=False), "overnight": ov.info(), "trend2130": t21.info(),
             "stats": {"trades": len(pnls), "wins": sum(1 for x in pnls if x > 0),
                       "win_rate": round(100 * sum(1 for x in pnls if x > 0) / len(pnls), 1) if pnls else None,

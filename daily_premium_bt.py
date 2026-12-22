@@ -520,6 +520,14 @@ def _iso(t):
 def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None):
     """from/to: 'YYYY-MM-DD' (UTC days, inclusive). Returns the report dict.
     start_capital = the strategy's capital (already the account share)."""
+    trades, skips, s, unders, to_day = select_trades(from_date, to_date, settings, progress)
+    return _report(trades, skips, s, unders, start_capital, from_date, to_day)
+
+
+def select_trades(from_date, to_date, settings=None, progress=None):
+    """The trades the rules take, in per-coin units, before sizing (no capital needed): every filter here
+    works in R. Returns (trades, skips, settings, underlyings, last day 'YYYY-MM-DD'). Shared with the
+    combined backtest (combo_bt), which sizes them from one pot."""
     s = {**DEFAULTS, **(settings or {})}
     unders = [u for u in s["underlyings"] if u in UNDERLYINGS] or list(UNDERLYINGS)
     d0 = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -569,7 +577,7 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
     trades = max_per_day(trades, s.get("max_trades_per_day"), skips)
     trades = pause_below_average(trades, s.get("pause_below_avg_days"), skips)
     trades = skip_weekdays(trades, s.get("skip_weekdays"), skips)
-    return _report(trades, skips, s, unders, start_capital, from_date, d1.strftime("%Y-%m-%d"))
+    return trades, skips, s, unders, d1.strftime("%Y-%m-%d")
 
 
 def annual_iv(em_mkt, spot, hours):
@@ -776,13 +784,7 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
     contract is a skipped day, not a 0-lot trade (as the iron condor paper trade)."""
     equity = float(start_capital)
     peak, max_dd = equity, 0.0
-    risk = float(s["risk_pct"]) / 100.0
-    # calm market with low_iv_size 0: followed with 0 lots (they already held the coin's slot) - not traded
-    calm = [t for t in trades if iv_size(s, t.get("atm_iv")) <= 0]
-    if calm:
-        trades = [t for t in trades if iv_size(s, t.get("atm_iv")) > 0]
-        skips.extend({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
-                      "reason": "calm market: followed with 0 lots"} for t in calm)
+    trades = drop_calm(trades, s, skips)
     curve = [{"time": from_date + "T00:00:00+00:00", "equity": round(equity, 2)}]
     month = {}
     out = []
@@ -792,43 +794,12 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         by_day.setdefault(t["day"], []).append(t)
     for day in sorted(by_day):
         start_eq, day_pnl = equity, 0.0
-        limit = None
-        if s.get("daily_limit_usd") or s.get("daily_limit_pct"):
-            limit = max(float(s.get("daily_limit_usd") or 0), float(s.get("daily_limit_pct") or 0) / 100 * start_eq)
-        used, sized = 0.0, []
-        for t in by_day[day]:
-            cv = CONTRACT_VALUE[t["underlying"]]
-            per_lot_loss = t.get("size_loss", t["max_loss"]) * cv
-            risk_t = float(t["risk_pct"]) / 100.0 if t.get("risk_pct") is not None else risk
-            base = float(start_capital) if s.get("size_from_start") else start_eq
-            lots = int((base * risk_t) // per_lot_loss) if per_lot_loss > 0 else 0
-            if s.get("max_risk_usd") and per_lot_loss > 0:
-                lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
-            if s.get("lots_cap"):        # live limit (max option contracts / max lots)
-                lots = min(lots, int(s["lots_cap"]))
-            lots = int(lots * iv_size(s, t.get("atm_iv")) * float(t.get("size_mult", 1.0)))   # calm market / the trade's own size share
-            if limit is not None and s.get("daily_limit_mode", "budget") == "budget" and per_lot_loss > 0:
-                lots = max(0, min(lots, int(max(limit - used, 0) // per_lot_loss)))
-                used += per_lot_loss * lots
-            t = _apply_usd_stop(t, s.get("usd_stop"), cv, lots)
-            sized.append((t, cv, lots, per_lot_loss))
-        day_trades = by_day[day]
-        if s.get("skip_zero_lots"):
-            skips.extend({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
-                          "reason": "the capital is too small for one contract"} for t, _, lots, _ in sized if lots < 1)
-            sized = [x for x in sized if x[2] >= 1]
-            day_trades = [x[0] for x in sized]
-        if limit is not None and s.get("daily_limit_mode") == "stop":
-            sized = _apply_daily_stop(sized, limit)
+        base = float(start_capital) if s.get("size_from_start") else start_eq
+        sized, day_trades = size_day(by_day[day], s, start_eq, base, skips)
         for t, cv, lots, per_lot_loss in sized:
             pnl = t["pnl"] * cv * lots
             day_pnl += pnl
-            out.append({**t, "lots": lots, "max_loss_usd": per_lot_loss * lots, "equity_before": start_eq,
-                        "fees_usd": (t.get("fees", 0) + t.get("exit_fees", 0)) * cv * lots,
-                        "spread_usd": t.get("spread_cost", 0) * cv * lots,
-                        "balance_after": equity + day_pnl,
-                        "credit_usd": t["credit"] * cv * lots, "pnl_usd": pnl,
-                        "win": pnl > 0 if lots else t["pnl"] > 0})
+            out.append(sized_row(t, cv, lots, per_lot_loss, start_eq, equity + day_pnl))
         equity += day_pnl
         peak = max(peak, equity)
         max_dd = max(max_dd, (peak - equity) / peak if peak > 0 else 0)
@@ -838,6 +809,76 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         m["wins"] += sum(1 for t in day_trades if t["pnl"] > 0)
         m["pnl"] += day_pnl
         m["end"] = equity
+    months = month_rows(month, out)
+    summary = summarize(out, months, len(skips), start_capital, equity, max_dd, from_date, to_date)
+    return {"summary": summary, "settings": s, "by_underlying": by_underlying(out, unders), "months": months,
+            "equity_curve": curve, "trades": [_round(t) for t in out], "skipped": skips}
+
+
+def drop_calm(trades, s, skips):
+    """Calm market with low_iv_size 0: followed with 0 lots (they already held the coin's slot) - not traded.
+    Returns the trades that do trade; the others go to skips."""
+    calm = [t for t in trades if iv_size(s, t.get("atm_iv")) <= 0]
+    if not calm:
+        return trades
+    skips.extend({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                  "reason": "calm market: followed with 0 lots"} for t in calm)
+    return [t for t in trades if iv_size(s, t.get("atm_iv")) > 0]
+
+
+def size_day(day_trades, s, start_eq, base=None, skips=None):
+    """Contracts for one expiry day's trades: max loss <= risk % of base (default start_eq, the capital at
+    the start of the day; _report passes the start capital with s["size_from_start"]), the $ cap
+    (max_risk_usd), the contracts cap (lots_cap), the calm-market / the trade's own size share, the daily
+    limit (counted on start_eq) and the $ stop. s["skip_zero_lots"]: a trade too small for one contract is
+    left out and goes to skips. Returns ([(trade, contract value, lots, max loss per lot in USD)], the day's
+    trades as the month rows count them)."""
+    base = start_eq if base is None else base
+    risk = float(s["risk_pct"]) / 100.0
+    limit = None
+    if s.get("daily_limit_usd") or s.get("daily_limit_pct"):
+        limit = max(float(s.get("daily_limit_usd") or 0), float(s.get("daily_limit_pct") or 0) / 100 * start_eq)
+    used, sized = 0.0, []
+    for t in day_trades:
+        cv = CONTRACT_VALUE[t["underlying"]]
+        per_lot_loss = t.get("size_loss", t["max_loss"]) * cv
+        risk_t = float(t["risk_pct"]) / 100.0 if t.get("risk_pct") is not None else risk
+        lots = int((base * risk_t) // per_lot_loss) if per_lot_loss > 0 else 0
+        if s.get("max_risk_usd") and per_lot_loss > 0:
+            lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
+        if s.get("lots_cap"):        # live limit (max option contracts / max lots)
+            lots = min(lots, int(s["lots_cap"]))
+        lots = int(lots * iv_size(s, t.get("atm_iv")) * float(t.get("size_mult", 1.0)))   # calm market / the trade's own size share
+        if limit is not None and s.get("daily_limit_mode", "budget") == "budget" and per_lot_loss > 0:
+            lots = max(0, min(lots, int(max(limit - used, 0) // per_lot_loss)))
+            used += per_lot_loss * lots
+        t = _apply_usd_stop(t, s.get("usd_stop"), cv, lots)
+        sized.append((t, cv, lots, per_lot_loss))
+    counted = day_trades
+    if s.get("skip_zero_lots"):
+        if skips is not None:
+            skips.extend({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                          "reason": "the capital is too small for one contract"} for t, _, lots, _ in sized if lots < 1)
+        sized = [x for x in sized if x[2] >= 1]
+        counted = [x[0] for x in sized]
+    if limit is not None and s.get("daily_limit_mode") == "stop":
+        sized = _apply_daily_stop(sized, limit)
+    return sized, counted
+
+
+def sized_row(t, cv, lots, per_lot_loss, equity_before, balance_after):
+    """A sized trade as the report lists it (USD amounts)."""
+    pnl = t["pnl"] * cv * lots
+    return {**t, "lots": lots, "max_loss_usd": per_lot_loss * lots, "equity_before": equity_before,
+            "fees_usd": (t.get("fees", 0) + t.get("exit_fees", 0)) * cv * lots,
+            "spread_usd": t.get("spread_cost", 0) * cv * lots,
+            "balance_after": balance_after,
+            "credit_usd": t["credit"] * cv * lots, "pnl_usd": pnl,
+            "win": pnl > 0 if lots else t["pnl"] > 0}
+
+
+def month_rows(month, out):
+    """month: {'YYYY-MM': {start, end, trades, wins, pnl}} -> the report's month rows (with fees from out)."""
     mfees = {}
     for t in out:
         mfees[t["day"][:7]] = mfees.get(t["day"][:7], 0.0) + t.get("fees_usd", 0)
@@ -849,8 +890,10 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
                        "pnl": round(m["pnl"], 2), "return_pct": round(100 * m["pnl"] / m["start"], 2) if m["start"] else None,
                        "balance_start": round(m["start"], 2), "balance_end": round(m["end"], 2),
                        "fees": round(mfees.get(k, 0.0), 2)})
-    r = np.array([t["r"] for t in out]) if out else np.array([])
-    gains, losses = r[r > 0].sum() if len(r) else 0, -r[r < 0].sum() if len(r) else 0
+    return months
+
+
+def by_underlying(out, unders):
     per_u = {}
     for u in unders:
         tu = [t for t in out if t["underlying"] == u]
@@ -860,6 +903,14 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
                         "profit_factor": round(float(ru[ru > 0].sum() / -ru[ru < 0].sum()), 2) if (ru < 0).any() else None,
                         "pnl": round(sum(t["pnl_usd"] for t in tu), 2),
                         "take_profit": sum(1 for t in tu if t["reason"] == "TAKE_PROFIT")}
+    return per_u
+
+
+def summarize(out, months, n_skips, start_capital, equity, max_dd, from_date, to_date):
+    """The report's summary: out = sized trades, months = month_rows, max_dd = deepest fall (0-1) of
+    the day-end balance."""
+    r = np.array([t["r"] for t in out]) if out else np.array([])
+    gains, losses = r[r > 0].sum() if len(r) else 0, -r[r < 0].sum() if len(r) else 0
     mret = [m["return_pct"] for m in months if m["return_pct"] is not None]
     summary = {
         "from_date": from_date, "to_date": to_date, "start_capital": round(start_capital, 2),
@@ -875,14 +926,13 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         "take_profit_exits": sum(1 for t in out if t["reason"] == "TAKE_PROFIT"),
         "expiry_exits": sum(1 for t in out if t["reason"] == "EXPIRY"),
         "worst_trade_pct": round(100 * min((t["pnl_usd"] / t["equity_before"] for t in out if t["equity_before"] > 0), default=0), 2),
-        "skipped_days": len(skips),
+        "skipped_days": n_skips,
         "total_fees": round(sum(t.get("fees_usd", 0) for t in out), 2),
         "total_spread_cost": round(sum(t.get("spread_usd", 0) for t in out), 2),
         "net_profit": round(equity - start_capital, 2),
     }
     summary["gross_profit"] = round(summary["net_profit"] + summary["total_fees"] + summary["total_spread_cost"], 2)
-    return {"summary": summary, "settings": s, "by_underlying": per_u, "months": months,
-            "equity_curve": curve, "trades": [_round(t) for t in out], "skipped": skips}
+    return summary
 
 
 def _round(t):

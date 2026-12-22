@@ -72,6 +72,18 @@ class CloseIn(BaseModel):
     confirm: bool = False
 
 
+def backtest_settings(sec, body):
+    """The section's saved settings with the body's rules over them, and its contracts cap (shared with
+    the combined backtest). HTTPException 400 on a bad value."""
+    over = body.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "start_capital", "enabled"})
+    try:
+        settings = sec.clean_settings(over, sec.get_settings())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    settings["lots_cap"] = sec.lots_cap(settings)
+    return settings
+
+
 class BacktestIn(SettingsIn):
     from_date: date
     to_date: date
@@ -221,13 +233,7 @@ def build_router(sec, prefix, tag, history_from, coin_example):
             raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")
         if body.from_date < history_from:
             raise HTTPException(400, f"Option history starts on {history_from:%d %b %Y}.")
-        live = sec.get_settings()
-        over = body.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "start_capital", "enabled"})
-        try:
-            settings = sec.clean_settings(over, live)
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        settings["lots_cap"] = sec.lots_cap(settings)
+        settings = backtest_settings(sec, body)
         if body.start_capital:
             capital = body.start_capital
         else:

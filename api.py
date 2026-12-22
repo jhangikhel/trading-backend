@@ -27,6 +27,7 @@ import users_api
 import smc_api
 import breakout_api
 import portfolio_api
+import combo_api
 import daily_premium
 import daily_premium_api
 import gold_condor_api
@@ -293,6 +294,7 @@ app.include_router(backtest_jobs.router)  # /backtest-jobs: long backtests in th
 app.include_router(daily_premium_api.router)
 app.include_router(iron_condor_api.router)  # /iron-condor (paper condors / butterflies)
 app.include_router(gold_condor_api.router)  # /gold-condor (the same, Gold only)
+app.include_router(combo_api.router)  # /combo (Iron condor + Daily premium + Gold condor from one pot)
 app.include_router(trade_controls_api.router)  # /trade-controls, /ai, /alerts (close one side, levels, AI, loss e-mail)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
