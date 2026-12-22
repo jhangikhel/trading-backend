@@ -788,7 +788,7 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
                 lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
             if s.get("lots_cap"):        # live limit (max option contracts / max lots)
                 lots = min(lots, int(s["lots_cap"]))
-            lots = int(lots * iv_size(s, t.get("atm_iv")))   # calm market: smaller size
+            lots = int(lots * iv_size(s, t.get("atm_iv")) * float(t.get("size_mult", 1.0)))   # calm market / the trade's own size share
             if limit is not None and s.get("daily_limit_mode", "budget") == "budget" and per_lot_loss > 0:
                 lots = max(0, min(lots, int(max(limit - used, 0) // per_lot_loss)))
                 used += per_lot_loss * lots

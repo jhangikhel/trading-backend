@@ -37,11 +37,23 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
     min_quiet_range x EM. Tested at 0.7 x over 12 hours: in 2025-2026 it cut the
     big losses and raised the return, but on 2024 (not used to pick it) it cost a
     third of the profit, so it is left off.
+  * IV sizing (iv_rank_below / iv_rv24_above, ON by default): the trade is still
+    taken, at iv_size (0.5) x the normal contracts, when
+    - the at-the-money implied volatility (Black-Scholes, r = 0, average of the
+      call and the put) is in the lowest iv_rank_below (0.2) of the entry IVs of
+      the last 30 days (IV rank; needs 15 of them), or
+    - it is above iv_rv24_above (1.4) x the volatility of the last 24 hours'
+      5-minute closes (the options price a move the market has not made yet).
+    In the 2024-2026 backtest those trades lost money as a group; at half size
+    the return, the average month and the drawdown improved in all three years,
+    with the same trades and win rate. The losing-streak pause works in R, so it
+    is not changed by the size.
 
 Defaults (rules version 2, the 2025-2026 backtest with the Daily Premium rules):
 21:30 IST iron butterfly, wings 1.5 x EM, held to expiry (no take profit, stop or
 adjustment), skip when options are cheap (below 0.9 x the recent move), 8-day
-losing-streak pause, risk 5% of the strategy capital per trade. Version 1 was
+losing-streak pause, risk 5% of the strategy capital per trade, half size on
+the IV days above. Version 1 was
 "study version B" of research/dp_condor_fly.py (iron condor, k 0.8, w 1.0, close
 the tested side at 0.25 x EM, take profit 70%), which lost money in 2025.
 
@@ -49,7 +61,9 @@ Trades are kept in ic_trades. Fills are the live bid/ask; no order is ever sent
 to the exchange and the result is not part of the account P&L.
 """
 import json
+import math
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -76,15 +90,21 @@ DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entr
             "k": 0.8, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
             "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
             "min_quiet_range": None, "quiet_hours": 12,
+            "iv_rank_below": 0.2, "iv_rv24_above": 1.4, "iv_size": 0.5,
             "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "max_lots": 1000,
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "max_lots")
 LIMITS = {"k": (0.2, 3.0), "w": (0.25, 4.0), "trigger": (0.0, 3.0), "tp": (0.1, 0.95), "sl": (0.25, 10.0),
           "min_iv_rv": (0.1, 5.0), "max_iv_rv": (0.1, 5.0), "max_pre_move": (0.1, 10.0), "pause_days": (2, 30),
           "min_quiet_range": (0.1, 3.0), "quiet_hours": (2, 48),
+          "iv_rank_below": (0.01, 0.99), "iv_rv24_above": (0.5, 5.0), "iv_size": (0.1, 1.0),
           "risk_pct": (0.5, 50.0), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000)}
 OPTIONAL = ("tp", "sl", "max_loss_usd", "min_iv_rv", "max_iv_rv", "max_pre_move", "pause_days",
-            "min_quiet_range")   # empty = off
+            "min_quiet_range", "iv_rank_below", "iv_rv24_above")   # empty = off
+IV_KEYS = ("iv_rank_below", "iv_rv24_above", "iv_size")   # size only: the backtest R (and so the pause) is the same
+IV_RANK_DAYS = 30        # entry IVs behind the IV rank
+IV_RANK_MIN = 15         # ... at least this many of them
+RV_HOURS = 24            # realized volatility window of iv_rv24
 PAUSE_LOOKBACK_DAYS = 40   # days of backtested trades behind the losing-streak pause
 DONE = ("expired", "take_profit", "stop_loss", "closed")
 STRUCTURES = {"ic": "Iron condor", "fly": "Iron butterfly"}
@@ -231,10 +251,57 @@ def quiet_range(closes, em, hours):
     return (max(closes) - min(closes)) / em if em and len(closes) >= int(hours) * 6 else None
 
 
+def _bs(S, K, T, sig, typ):
+    N = lambda x: 0.5 * (1 + math.erf(x / math.sqrt(2)))
+    d1 = (math.log(S / K) + sig * sig * T / 2) / (sig * math.sqrt(T))
+    d2 = d1 - sig * math.sqrt(T)
+    return S * N(d1) - K * N(d2) if typ == "call" else K * N(-d2) - S * N(-d1)
+
+
+def implied_vol(price, S, K, hours, typ):
+    """Black-Scholes implied volatility (annual, r = 0) by bisection; None when the price has no time value."""
+    T = (hours or 0) / 8760
+    if not price or not S or not K or T <= 0 or price <= max(0.0, (S - K) if typ == "call" else (K - S)) + 1e-9:
+        return None
+    lo, hi = 0.01, 6.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (lo, mid) if _bs(S, K, T, mid, typ) > price else (mid, hi)
+    return (lo + hi) / 2
+
+
+def atm_iv(spot, strike, hours, call, put):
+    """Average implied volatility of the at-the-money call and put (marks); None without both."""
+    a, b = implied_vol(call, spot, strike, hours, "call"), implied_vol(put, spot, strike, hours, "put")
+    return (a + b) / 2 if a and b else None
+
+
+def iv_rank(iv, hist):
+    """Share of the earlier entry IVs (hist) below iv; None with fewer than IV_RANK_MIN of them."""
+    h = [x for x in hist if x]
+    return sum(1 for x in h if x < iv) / len(h) if iv and len(h) >= IV_RANK_MIN else None
+
+
+def iv_size_rule(s, rank, iv_rv24):
+    """(share of the normal contracts, reason or None), shared with the backtest: iv_size when the IV
+    rank is below iv_rank_below or the IV is above iv_rv24_above x the last 24 hours' realized volatility."""
+    why = []
+    if s.get("iv_rank_below") and rank is not None and rank < float(s["iv_rank_below"]):
+        why.append(f"IV low vs the last {IV_RANK_DAYS} days (rank {rank:.2f}, below {float(s['iv_rank_below']):g})")
+    if s.get("iv_rv24_above") and iv_rv24 is not None and iv_rv24 > float(s["iv_rv24_above"]):
+        why.append(f"IV {iv_rv24:.2f}x the last {RV_HOURS} hours' realized volatility "
+                   f"(above {float(s['iv_rv24_above']):g}x)")
+    if not why:
+        return 1.0, None
+    m = float(s.get("iv_size") or 0.5)
+    return m, f"{m:g}x size: " + "; ".join(why) + "."
+
+
 def market_now(u, spot, em, exp, now, quiet_hours=12):
-    """{iv_rv, pre_move, quiet_range} at live prices, measured as iron_condor_bt.market does: the
+    """{iv_rv, pre_move, quiet_range, rv24} at live prices, measured as iron_condor_bt.market does: the
     straddle's expected move / the move the last VOL_DAYS days of 5-minute closes imply; the move since
-    00:00 UTC in EM; the price range of the last quiet_hours hours in EM."""
+    00:00 UTC in EM; the price range of the last quiet_hours hours in EM; the annual volatility of the
+    last RV_HOURS hours' 5-minute closes."""
     end = int(now.timestamp())
     qh = int(quiet_hours or 12)
     rows = bt._candles(bt.PERP[u], end - max(bt.VOL_DAYS * 24, qh) * 3600, end)
@@ -242,7 +309,8 @@ def market_now(u, spot, em, exp, now, quiet_hours=12):
     em_real = bt.expected_move(spot, sig, (exp - now).total_seconds() / 3600) if sig else None
     t0 = rows.get(end - end % 86400)
     return {"iv_rv": em / em_real if em_real else None, "pre_move": abs(spot - t0) / em if t0 else None,
-            "quiet_range": quiet_range([rows[t] for t in rows if end - qh * 3600 <= t < end], em, qh)}
+            "quiet_range": quiet_range([rows[t] for t in rows if end - qh * 3600 <= t < end], em, qh),
+            "rv24": bt.realized_sigma([rows[t] for t in sorted(rows) if end - RV_HOURS * 3600 <= t < end])}
 
 
 def market_filters(s, m):
@@ -323,6 +391,14 @@ def plan(u, now=None, s=None):
     p.update(expected_move=got["em"], atm=got["atm"])
     m = market_now(u, spot, got["em"], exp, now, s.get("quiet_hours"))
     p.update(iv_rv=m["iv_rv"], pre_move=m["pre_move"], quiet_range=m["quiet_range"])
+    iv = atm_iv(spot, got["atm"], (exp - now).total_seconds() / 3600,
+                book["call"][got["atm"]]["mark"], book["put"][got["atm"]]["mark"])
+    ivh = iv_history_now(s, exp, now)
+    rank = iv_rank(iv, ivh["hist"].get(u) or []) if ivh and ivh.get("hist") else None
+    iv_rv24 = iv / m["rv24"] if iv and m.get("rv24") else None
+    size, size_note = iv_size_rule(s, rank, iv_rv24)
+    p.update(iv_atm=iv, iv_rank=rank, iv_rv24=iv_rv24, size=size, size_note=size_note,
+             iv_rank_note=ivh.get("message") if ivh and not ivh.get("hist") else None)
     why = market_filters(s, m)
     if why:
         p["problems"].append(why)          # the legs are still filled in, to show what the trade would be
@@ -344,9 +420,10 @@ def plan(u, now=None, s=None):
     budget = _capital(s) * float(s["risk_pct"]) / 100
     if s["max_loss_usd"]:
         budget = min(budget, float(s["max_loss_usd"]))
-    lots = max(0, min(_lots_cap(s), int(budget / loss1)))
+    lots = int(max(0, min(_lots_cap(s), int(budget / loss1))) * size)   # IV sizing after every cap
     if lots < 1:
-        p["problems"].append("The capital is too small for one contract.")
+        p["problems"].append("The capital is too small for one contract"
+                             + (f" at {size:g}x size." if size < 1 else "."))
     for l in legs:
         l["contracts"] = lots
     p.update(lots=lots, credit=credit, width=width, entry_fees=fee1 * cv * lots, max_loss_usd=loss1 * lots,
@@ -399,6 +476,9 @@ def _enter(u, now, s):
         rm.log_decision(u, "IRON_CONDOR_SKIP", f"Iron condor {u} #{tid} skipped: {pz['message']}", None,
                         strategy="iron_condor")
         return
+    ivh = iv_history_now(s, expiry_for(start), now)
+    if ivh and ivh.get("computing") and now < start + timedelta(minutes=RETRY_MIN):
+        return                        # IV rank still being worked out: try again on the next pass
     try:
         p = plan(u, now, s)
     except Exception as e:     # missing quote, network: try again on the next pass, then give up for today
@@ -412,15 +492,17 @@ def _enter(u, now, s):
         tid = _insert(u, day, "skipped", {k: p.get(k) for k in ("expiry", "spot", "expected_move")}, s, note)
         rm.log_decision(u, "IRON_CONDOR_SKIP", f"Iron condor {u} #{tid} skipped: {note}", None, strategy="iron_condor")
         return
-    tid = _insert(u, day, "open", p, s)
+    tid = _insert(u, day, "open", p, s, p.get("size_note"))
     _checked[tid] = int(now.timestamp()) // bt.BAR      # first check on the next candle
     legs = ", ".join(f"{l['action']} {l['strike']:g}{'C' if l['leg'].endswith('call') else 'P'} @ {l['price']:,.2f}"
                      for l in p["legs"])
     rm.log_decision(u, "IRON_CONDOR_OPEN",
                     f"{STRUCTURES[s['structure']]} {u} #{tid} (paper): {legs}; {p['lots']} contracts, "
                     f"max loss {p['max_loss_usd']:.2f} USD"
-                    + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else ""),
-                    {"trade_id": tid, "iv_rv": p.get("iv_rv")}, strategy="iron_condor")
+                    + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else "")
+                    + (f"; {p['size_note']}" if p.get("size_note") else ""),
+                    {"trade_id": tid, "iv_rv": p.get("iv_rv"), "iv_atm": p.get("iv_atm"), "iv_rank": p.get("iv_rank"),
+                     "iv_rv24": p.get("iv_rv24"), "size": p.get("size")}, strategy="iron_condor")
 
 
 # ---------------------------------------------------------------- exit
@@ -548,10 +630,11 @@ def close_trade(tid, why="Closed by hand."):
 
 # ---------------------------------------------------------------- losing-streak pause
 _pause = {"key": None, "state": None, "running": False, "error_at": 0.0}
+_data_lock = threading.Lock()      # the pause and the IV history read the same cached days: one at a time
 
 
 def _pause_key(s, day):
-    rules = {k: s.get(k) for k in DEFAULTS if k not in ("enabled", "pause_days", "capital_pct", "max_lots")}
+    rules = {k: s.get(k) for k in DEFAULTS if k not in ("enabled", "pause_days", "capital_pct", "max_lots") + IV_KEYS}
     return day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
 
 
@@ -562,7 +645,8 @@ def _compute_pause(s, day, key):
         d = datetime.strptime(day, "%Y-%m-%d")
         frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
         to = (d - timedelta(days=1)).strftime("%Y-%m-%d")
-        rep = ib.run_backtest(frm, to, {**s, "pause_days": None})
+        with _data_lock:
+            rep = ib.run_backtest(frm, to, {**s, "pause_days": None, "iv_rank_below": None})
         paused, gap = bt.pause_check(rep["trades"], n, day)
         if gap is None:
             msg = f"Not enough settled days yet for the {n}-day pause - trading."
@@ -600,6 +684,58 @@ def pause_now(s, day, start=True):
     return {"computing": True, "day": day, "message": "Working out the losing-streak pause..."}
 
 
+_ivh = {"key": None, "hist": None, "running": False, "error": None, "error_at": 0.0}
+
+
+def _compute_iv_history(exp_day, hour, key):
+    import iron_condor_bt as ib
+    try:
+        d = datetime.strptime(exp_day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        jobs = [(u, d - timedelta(days=i)) for u in COINS for i in range(1, IV_RANK_DAYS + 1)]
+
+        def one(job):
+            try:
+                return job[0], ib.entry_iv(job[0], job[1], hour), None
+            except Exception as e:
+                return job[0], None, e
+        with _data_lock, ThreadPoolExecutor(4) as ex:
+            got = list(ex.map(one, jobs))
+        hist = {u: [iv for v, iv, _ in got if v == u and iv] for u in COINS}
+        errors = [e for _, _, e in got if e is not None]
+        msg = "IV rank: " + ", ".join(f"{u} {len(hist[u])} of the last {IV_RANK_DAYS} days" for u in COINS) + "."
+        _ivh.update(key=key, hist=hist, message=msg, error=str(errors[0]) if errors else None,
+                    error_at=time.time() if errors else 0.0)
+        if errors:
+            app_logger.log_error("iron_condor", f"Iron condor IV history: {len(errors)} days failed ({errors[0]})", None)
+    except Exception as e:
+        _ivh.update(key=key, hist=None, message=f"IV rank not available ({e}) - retrying.", error=str(e),
+                    error_at=time.time())
+        app_logger.log_error("iron_condor", f"Iron condor IV history failed: {e}", {"traceback": traceback.format_exc()})
+    finally:
+        _ivh["running"] = False
+
+
+def iv_history_now(s, exp, now=None, start=True):
+    """The entry IVs of the IV_RANK_DAYS expiry days before `exp` (the trade's expiry datetime) for the IV
+    rank: {"hist": {coin: [iv, ...]}, "message"}; {"computing": True, "message"} while a background thread
+    reads them from Delta's history (only settled days: the cache keeps whatever it fetched); None when the
+    IV-rank rule is off. start=False only reads."""
+    if not s.get("iv_rank_below"):
+        return None
+    now = now or datetime.now(timezone.utc)
+    ready_at = exp - timedelta(days=1) + timedelta(minutes=SETTLE_DELAY_MIN)    # the last of those days settled
+    if now < ready_at:
+        return {"computing": True, "message": f"IV rank: worked out from {ready_at:%d %b %H:%M} UTC."}
+    key = f"{exp:%Y-%m-%d}|{int(s['entry_hour_utc'])}"
+    if _ivh["key"] == key and _ivh["hist"] is not None and not (_ivh["error"] and time.time() - _ivh["error_at"] > 600):
+        return {"hist": _ivh["hist"], "message": _ivh.get("message")}
+    if start and not _ivh["running"]:
+        _ivh["running"] = True
+        threading.Thread(target=_compute_iv_history, args=(exp.strftime("%Y-%m-%d"), int(s["entry_hour_utc"]), key),
+                         daemon=True, name="ic-iv-history").start()
+    return {"computing": True, "message": f"IV rank: reading the last {IV_RANK_DAYS} days of option prices..."}
+
+
 # ---------------------------------------------------------------- loop / view
 def run_pass(now=None):
     now = now or datetime.now(timezone.utc)
@@ -609,6 +745,11 @@ def run_pass(now=None):
             pause_now(s, next_entry(s, now).strftime("%Y-%m-%d"))
         except Exception as e:
             app_logger.log_error("iron_condor", f"Iron condor pause: {e}", {"traceback": traceback.format_exc()})
+    if s["enabled"] and s.get("iv_rank_below"):
+        try:                                                    # also ahead of the entry
+            iv_history_now(s, expiry_for(next_entry(s, now)), now)
+        except Exception as e:
+            app_logger.log_error("iron_condor", f"Iron condor IV history: {e}", {"traceback": traceback.format_exc()})
     with db.begin() as conn:
         rows = conn.execute(select(ic_trades).where(ic_trades.c.status == "open")).all()
     jobs = [(_manage, t, t.underlying) for t in rows]           # also when switched off: an open trade must still finish

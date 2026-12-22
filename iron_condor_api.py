@@ -54,6 +54,9 @@ class SettingsIn(BaseModel):
     pause_days: Optional[int] = None           # losing-streak pause (null = off)
     min_quiet_range: Optional[float] = None    # quiet-day skip: range of the last quiet_hours < this x EM (null = off)
     quiet_hours: Optional[int] = None          # window of the quiet-day skip (default 12)
+    iv_rank_below: Optional[float] = None      # IV sizing: IV rank (30 days) below this (null = off)
+    iv_rv24_above: Optional[float] = None      # IV sizing: IV above this x the 24-hour realized volatility (null = off)
+    iv_size: Optional[float] = None            # IV sizing: share of the normal contracts on those days (0.1-1)
     risk_pct: Optional[float] = None
     max_loss_usd: Optional[float] = None       # null = no $ limit
     capital_pct: Optional[float] = None

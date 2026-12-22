@@ -16,6 +16,10 @@ Rules taken over from Daily Premium (see iron_condor_paper.DEFAULTS): the
 option-price filter (min_iv_rv / max_iv_rv), the "price already moved a lot
 today" skip (max_pre_move) and the losing-streak pause (pause_days). The
 quiet-day skip (min_quiet_range / quiet_hours) is a setting, off by default.
+IV sizing (iron_condor_paper.iv_size_rule): every trade carries its at-the-money
+IV, IV rank (vs the entry IVs of the 30 days before, read for the days before
+from_date too) and IV / 24-hour realized volatility; trades the rule picks take
+iv_size x the contracts, after every cap (size_mult, see daily_premium_bt._report).
 Research only, not in the paper trade (they did not help in 2025-2026): the
 24-hour trend tilt (tilt: the side the trend moves away from comes closer, the
 other goes further out) and the stop with part of the bought options held to
@@ -28,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 
 import daily_premium_bt as bt
 from iron_condor_paper import DEFAULTS, EXPIRY_HOUR, LAST_HOUR, market_filters, quiet_range
+from iron_condor_paper import IV_RANK_DAYS, RV_HOURS, atm_iv, iv_rank, iv_size_rule
 
 BAR = bt.BAR
 COINS = ("BTC", "ETH")
@@ -230,7 +235,8 @@ def market(bk, te, em, trend_hours=24, quiet_hours=12):
     return {"iv_rv": em / em_real if em_real else None,
             "pre_move": abs(S - t0) / em if t0 else 0.0,
             "up": (S > sum(hist) / len(hist)) if len(hist) >= th * 6 else None,
-            "quiet_range": quiet_range([bk.sp[t] for t in bk.sp if te - qh * 3600 <= t < te], em, qh)}
+            "quiet_range": quiet_range([bk.sp[t] for t in bk.sp if te - qh * 3600 <= t < te], em, qh),
+            "rv24": bt.realized_sigma([bk.sp[t] for t in sorted(bk.sp) if te - RV_HOURS * 3600 <= t < te])}
 
 
 def market_skip(s, m):
@@ -259,19 +265,49 @@ def one_day(u, day, s, variants=None):
             return {"skip": "no at-the-money straddle"}
         em = (bk.opt("C", atm)[te] + bk.opt("P", atm)[te]) / 0.8
         m = market(bk, te, em, s.get("trend_hours"), s.get("quiet_hours"))
+        iv = atm_iv(bk.sp[te], atm, (bk.d.texp - te) / 3600, bk.opt("C", atm)[te], bk.opt("P", atm)[te])
+        ivx = {"iv_atm": iv, "iv_rv24": iv / m["rv24"] if iv and m["rv24"] else None}
         if variants is None:
             why = market_skip(s, m)
             if why:
-                return {"skip": why}
+                return {"skip": why, **ivx}
         out = []
         for v in (variants or [s]):
             r = simulate(bk, v, te, em, atm, m["up"])
             r.update(entry_hour=h, iv_rv=m["iv_rv"], pre_move=m["pre_move"],
-                     trend=None if m["up"] is None else "up" if m["up"] else "down")
+                     trend=None if m["up"] is None else "up" if m["up"] else "down", **ivx)
             out.append(r)
         return out if variants is not None else out[0]
     finally:
         bk.d.save()
+
+
+def entry_iv(u, day, hour):
+    """The at-the-money IV (iron_condor_paper.atm_iv) at the entry hour of this expiry day; None without
+    prices. Read only for settled days (the cache keeps whatever it fetched)."""
+    h = int(hour)
+    te = int(day.timestamp()) + (h if h < bt.expiry_hour(u) else h - 24) * 3600
+    bk = Book(u, day, te)
+    try:
+        S = bk.sp.get(te)
+        atm = bk.atm(S, te) if S else None
+        if atm is None:
+            return None
+        return atm_iv(S, atm, (bk.d.texp - te) / 3600, bk.opt("C", atm)[te], bk.opt("P", atm)[te])
+    finally:
+        bk.d.save()
+
+
+def size_by_iv(s, trades, ivs):
+    """Puts iv_rank, size_mult and size_note on each trade. ivs: {(coin, 'YYYY-MM-DD'): entry IV} of every
+    coin-day with prices (skipped days too), including the IV_RANK_DAYS before the first trade."""
+    for t in trades:
+        d = datetime.strptime(t["day"], "%Y-%m-%d")
+        hist = [ivs.get((t["underlying"], (d - timedelta(days=i)).strftime("%Y-%m-%d"))) for i in range(1, IV_RANK_DAYS + 1)]
+        rank = iv_rank(t.get("iv_atm"), hist)
+        mult, why = iv_size_rule(s, rank, t.get("iv_rv24"))
+        t.update(iv_rank=rank, size_mult=mult, size_note=why)
+    return trades
 
 
 def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None):
@@ -286,24 +322,41 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
     d1 = min(d1, last)
     days = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
     jobs = [(u, d) for d in days for u in coins]
-    results, done = {}, 0
+    # the IV rank needs the entry IVs of the IV_RANK_DAYS before the first day
+    pre = [(u, d0 - timedelta(days=i)) for i in range(IV_RANK_DAYS, 0, -1) for u in coins] \
+        if s.get("iv_rank_below") and days else []
+    results, ivs, done = {}, {}, 0
     lock = threading.Lock()
 
-    def one(job):
+    def tick():
         nonlocal done
+        with lock:
+            done += 1
+            if progress:
+                progress(done, len(jobs) + len(pre))
+
+    def one_iv(job):
+        try:
+            v = entry_iv(job[0], job[1], s["entry_hour_utc"])
+        except Exception:
+            v = None
+        tick()
+        return job, v
+
+    def one(job):
         try:
             r = one_day(*job, s)
         except Exception as e:
             r = {"skip": f"data error: {e}"}
-        with lock:
-            done += 1
-            if progress:
-                progress(done, len(jobs))
+        tick()
         return job, r
 
     with ThreadPoolExecutor(4) as ex:
+        for (u, d), v in ex.map(one_iv, pre):
+            ivs[(u, d.strftime("%Y-%m-%d"))] = v
         for job, r in ex.map(one, jobs):
             results[job] = r
+            ivs[(job[0], job[1].strftime("%Y-%m-%d"))] = r.get("iv_atm")
     trades, skips = [], []
     for d in days:
         for u in coins:
@@ -313,6 +366,7 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
                               "reason": r["skip"]})
             else:
                 trades.append(r)
+    size_by_iv(s, trades, ivs)
     if s.get("pause_days"):
         trades = bt.pause_below_average(trades, s["pause_days"], skips)
     rs = {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd")}
@@ -320,5 +374,6 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
     sm = rep["summary"]
     sm["stop_loss_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "STOP_LOSS")
     sm["adjusted_trades"] = sum(1 for t in rep["trades"] if t.get("adjusted"))
+    sm["iv_sized_trades"] = sum(1 for t in rep["trades"] if t.get("size_mult", 1) < 1)
     rep["settings"] = s
     return rep
