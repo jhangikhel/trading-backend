@@ -32,6 +32,11 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
     - losing-streak pause (pause_days): no new trade on a day when the strategy's
       running result in R (its backtest over the last 40 days, so skipped trades
       still count) is below its average of the last pause_days settled days.
+  * Quiet-day skip (min_quiet_range, OFF by default): skip when the price's range
+    (high - low of the 5-minute closes) over the last quiet_hours hours is below
+    min_quiet_range x EM. Tested at 0.7 x over 12 hours: in 2025-2026 it cut the
+    big losses and raised the return, but on 2024 (not used to pick it) it cost a
+    third of the profit, so it is left off.
 
 Defaults (rules version 2, the 2025-2026 backtest with the Daily Premium rules):
 21:30 IST iron butterfly, wings 1.5 x EM, held to expiry (no take profit, stop or
@@ -70,13 +75,16 @@ RULES_VERSION = 2        # stored settings of an older version take the new defa
 DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entry_hour_utc": 16,
             "k": 0.8, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
             "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
+            "min_quiet_range": None, "quiet_hours": 12,
             "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "max_lots": 1000,
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "max_lots")
 LIMITS = {"k": (0.2, 3.0), "w": (0.25, 4.0), "trigger": (0.0, 3.0), "tp": (0.1, 0.95), "sl": (0.25, 10.0),
           "min_iv_rv": (0.1, 5.0), "max_iv_rv": (0.1, 5.0), "max_pre_move": (0.1, 10.0), "pause_days": (2, 30),
+          "min_quiet_range": (0.1, 3.0), "quiet_hours": (2, 48),
           "risk_pct": (0.5, 50.0), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000)}
-OPTIONAL = ("tp", "sl", "max_loss_usd", "min_iv_rv", "max_iv_rv", "max_pre_move", "pause_days")   # empty = off
+OPTIONAL = ("tp", "sl", "max_loss_usd", "min_iv_rv", "max_iv_rv", "max_pre_move", "pause_days",
+            "min_quiet_range")   # empty = off
 PAUSE_LOOKBACK_DAYS = 40   # days of backtested trades behind the losing-streak pause
 DONE = ("expired", "take_profit", "stop_loss", "closed")
 STRUCTURES = {"ic": "Iron condor", "fly": "Iron butterfly"}
@@ -120,7 +128,7 @@ def clean_settings(updates, base):
             v = float(v)
             if not lo <= v <= hi:
                 raise ValueError(f"{k} must be between {lo:g} and {hi:g}.")
-            v = int(v) if k in ("max_lots", "pause_days") else v
+            v = int(v) if k in ("max_lots", "pause_days", "quiet_hours") else v
         elif k == "max_loss_usd":
             v = float(v)
             if v < 10:
@@ -218,15 +226,23 @@ def tested_side(structure, legs, spot, em, trigger):
     return None
 
 
-def market_now(u, spot, em, exp, now):
-    """{iv_rv, pre_move} at live prices, measured as iron_condor_bt.market does: the straddle's expected
-    move / the move the last VOL_DAYS days of 5-minute closes imply; the move since 00:00 UTC in EM."""
+def quiet_range(closes, em, hours):
+    """High - low of the last `hours` hours of 5-minute closes, in EM; None with under half the candles."""
+    return (max(closes) - min(closes)) / em if em and len(closes) >= int(hours) * 6 else None
+
+
+def market_now(u, spot, em, exp, now, quiet_hours=12):
+    """{iv_rv, pre_move, quiet_range} at live prices, measured as iron_condor_bt.market does: the
+    straddle's expected move / the move the last VOL_DAYS days of 5-minute closes imply; the move since
+    00:00 UTC in EM; the price range of the last quiet_hours hours in EM."""
     end = int(now.timestamp())
-    rows = bt._candles(bt.PERP[u], end - bt.VOL_DAYS * 86400, end)
-    sig = bt.realized_sigma([rows[t] for t in sorted(rows) if t < end])
+    qh = int(quiet_hours or 12)
+    rows = bt._candles(bt.PERP[u], end - max(bt.VOL_DAYS * 24, qh) * 3600, end)
+    sig = bt.realized_sigma([rows[t] for t in sorted(rows) if end - bt.VOL_DAYS * 86400 <= t < end])
     em_real = bt.expected_move(spot, sig, (exp - now).total_seconds() / 3600) if sig else None
     t0 = rows.get(end - end % 86400)
-    return {"iv_rv": em / em_real if em_real else None, "pre_move": abs(spot - t0) / em if t0 else None}
+    return {"iv_rv": em / em_real if em_real else None, "pre_move": abs(spot - t0) / em if t0 else None,
+            "quiet_range": quiet_range([rows[t] for t in rows if end - qh * 3600 <= t < end], em, qh)}
 
 
 def market_filters(s, m):
@@ -241,6 +257,13 @@ def market_filters(s, m):
     if s.get("max_pre_move") and (m.get("pre_move") or 0) > float(s["max_pre_move"]):
         return (f"The price already moved {m['pre_move']:.2f}x the expected move since 00:00 UTC "
                 f"(max {float(s['max_pre_move']):g}x).")
+    if s.get("min_quiet_range"):
+        qh, lvl, q = int(s.get("quiet_hours") or 12), float(s["min_quiet_range"]), m.get("quiet_range")
+        if q is None:
+            return f"Quiet-day skip: not enough price history for the last {qh} hours."
+        if q < lvl:
+            return (f"Quiet market: the price moved only {q:.2f}x the expected move in the last {qh} hours "
+                    f"(needs {lvl:g}x).")
     return None
 
 
@@ -298,8 +321,8 @@ def plan(u, now=None, s=None):
         p["problems"].append(why)
         return p
     p.update(expected_move=got["em"], atm=got["atm"])
-    m = market_now(u, spot, got["em"], exp, now)
-    p.update(iv_rv=m["iv_rv"], pre_move=m["pre_move"])
+    m = market_now(u, spot, got["em"], exp, now, s.get("quiet_hours"))
+    p.update(iv_rv=m["iv_rv"], pre_move=m["pre_move"], quiet_range=m["quiet_range"])
     why = market_filters(s, m)
     if why:
         p["problems"].append(why)          # the legs are still filled in, to show what the trade would be

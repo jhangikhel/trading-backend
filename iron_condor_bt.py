@@ -14,7 +14,8 @@ to the rules the paper trade can run.
 
 Rules taken over from Daily Premium (see iron_condor_paper.DEFAULTS): the
 option-price filter (min_iv_rv / max_iv_rv), the "price already moved a lot
-today" skip (max_pre_move) and the losing-streak pause (pause_days).
+today" skip (max_pre_move) and the losing-streak pause (pause_days). The
+quiet-day skip (min_quiet_range / quiet_hours) is a setting, off by default.
 Research only, not in the paper trade (they did not help in 2025-2026): the
 24-hour trend tilt (tilt: the side the trend moves away from comes closer, the
 other goes further out) and the stop with part of the bought options held to
@@ -26,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import daily_premium_bt as bt
-from iron_condor_paper import DEFAULTS, EXPIRY_HOUR, LAST_HOUR, market_filters
+from iron_condor_paper import DEFAULTS, EXPIRY_HOUR, LAST_HOUR, market_filters, quiet_range
 
 BAR = bt.BAR
 COINS = ("BTC", "ETH")
@@ -214,19 +215,22 @@ def simulate(bk, s, te, em, atm, up=None):
             "reason": reason, "adjusted": adj_note, "fills": fills, "credit_ratio": credit / width}
 
 
-def market(bk, te, em, trend_hours=24):
-    """{iv_rv, pre_move, up} at the entry, as Daily Premium measures them: the straddle's expected move
-    / the move the last VOL_DAYS days of 5-minute swings imply; the move since 00:00 UTC in EM; price
-    above (True) / below (False) its trend_hours average, None without enough history."""
+def market(bk, te, em, trend_hours=24, quiet_hours=12):
+    """{iv_rv, pre_move, up, quiet_range} at the entry, as Daily Premium measures them: the straddle's
+    expected move / the move the last VOL_DAYS days of 5-minute swings imply; the move since 00:00 UTC in
+    EM; price above (True) / below (False) its trend_hours average, None without enough history; the
+    price range of the last quiet_hours hours in EM (iron_condor_paper.quiet_range)."""
     S = bk.sp[te]
     sig = bt.realized_sigma([bk.sp[t] for t in sorted(bk.sp) if te - bt.VOL_DAYS * 86400 <= t < te])
     em_real = bt.expected_move(S, sig, (bk.d.texp - te) / 3600) if sig else None
     th = int(trend_hours or 24)
     hist = [bk.sp[t] for t in sorted(bk.sp) if te - th * 3600 <= t < te]
     t0 = bk.sp.get(te - te % 86400)
+    qh = int(quiet_hours or 12)
     return {"iv_rv": em / em_real if em_real else None,
             "pre_move": abs(S - t0) / em if t0 else 0.0,
-            "up": (S > sum(hist) / len(hist)) if len(hist) >= th * 6 else None}
+            "up": (S > sum(hist) / len(hist)) if len(hist) >= th * 6 else None,
+            "quiet_range": quiet_range([bk.sp[t] for t in bk.sp if te - qh * 3600 <= t < te], em, qh)}
 
 
 def market_skip(s, m):
@@ -246,7 +250,7 @@ def one_day(u, day, s, variants=None):
     h = int(s["entry_hour_utc"])
     rel = h if h < EXPIRY_HOUR else h - 24          # hours from 00:00 UTC of the expiry day
     te = int(day.timestamp()) + rel * 3600
-    bk = Book(u, day, te, max(bt.VOL_DAYS * 24, int(s.get("trend_hours") or 24)))
+    bk = Book(u, day, te, max(bt.VOL_DAYS * 24, int(s.get("trend_hours") or 24), int(s.get("quiet_hours") or 12)))
     try:
         if bk.d.texp - BAR not in bk.sp or te not in bk.sp:
             return {"skip": "no price data"}
@@ -254,7 +258,7 @@ def one_day(u, day, s, variants=None):
         if atm is None:
             return {"skip": "no at-the-money straddle"}
         em = (bk.opt("C", atm)[te] + bk.opt("P", atm)[te]) / 0.8
-        m = market(bk, te, em, s.get("trend_hours"))
+        m = market(bk, te, em, s.get("trend_hours"), s.get("quiet_hours"))
         if variants is None:
             why = market_skip(s, m)
             if why:

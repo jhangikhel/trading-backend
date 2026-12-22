@@ -52,6 +52,8 @@ class SettingsIn(BaseModel):
     max_iv_rv: Optional[float] = None          # skip when options are expensive (null = off)
     max_pre_move: Optional[float] = None       # skip after a big move since 00:00 UTC (null = off)
     pause_days: Optional[int] = None           # losing-streak pause (null = off)
+    min_quiet_range: Optional[float] = None    # quiet-day skip: range of the last quiet_hours < this x EM (null = off)
+    quiet_hours: Optional[int] = None          # window of the quiet-day skip (default 12)
     risk_pct: Optional[float] = None
     max_loss_usd: Optional[float] = None       # null = no $ limit
     capital_pct: Optional[float] = None
