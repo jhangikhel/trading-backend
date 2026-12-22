@@ -47,6 +47,9 @@ class SettingsIn(BaseModel):
     k: Optional[float] = None
     w: Optional[float] = None
     tp: Optional[float] = None
+    strike_rule: Optional[str] = None
+    short_premium: Optional[float] = None
+    size_from_em_strikes: Optional[bool] = None
     risk_pct: Optional[float] = None
     capital_pct: Optional[float] = None
     max_lots: Optional[int] = None
@@ -80,6 +83,9 @@ class BacktestIn(BaseModel):
     k: Optional[float] = Field(None, ge=0.25, le=3)
     w: Optional[float] = Field(None, ge=0.25, le=4)
     tp: Optional[float] = Field(None, ge=0, le=0.95)
+    strike_rule: Optional[str] = Field(None, pattern="^(em|premium)$")
+    short_premium: Optional[float] = Field(None, ge=0.03, le=0.5)
+    size_from_em_strikes: Optional[bool] = None
     risk_pct: Optional[float] = Field(None, ge=0.5, le=50)
     em_source: Optional[str] = None
     max_credit_ratio: Optional[float] = None

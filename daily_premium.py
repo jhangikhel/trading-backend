@@ -12,7 +12,8 @@ Each pass (at most every CHECK_SECONDS):
   2. Take profit: when buying the spread back (ask of the short - bid of the
      longs) costs <= (1 - TP) x the credit received, the shorts are bought
      back first, then the longs sold.
-  3. Entry: if enabled, between ENTRY_HOUR:00 and ENTRY_HOUR:ENTRY_WINDOW_MIN
+  3. Entry (strikes: strike_rule "premium" sells the option priced about short_premium x the
+     expected move, sized as the K x EM spread would be; "em" sells K x EM away): if enabled, between ENTRY_HOUR:00 and ENTRY_HOUR:ENTRY_WINDOW_MIN
      UTC for each entry hour (default 02:00, 04:00, 05:00, 06:00, 07:00), one credit spread per
      underlying - skipped while that coin's earlier trade is still open (the side away from the
      24-hour trend; or a full iron condor with sides=both) on the option
@@ -50,7 +51,7 @@ SOURCE = "daily_premium"
 LIVE_PHRASE = "SELL OPTIONS"
 
 SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 1000}
-LIMITS = {"entry_hour_utc": (0, 17), "k": (0.25, 3.0), "w": (0.25, 4.0), "tp": (0.0, 0.95),
+LIMITS = {"entry_hour_utc": (0, 17), "k": (0.25, 3.0), "short_premium": (0.03, 0.5), "w": (0.25, 4.0), "tp": (0.0, 0.95),
           "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
           "max_trades_per_day": (1, 20)}
 
@@ -106,7 +107,10 @@ def save_settings(updates, phrase=None):
                 v = float(v)
                 if v <= 0:
                     raise ValueError(f"{k} must be positive (or empty for off)")
-        elif k == "enabled":
+        elif k == "strike_rule":
+            if v not in ("em", "premium"):
+                raise ValueError("strike_rule must be em or premium")
+        elif k in ("enabled", "size_from_em_strikes"):
             v = bool(v)
         new[k] = v
     going_live = new["mode"] == "live" and new["enabled"] and not (cur["mode"] == "live" and cur["enabled"])
@@ -232,9 +236,30 @@ def plan(u, s=None, mode=None):
         widths = {side: widths[side]}
     else:
         out["side"] = "both"
+    cv = bt.CONTRACT_VALUE[u]
+    size_per_lot = None   # premium rule: contracts counted from the K x EM spread (same size as before)
+    if s.get("strike_rule", "em") == "premium":
+        em_credit = sum(q["bid"] if a == "sell" else -q["ask"] for _, q, a, _ in legs)
+        em_fees = sum(bt.fee(spot, q["bid"] if a == "sell" else q["ask"]) for _, q, a, _ in legs)
+        if s.get("size_from_em_strikes", True):
+            size_per_lot = (max(widths.values()) - em_credit + em_fees) * cv
+        out["em_strikes"] = {n: st for n, _, _, st in legs}
+        p_ = float(s.get("short_premium") or 0.16)
+        longs, shorts, widths = [], [], {}
+        for side_ in [x for x in ("put", "call") if any(l[0].endswith(x) for l in legs)]:
+            book, q_ = (calls, 1) if side_ == "call" else (puts, -1)
+            got = bt.premium_strikes(spot, em, {x: book[x].get("mark") for x in book}, q_, p_, w_, bt.STEP[u])
+            if not got:
+                out["problems"].append(f"No {side_} option priced near {p_:g} x the expected move "
+                                       f"({p_ * em:.2f}).")
+                return out
+            ks, kl = got
+            longs.append((f"long_{side_}", book[kl], "buy", kl))
+            shorts.append((f"short_{side_}", book[ks], "sell", ks))
+            widths[side_] = abs(kl - ks)
+        legs = longs + shorts   # longs first: a short is never held uncovered
     credit = sum(q["bid"] if a == "sell" else -q["ask"] for _, q, a, _ in legs)
     width = max(widths.values())
-    cv = bt.CONTRACT_VALUE[u]
     fees = sum(bt.fee(spot, q["bid"] if a == "sell" else q["ask"]) for _, q, a, _ in legs)
     out["legs"] = [{"leg": n, "symbol": q["symbol"], "strike": st, "action": a, "bid": q["bid"], "ask": q["ask"],
                     "mark": q.get("mark")} for n, q, a, st in legs]
@@ -253,11 +278,12 @@ def plan(u, s=None, mode=None):
         return out
     capital = equity * float(s["capital_pct"]) / 100
     per_lot = (width - credit) * cv + fees * cv
-    lots = int(capital * float(s["risk_pct"]) / 100 // per_lot) if per_lot > 0 else 0
+    sz = size_per_lot if size_per_lot and size_per_lot > 0 else per_lot
+    lots = int(capital * float(s["risk_pct"]) / 100 // sz) if sz > 0 else 0
     cap = min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
-    if s.get("max_risk_usd") and per_lot > 0:   # $ cap: the trade's max loss never above max_risk_usd
-        cap = min(cap, int(float(s["max_risk_usd"]) // per_lot))
-    out.update(capital=capital, max_loss_per_lot=per_lot, lots_by_risk=lots, lots_cap=cap)
+    if s.get("max_risk_usd") and sz > 0:   # $ cap: the trade's max loss never above max_risk_usd
+        cap = min(cap, int(float(s["max_risk_usd"]) // sz))
+    out.update(capital=capital, max_loss_per_lot=per_lot, size_loss_per_lot=sz, lots_by_risk=lots, lots_cap=cap)
     lots = min(lots, cap)
     out["lots"] = lots
     if lots < 1:

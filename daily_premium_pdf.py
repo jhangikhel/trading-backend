@@ -138,7 +138,7 @@ def _example_table(r, P):
 def _is_default(st):
     import daily_premium_bt as bt
     d = bt.DEFAULTS
-    keys = ("k", "w", "tp", "risk_pct", "sides", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd")
+    keys = ("k", "w", "tp", "strike_rule", "short_premium", "risk_pct", "sides", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd")
     return (sorted(st.get("entry_hours_utc") or []) == sorted(d["entry_hours_utc"])
             and all(str(st.get(k)) == str(d[k]) for k in keys) and sorted(st["underlyings"]) == ["BTC", "ETH"])
 
@@ -202,12 +202,16 @@ def build_pdf(report, path=None):
              ["Entry times (IST)", hours_ist + " - one trade per coin at a time"
               + (f", at most {st['max_trades_per_day']} trades a day" if st.get("max_trades_per_day") else "")],
              ["What is sold", trend_rule],
-             ["Short strike", f"{st['k']}x the expected move (at-the-money straddle) from the price"],
+             ["Short strike", (f"the option whose price is about {float(st.get('short_premium') or 0.16):g}x the expected move "
+                               f"(at-the-money straddle)" if st.get("strike_rule") == "premium" else
+                               f"{st['k']}x the expected move (at-the-money straddle) from the price")],
              ["Protection", f"long option {st['w']}x the move further out - fixes the maximum loss"],
              ["Take profit", f"when {round(float(st['tp']) * 100)}% of the premium is kept, else settle at 17:30"],
              ["Stop-loss", ("dollar stop (below)" if st.get("usd_stop") else "none - the protective option is the stop") if not st.get("sl_x") else
               f"close when buying back costs {st['sl_x']}x the premium"],
-             ["Size", f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding"
+             ["Size", (f"contracts as for the {st['k']}x-move spread: its max loss {st['risk_pct']}% of the strategy capital, compounding"
+                       if st.get("strike_rule") == "premium" and st.get("size_from_em_strikes", True) else
+                       f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding")
                       + (f", but never more than ${float(st['max_risk_usd']):,.0f} per trade" if st.get("max_risk_usd") else "")]]
     if st.get("daily_limit_usd") or st.get("daily_limit_pct"):
         lim = f"the higher of ${float(st.get('daily_limit_usd') or 0):,.0f} and {float(st.get('daily_limit_pct') or 0):g}% of the capital"

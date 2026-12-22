@@ -89,9 +89,14 @@ BAR = 300
 DEFAULTS = {
     "entry_hours_utc": [2, 4, 5, 6, 7],  # 07:30, 09:30, 10:30, 11:30, 12:30 IST; one trade per coin at a time
     "entry_hour_utc": 6,     # (single entry, used per trade inside simulate_day)
-    "k": 1.0,                # short strike at K x expected move
+    "k": 1.0,                # short strike at K x expected move (strike_rule "em"; also sets the size, see below)
     "w": 1.0,                # wing W x expected move beyond the short
-    "tp": 0.7,               # take profit when 70% of the credit is kept
+    "strike_rule": "premium",  # "premium": sell the strike whose option price is short_premium x expected move
+                               # (closer to the price than K x EM) / "em": sell the strike K x EM away
+    "short_premium": 0.16,   # premium rule: the short option's price as a share of the expected move
+    "size_from_em_strikes": True,  # premium rule: contracts counted from the K x EM spread's max loss, so the
+                                   # trade has the same number of contracts as with strike_rule "em"
+    "tp": 0.8,               # take profit when 80% of the credit is kept
     "risk_pct": 10.0,        # max loss of one trade, % of the strategy capital (per coin)
     "capital_pct": 20.0,     # share of the account the strategy uses
     "underlyings": ["BTC", "ETH"],
@@ -149,6 +154,34 @@ def pick_strikes(spot, em, calls, puts, k, w, step):
     if not lc or not lp:
         return None
     return {"short_call": short_call, "long_call": lc[0], "short_put": short_put, "long_put": lp[-1]}
+
+
+PREMIUM_TOLERANCE = 0.35   # the nearest option price must be within 35% of the target, else no trade
+
+
+def premium_short(spot, em, marks, q, p):
+    """The out-of-the-money strike whose option price is nearest p x em (None if no price
+    is within PREMIUM_TOLERANCE of it). marks: {strike: price}; q = +1 calls, -1 puts."""
+    target = p * em
+    otm = [z for z in marks if (z - spot) * q > 0 and marks[z]]
+    if not otm:
+        return None
+    ks = min(otm, key=lambda z: abs(marks[z] - target))
+    return ks if abs(marks[ks] - target) <= PREMIUM_TOLERANCE * target else None
+
+
+def premium_strikes(spot, em, marks, q, p, w, step):
+    """Premium rule for one side. marks: {strike: option price} of that side's listed
+    options; q = +1 for calls, -1 for puts. Short: the out-of-the-money strike whose price
+    is nearest p x em; long: the first strike at least max(step, w x em) beyond it.
+    Returns (short, long) or None."""
+    ks = premium_short(spot, em, marks, q, p)
+    if ks is None:
+        return None
+    far = [z for z in marks if (z - (ks + q * max(step, w * em))) * q >= 0]
+    if not far:
+        return None
+    return ks, (min(far) if q > 0 else max(far))
 
 
 def coin_kw(s, u):
@@ -250,6 +283,37 @@ class Day:
 
 
 # ---------------------------------------------------------------- one day
+def _side_marks(d, typ, k0, q, spot, te, target, step, tries=60):
+    """Option prices at entry for the out-of-the-money strikes around k0 (the K x EM short):
+    walks toward the price until an option costs at least the target, and away from it
+    while options still cost more than the target. {strike: price}."""
+    marks = {}
+
+    def look(k):
+        s_ = d.option(typ, k, need_from=te)
+        if s_ and te in s_:
+            marks[k] = s_[te]
+            return s_[te]
+        return None
+
+    look(k0)
+    k = k0
+    for _ in range(tries):         # toward the price
+        k -= q * step
+        if (k - spot) * q <= 0:
+            break
+        m = look(k)
+        if m is not None and m >= target:
+            break
+    k = k0
+    for _ in range(tries):         # away from the price, only while every option seen costs more
+        if marks and min(marks.values()) <= target:
+            break
+        k += q * step
+        look(k)
+    return marks
+
+
 def simulate_day(u, day, s):
     """Returns a trade dict (per 1 coin of the underlying) or a skip dict.
     `day` is the option's expiry day; an entry hour after that coin's expiry
@@ -305,6 +369,32 @@ def simulate_day(u, day, s):
             trend_avg = sum(hist) / len(hist)
             up = spot > trend_avg
             legs = [l for l in legs if l[0] == ("P" if up else "C")]
+        def cost_in(legs):
+            c = f = 0.0
+            for typ, ks, kl, a, b in legs:
+                ps, pl = a[te], b[te]
+                c += (ps - half_spread(u, ps)) - (pl + half_spread(u, pl))
+                f += fee(spot, ps) + fee(spot, pl)
+            return max(abs(kl - ks) for typ, ks, kl, a, b in legs) - c + f
+        em_max_loss = cost_in(legs)   # the K x EM spread: sets the size when size_from_em_strikes
+        if s.get("strike_rule", "em") == "premium":
+            new = []
+            for typ, ks, kl, a, b in legs:
+                q = 1 if typ == "C" else -1
+                marks = _side_marks(d, typ, ks, q, spot, te, float(s["short_premium"]) * em, step)
+                ks2 = premium_short(spot, em, marks, q, float(s["short_premium"]))
+                if ks2 is None:
+                    return {"skip": "no option priced near the target"}
+                kl2, b2 = d.first_listed(typ, ks2 + q * max(step, w * em), q, te)
+                if kl2 is None:
+                    return {"skip": "wing strikes not listed"}
+                new.append((typ, ks2, kl2, d.option(typ, ks2, need_from=te), b2))
+            legs = new
+            for typ, ks, kl, a, b in legs:
+                if typ == "C":
+                    sc, lc = ks, kl
+                else:
+                    sp_, lp = ks, kl
         credit = fees = spread_in = 0.0
         for typ, ks, kl, a, b in legs:
             ps, pl = a[te], b[te]
@@ -370,7 +460,7 @@ def simulate_day(u, day, s):
             fills.append({"leg": f"short_{name}", "strike": ks, "action": "sell", "entry": ps - half_spread(u, ps), "exit": xs})
             fills.append({"leg": f"long_{name}", "strike": kl, "action": "buy", "entry": pl + half_spread(u, pl), "exit": xl})
         # loss used for sizing: the full max loss, or (size_on_stop) the loss at the stop
-        size_loss = max_loss
+        size_loss = em_max_loss if s.get("strike_rule", "em") == "premium" and s.get("size_from_em_strikes", True) else max_loss
         if sl_x and s.get("size_on_stop"):
             size_loss = min(max_loss, (sl_x - 1) * credit + 2 * fees)
         return {"underlying": u, "day": day.strftime("%Y-%m-%d"), "entry_time": _iso(te), "exit_time": _iso(xt),
