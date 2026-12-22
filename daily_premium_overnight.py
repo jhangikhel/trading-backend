@@ -343,15 +343,19 @@ def _enter(now):
 
 # ---------------------------------------------------------------- exit
 def _finish(t, status, spot, exits, note=None):
-    """exits: {leg name: price}; books P&L and fees of entry + exit."""
+    """exits: {leg name: price}; books P&L and fees of entry + exit. A leg already closed by hand
+    (close_legs: exit_price / exit_spot) keeps its own exit."""
     cv, lots = bt.CONTRACT_VALUE[U], t.lots
     pnl = fees = 0.0
     legs = []
     for l in t.legs:
-        x = float(exits[l["leg"]])
+        if l.get("exit_price") is not None:
+            x, s = float(l["exit_price"]), l.get("exit_spot") or spot
+        else:
+            x, s = float(exits[l["leg"]]), spot
         pnl += (l["price"] - x if l["action"] == "sell" else x - l["price"]) * cv * lots
-        fees += (bt.fee(t.spot, l["price"]) + bt.fee(spot, x)) * cv * lots
-        legs.append({**l, "exit_price": x})
+        fees += (bt.fee(t.spot, l["price"]) + bt.fee(s, x)) * cv * lots
+        legs.append({**l, "exit_price": x, "exit_spot": s})
     with db.begin() as conn:
         n = conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status == "open").values(
             status=status, legs=legs, pnl_usd=pnl - fees, fees_usd=fees, note=note, closed_at=db.now_utc())).rowcount
@@ -393,6 +397,8 @@ def close_trade(t, why="manual"):
     ask_leg = lambda l: (q.get(l["symbol"]) or {})
     exits = {}
     for l in t.legs:
+        if l.get("exit_price") is not None:
+            continue                   # closed by hand earlier: _finish keeps its exit
         x = ask_leg(l).get("ask" if l["action"] == "sell" else "bid")
         if l["action"] == "sell" and not x:
             raise ValueError("No seller for the sold option right now - try again in a minute.")
@@ -400,6 +406,33 @@ def close_trade(t, why="manual"):
     spot = om.spot(U) or t.spot
     pnl = _finish(t, "closed", spot, exits, why)
     return {"ok": True, "message": f"Overnight ETH call spread #{t.id} closed (paper): P&L {pnl:.2f} USD"}
+
+
+def close_legs(t, names, why="manual"):
+    """Close some legs of an open paper trade at the live bid/ask; the trade stays open with the rest.
+    The closed legs get exit_price / exit_spot; _finish books them when the trade ends."""
+    if datetime.now(timezone.utc) >= _utc(t.expiry):
+        raise ValueError("The option has expired; the trade settles by itself within a few minutes.")
+    q = om.tickers(U)
+    spot = om.spot(U) or t.spot
+    legs, done = [], []
+    for l in t.legs:
+        if l["leg"] in names and l.get("exit_price") is None:
+            x = (q.get(l["symbol"]) or {}).get("ask" if l["action"] == "sell" else "bid")
+            if l["action"] == "sell" and not x:
+                raise ValueError("No seller for the sold option right now - try again in a minute.")
+            l = {**l, "exit_price": float(x or 0.0), "exit_spot": spot}
+            done.append(f"{l['action']} {l['strike']:g} @ {l['exit_price']:g}")
+        legs.append(l)
+    if not done:
+        raise ValueError("Nothing to close: those legs are already closed.")
+    note = ((t.note + " ") if t.note else "") + f"{why}: closed {', '.join(done)} at ETH {spot:,.2f}."
+    with db.begin() as conn:
+        conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status == "open").values(
+            legs=legs, note=note))
+    rm.log_decision(U, "DAILY_PREMIUM_CLOSE", f"Overnight ETH call spread #{t.id}: {note}", {"trade_id": t.id},
+                    strategy="daily_premium")
+    return {"ok": True, "message": f"Overnight ETH call spread #{t.id}: closed {', '.join(done)} (paper)."}
 
 
 def run_pass(now=None):
