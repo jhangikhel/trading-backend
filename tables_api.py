@@ -355,20 +355,203 @@ def _run_summary(run_id):
     return s
 
 
+# ---------------------------------------------------------------- backtest report selection
+# The backtest report's chip bar: one selection narrows the whole report (trade
+# log, by symbol, by tier, summary, equity curve). Every value list is a comma
+# list; values inside one list are OR-ed, the lists are AND-ed. Nothing chosen
+# = the whole run, served from the stored summary as before.
+BT_RESULTS = ("win", "loss", "time", "open")
+
+
+def _bt_result(t):
+    """win / loss / time / open, counted the same way as strategy_core._stats."""
+    reason = t.get("exit_reason")
+    if reason in strategy_core.EXIT_REASONS or reason == "LOCK_STOP":
+        return "win"
+    return {"SL": "loss", "TIME": "time", "OPEN": "open"}.get(reason)
+
+
+def _csv(v):
+    return [x.strip() for x in str(v).split(",") if x.strip()] if v else []
+
+
+def bt_selection(symbols: str | None = Query(None, description="comma list, e.g. BTCUSD,ETHUSD"),
+                 sides: str | None = Query(None, description="BUY and/or SELL"),
+                 results: str | None = Query(None, description="comma list of win, loss, time, open"),
+                 exit_reasons: str | None = Query(None, description="comma list, e.g. T2,T3"),
+                 strategies: str | None = Query(None, description="comma list, e.g. price_action,smc"),
+                 entry_from: str | None = Query(None, description="first entry day (IST), YYYY-MM-DD"),
+                 entry_to: str | None = Query(None, description="last entry day (IST), YYYY-MM-DD")) -> dict:
+    """FastAPI dependency: the report selection, {} when nothing is chosen."""
+    sel = {k: _csv(v) for k, v in (("symbols", symbols), ("sides", sides), ("results", results),
+                                    ("exit_reasons", exit_reasons), ("strategies", strategies)) if _csv(v)}
+    bad = [r for r in sel.get("results", []) if r not in BT_RESULTS]
+    if bad:
+        raise HTTPException(400, f"Unknown result: {bad[0]} (use {', '.join(BT_RESULTS)})")
+    if entry_from:
+        sel["entry_from"] = listing.parse_time(entry_from)
+    if entry_to:
+        sel["entry_to"] = listing.parse_time(entry_to) + timedelta(days=1)  # the whole last day
+    if sel.get("entry_from") and sel.get("entry_to") and sel["entry_to"] <= sel["entry_from"]:
+        raise HTTPException(400, "Entry 'to' day must not be before the 'from' day.")
+    return sel
+
+
+def _bt_trades(run_id, summary):
+    """Every trade of the run as the trade log shows it. Single-strategy runs
+    don't store a strategy per trade: they get the run's."""
+    with db.begin() as conn:
+        rows = conn.execute(select(backtest_trades.c.seq, backtest_trades.c.trade_json)
+                            .where(backtest_trades.c.run_id == run_id).order_by(backtest_trades.c.seq)).all()
+    out = [_bt_row(r) for r in rows]
+    for t in out:
+        t.setdefault("strategy", summary.get("strategy"))
+    return out
+
+
+def _bt_select(trades_, sel):
+    def keep(t):
+        if "symbols" in sel and t.get("symbol") not in sel["symbols"]:
+            return False
+        if "sides" in sel and t.get("side") not in sel["sides"]:
+            return False
+        if "results" in sel and _bt_result(t) not in sel["results"]:
+            return False
+        if "exit_reasons" in sel and t.get("exit_reason") not in sel["exit_reasons"]:
+            return False
+        if "strategies" in sel and t.get("strategy") not in sel["strategies"]:
+            return False
+        if "entry_from" in sel or "entry_to" in sel:
+            if not t.get("entry_time"):
+                return False
+            at = listing.parse_time(t["entry_time"])
+            if "entry_from" in sel and at < sel["entry_from"]:
+                return False
+            if "entry_to" in sel and at >= sel["entry_to"]:
+                return False
+        return True
+    return [t for t in trades_ if keep(t)]
+
+
+def _bt_stats(group):
+    wins, losses, win_rate = strategy_core._stats(group)
+    return {"trades": len(group), "wins": len(wins), "losses": len(losses),
+            "time_exits": len(group) - len(wins) - len(losses), "win_rate": round(win_rate, 1),
+            "total_pnl": round(sum(t.get("pnl") or 0 for t in group), 2)}, wins
+
+
+def _bt_selection_report(stored, picked, all_count):
+    """Summary + equity curve of the chosen trades. Each trade keeps the P&L it
+    had in the full run (its size came from the run's equity at the time); the
+    curve adds them up in exit order from the starting capital."""
+    start = float(stored.get("start_capital") or strategy_core.START_CAPITAL)
+    equity = peak = start
+    max_dd = 0.0
+    curve = [{"time": stored.get("from_date"), "equity": round(start, 2)}]
+    for t in sorted(picked, key=lambda t: (str(t.get("exit_time") or t.get("entry_time") or ""), t["seq"])):
+        equity += float(t.get("pnl") or 0)
+        peak = max(peak, equity)
+        max_dd = max(max_dd, (peak - equity) / peak * 100 if peak > 0 else 0)
+        curve.append({"time": t.get("exit_time") or t.get("entry_time"), "equity": round(equity, 2)})
+
+    overall, wins = _bt_stats(picked)
+    bars = lambda group: round(sum(t.get("bars_held") or 0 for t in group) / len(group), 1) if group else None
+    by_symbol = {}
+    for symbol in list(stored.get("by_symbol") or {}) + sorted({t.get("symbol") for t in picked} - set(stored.get("by_symbol") or {})):
+        st = [t for t in picked if t.get("symbol") == symbol]
+        stats, sw = _bt_stats(st)
+        by_symbol[symbol] = {**stats, "avg_bars_to_win": bars(sw)}
+    tiers = list(stored.get("by_confluence_tier") or stored.get("by_tier") or {})
+    tiers += sorted({str(t.get("confluence_tier")) for t in picked if t.get("confluence_tier")} - set(tiers))
+    by_tier = {}
+    for tier in tiers:
+        stats, _ = _bt_stats([t for t in picked if t.get("confluence_tier") == tier])
+        by_tier[tier] = {k: stats[k] for k in ("trades", "wins", "losses", "win_rate", "total_pnl")}
+    by_strategy = {}
+    for name in sorted({t.get("strategy") for t in picked if t.get("strategy")}):
+        stats, _ = _bt_stats([t for t in picked if t.get("strategy") == name])
+        by_strategy[name] = stats
+
+    gross_win = sum(t["pnl"] for t in picked if (t.get("pnl") or 0) > 0)
+    gross_loss = sum(-t["pnl"] for t in picked if (t.get("pnl") or 0) < 0)
+    summary = {
+        **stored,
+        "final_equity": round(equity, 2),
+        "total_return_pct": round((equity - start) / start * 100, 2) if start else 0.0,
+        "total_trades": len(picked), "wins": overall["wins"], "losses": overall["losses"],
+        "time_exits": len([t for t in picked if t.get("exit_reason") == "TIME"]),
+        "open_trades": len([t for t in picked if t.get("exit_reason") == "OPEN"]),
+        "win_rate_pct": overall["win_rate"], "max_drawdown_pct": round(max_dd, 2),
+        "avg_bars_to_win_1h": bars(wins), "avg_hours_to_win": bars(wins),
+        "profit_factor": round(gross_win / gross_loss, 2) if gross_loss else None,
+        "expectancy_r_per_trade": round(sum(t.get("r_multiple") or 0 for t in picked) / len(picked), 3) if picked else 0.0,
+        "total_fees": round(sum(t.get("fees") or 0 for t in picked), 2),
+        "by_symbol": by_symbol, "by_confluence_tier": by_tier, "by_strategy": by_strategy,
+        "selected": True, "selected_trades": len(picked), "all_trades": all_count,
+    }
+    timeframe = stored.get("timeframe") or "1h"
+    if timeframe in strategy_core.TIMEFRAMES:
+        strategy_core.per_hour(summary, timeframe)
+    return summary, curve
+
+
+def _bt_selected(run_id, sel):
+    """(stored summary, chosen trades, all trades) of a run."""
+    stored = _run_summary(run_id)
+    all_trades = _bt_trades(run_id, stored)
+    return stored, _bt_select(all_trades, sel), all_trades
+
+
+BT_KINDS = {"seq": "number", "symbol": "text", "side": "text", "entry_time": "text", "exit_time": "text",
+            "exit_reason": "text", "pnl": "number"}
+
+
 @router.get("/backtest/runs/{run_id}/trades", summary="Trade log of one backtest run (paged)")
-def backtest_trades_page(run_id: str, p: GridParams = Depends(grid_params)):
+def backtest_trades_page(run_id: str, p: GridParams = Depends(grid_params), sel: dict = Depends(bt_selection)):
+    if not p.sort:
+        p.sort, p.order = "seq", "asc"
+    if sel:
+        _, picked, _ = _bt_selected(run_id, sel)
+        bar = {k: (lambda key: lambda i, v: i.get(key) == v)(k) for k in ("symbol", "side", "exit_reason")}
+        return query_list(picked, p, BT_KINDS, search=("symbol", "exit_reason"), bar=bar, default_sort="seq",
+                          sums=("pnl",))
     _run_summary(run_id)  # 404 for unknown runs
     bar = {"symbol": _eq(backtest_trades.c.symbol), "side": _eq(backtest_trades.c.side),
            "exit_reason": _eq(backtest_trades.c.exit_reason)}
-    if not p.sort:
-        p.sort, p.order = "seq", "asc"
     return query_table(backtest_trades, p, BT_COLUMNS, search=("symbol", "exit_reason"), bar=bar,
                        default_sort="seq", base_where=backtest_trades.c.run_id == run_id, row=_bt_row, sums=("pnl",))
 
 
+@router.get("/backtest/runs/{run_id}/selection",
+            summary="Summary, equity curve and filter choices of one backtest run for a selection")
+def backtest_selection(run_id: str, sel: dict = Depends(bt_selection)):
+    """facets: the values the run's trades have (the chips to offer).
+    summary / equity_curve: recomputed for the selection; null with no selection
+    (the stored ones apply)."""
+    stored, picked, all_trades = _bt_selected(run_id, sel)
+    facets = {
+        "symbols": [s for s in (stored.get("by_symbol") or {}) if any(t.get("symbol") == s for t in all_trades)]
+                   + sorted({t.get("symbol") for t in all_trades if t.get("symbol")} - set(stored.get("by_symbol") or {})),
+        "sides": [s for s in ("BUY", "SELL") if any(t.get("side") == s for t in all_trades)],
+        "results": [r for r in BT_RESULTS if any(_bt_result(t) == r for t in all_trades)],
+        "exit_reasons": [r for r in ("T1", "T2", "T3", "LOCK_STOP", "SL", "TIME", "OPEN")
+                         if any(t.get("exit_reason") == r for t in all_trades)]
+                        + sorted({str(t.get("exit_reason")) for t in all_trades if t.get("exit_reason")}
+                                 - {"T1", "T2", "T3", "LOCK_STOP", "SL", "TIME", "OPEN"}),
+        "strategies": sorted({t.get("strategy") for t in all_trades if t.get("strategy")}),
+    }
+    if not sel:
+        return {"facets": facets, "summary": None, "equity_curve": None}
+    summary, curve = _bt_selection_report(stored, picked, len(all_trades))
+    return {"facets": facets, "summary": summary, "equity_curve": curve}
+
+
 @router.get("/backtest/runs/{run_id}/by-symbol", summary="Per-symbol stats of one backtest run (paged)")
-def backtest_by_symbol(run_id: str, p: GridParams = Depends(grid_params)):
+def backtest_by_symbol(run_id: str, p: GridParams = Depends(grid_params), sel: dict = Depends(bt_selection)):
     s = _run_summary(run_id)
+    if sel:
+        _, picked, all_trades = _bt_selected(run_id, sel)
+        s, _ = _bt_selection_report(s, picked, len(all_trades))
     items = [{"symbol": k, **v} for k, v in (s.get("by_symbol") or {}).items()]
     kinds = {"symbol": "text", "trades": "number", "wins": "number", "losses": "number", "time_exits": "number",
              "win_rate": "number", "total_pnl": "number", "avg_bars_to_win": "number"}
@@ -376,8 +559,11 @@ def backtest_by_symbol(run_id: str, p: GridParams = Depends(grid_params)):
 
 
 @router.get("/backtest/runs/{run_id}/by-tier", summary="Per-confluence-tier stats of one backtest run (paged)")
-def backtest_by_tier(run_id: str, p: GridParams = Depends(grid_params)):
+def backtest_by_tier(run_id: str, p: GridParams = Depends(grid_params), sel: dict = Depends(bt_selection)):
     s = _run_summary(run_id)
+    if sel:
+        _, picked, all_trades = _bt_selected(run_id, sel)
+        s, _ = _bt_selection_report(s, picked, len(all_trades))
     items = [{"tier": k, **v} for k, v in (s.get("by_confluence_tier") or s.get("by_tier") or {}).items()]
     kinds = {"tier": "text", "trades": "number", "wins": "number", "losses": "number", "win_rate": "number",
              "total_pnl": "number"}
