@@ -46,8 +46,12 @@ class SettingsIn(BaseModel):
     w: Optional[float] = None
     adjust: Optional[str] = None
     trigger: Optional[float] = None
-    tp: Optional[float] = None
+    tp: Optional[float] = None                 # null = held to expiry
     sl: Optional[float] = None                 # null = no stop
+    min_iv_rv: Optional[float] = None          # skip when options are cheap (null = off)
+    max_iv_rv: Optional[float] = None          # skip when options are expensive (null = off)
+    max_pre_move: Optional[float] = None       # skip after a big move since 00:00 UTC (null = off)
+    pause_days: Optional[int] = None           # losing-streak pause (null = off)
     risk_pct: Optional[float] = None
     max_loss_usd: Optional[float] = None       # null = no $ limit
     capital_pct: Optional[float] = None

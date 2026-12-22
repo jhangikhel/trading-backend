@@ -15,20 +15,35 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
     the other side kept; butterfly - when the price moves trigger x EM away from
     the centre strike, the side it moved toward is bought back. Not in the last
     hour before expiry. "none" = never.
-  * Take profit when the profit if closed now reaches tp x the credit; optional
-    stop when the loss reaches sl x the credit. Checked once per 5-minute candle,
+  * Take profit when the profit if closed now reaches tp x the credit (tp empty =
+    held to expiry); optional stop when the loss reaches sl x the credit. Checked once per 5-minute candle,
     as in the backtest (iron_condor_bt.py). Otherwise settled at expiry on the
     average price of the last 30 minutes.
   * Size: max loss at entry (widest wing - credit + fees) = risk_pct of the
     strategy capital (capital_pct of the paper account), never more than
     max_loss_usd.
 
-Defaults = "study version B" of research/dp_condor_fly.py: 21:30 IST, ic, k 0.8,
-w 1.0, close the tested side at 0.25 x EM, take profit 70%, no stop.
+  * Rules taken over from Daily Premium:
+    - option-price filter: skip when the straddle's expected move is below
+      min_iv_rv x (options cheap) or above max_iv_rv x the move the last 3 days'
+      5-minute price swings imply;
+    - max_pre_move: skip when the price already moved more than this x EM since
+      00:00 UTC;
+    - losing-streak pause (pause_days): no new trade on a day when the strategy's
+      running result in R (its backtest over the last 40 days, so skipped trades
+      still count) is below its average of the last pause_days settled days.
+
+Defaults (rules version 2, the 2025-2026 backtest with the Daily Premium rules):
+21:30 IST iron butterfly, wings 1.5 x EM, held to expiry (no take profit, stop or
+adjustment), skip when options are cheap (below 0.9 x the recent move), 8-day
+losing-streak pause, risk 5% of the strategy capital per trade. Version 1 was
+"study version B" of research/dp_condor_fly.py (iron condor, k 0.8, w 1.0, close
+the tested side at 0.25 x EM, take profit 70%), which lost money in 2025.
 
 Trades are kept in ic_trades. Fills are the live bid/ask; no order is ever sent
 to the exchange and the result is not part of the account P&L.
 """
+import json
 import threading
 import time
 import traceback
@@ -51,11 +66,18 @@ RETRY_MIN = 20           # keep trying this long when a quote is missing
 SETTLE_DELAY_MIN = 6     # let the last 5-minute candle finish
 LAST_HOUR = 3600         # no adjustment this close to expiry
 CHECK_SECONDS = 15
-DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "ic", "entry_hour_utc": 16,
-            "k": 0.8, "w": 1.0, "adjust": "close", "trigger": 0.25, "tp": 0.7, "sl": None,
-            "risk_pct": 10.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "max_lots": 1000}
+RULES_VERSION = 2        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
+DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entry_hour_utc": 16,
+            "k": 0.8, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
+            "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
+            "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "max_lots": 1000,
+            "rules_version": RULES_VERSION}
+KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "max_lots")
 LIMITS = {"k": (0.2, 3.0), "w": (0.25, 4.0), "trigger": (0.0, 3.0), "tp": (0.1, 0.95), "sl": (0.25, 10.0),
+          "min_iv_rv": (0.1, 5.0), "max_iv_rv": (0.1, 5.0), "max_pre_move": (0.1, 10.0), "pause_days": (2, 30),
           "risk_pct": (0.5, 50.0), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000)}
+OPTIONAL = ("tp", "sl", "max_loss_usd", "min_iv_rv", "max_iv_rv", "max_pre_move", "pause_days")   # empty = off
+PAUSE_LOOKBACK_DAYS = 40   # days of backtested trades behind the losing-streak pause
 DONE = ("expired", "take_profit", "stop_loss", "closed")
 STRUCTURES = {"ic": "Iron condor", "fly": "Iron butterfly"}
 
@@ -73,6 +95,8 @@ def _load():
     with db.begin() as conn:
         row = conn.execute(select(ic_settings.c.settings).where(ic_settings.c.id == 1)).first()
     d = row.settings if row and isinstance(row.settings, dict) else {}
+    if row is not None and int(d.get("rules_version") or 1) < RULES_VERSION:
+        d = {k: d[k] for k in KEEP_ON_UPGRADE if k in d}       # older rules: the new tested defaults apply
     return {k: d.get(k, v) for k, v in DEFAULTS.items()}, row is not None
 
 
@@ -84,9 +108,9 @@ def clean_settings(updates, base):
     """base + the valid updates; ValueError on a bad value. Shared with the backtest."""
     s = dict(base)
     for k, v in (updates or {}).items():
-        if k not in DEFAULTS:
+        if k not in DEFAULTS or k == "rules_version":
             continue
-        if k in ("sl", "max_loss_usd") and v in (None, "", 0):
+        if k in OPTIONAL and v in (None, "", 0):
             s[k] = None
             continue
         if v is None:
@@ -96,7 +120,7 @@ def clean_settings(updates, base):
             v = float(v)
             if not lo <= v <= hi:
                 raise ValueError(f"{k} must be between {lo:g} and {hi:g}.")
-            v = int(v) if k == "max_lots" else v
+            v = int(v) if k in ("max_lots", "pause_days") else v
         elif k == "max_loss_usd":
             v = float(v)
             if v < 10:
@@ -118,6 +142,8 @@ def clean_settings(updates, base):
         elif k == "enabled":
             v = bool(v)
         s[k] = v
+    if s.get("min_iv_rv") and s.get("max_iv_rv") and float(s["min_iv_rv"]) >= float(s["max_iv_rv"]):
+        raise ValueError("The 'options cheap' level must be below the 'options expensive' level.")
     return s
 
 
@@ -192,6 +218,32 @@ def tested_side(structure, legs, spot, em, trigger):
     return None
 
 
+def market_now(u, spot, em, exp, now):
+    """{iv_rv, pre_move} at live prices, measured as iron_condor_bt.market does: the straddle's expected
+    move / the move the last VOL_DAYS days of 5-minute closes imply; the move since 00:00 UTC in EM."""
+    end = int(now.timestamp())
+    rows = bt._candles(bt.PERP[u], end - bt.VOL_DAYS * 86400, end)
+    sig = bt.realized_sigma([rows[t] for t in sorted(rows) if t < end])
+    em_real = bt.expected_move(spot, sig, (exp - now).total_seconds() / 3600) if sig else None
+    t0 = rows.get(end - end % 86400)
+    return {"iv_rv": em / em_real if em_real else None, "pre_move": abs(spot - t0) / em if t0 else None}
+
+
+def market_filters(s, m):
+    """The Daily Premium entry filters (shared with the backtest): a skip reason, or None."""
+    iv = m.get("iv_rv")
+    if s.get("min_iv_rv") and iv is not None and iv < float(s["min_iv_rv"]):
+        return (f"Options are cheap vs the last {bt.VOL_DAYS} days' moves (priced move {iv:.2f}x the recent move, "
+                f"needs {float(s['min_iv_rv']):g}x).")
+    if s.get("max_iv_rv") and iv is not None and iv > float(s["max_iv_rv"]):
+        return (f"Options are expensive vs the last {bt.VOL_DAYS} days' moves (priced move {iv:.2f}x the recent "
+                f"move, max {float(s['max_iv_rv']):g}x).")
+    if s.get("max_pre_move") and (m.get("pre_move") or 0) > float(s["max_pre_move"]):
+        return (f"The price already moved {m['pre_move']:.2f}x the expected move since 00:00 UTC "
+                f"(max {float(s['max_pre_move']):g}x).")
+    return None
+
+
 def pnl_now(t, marks, spot):
     """P&L per coin if every open leg were closed at these marks (after half the spread and fees, as in the test)."""
     u = t.underlying
@@ -246,6 +298,11 @@ def plan(u, now=None, s=None):
         p["problems"].append(why)
         return p
     p.update(expected_move=got["em"], atm=got["atm"])
+    m = market_now(u, spot, got["em"], exp, now)
+    p.update(iv_rv=m["iv_rv"], pre_move=m["pre_move"])
+    why = market_filters(s, m)
+    if why:
+        p["problems"].append(why)          # the legs are still filled in, to show what the trade would be
     legs, credit, fee1, width = [], 0.0, 0.0, 0.0
     for typ, k1, k2 in got["sides"]:
         bid, ask = book[typ][k1].get("bid"), book[typ][k2].get("ask")
@@ -270,7 +327,8 @@ def plan(u, now=None, s=None):
     for l in legs:
         l["contracts"] = lots
     p.update(lots=lots, credit=credit, width=width, entry_fees=fee1 * cv * lots, max_loss_usd=loss1 * lots,
-             max_profit_usd=(credit - fee1) * cv * lots, take_profit_usd=float(s["tp"]) * credit * cv * lots,
+             max_profit_usd=(credit - fee1) * cv * lots,
+             take_profit_usd=float(s["tp"]) * credit * cv * lots if s["tp"] else None,
              stop_loss_usd=float(s["sl"]) * credit * cv * lots if s["sl"] else None,
              adjust_at=_adjust_levels(s, legs, got["em"]), legs=legs)
     return p
@@ -308,6 +366,16 @@ def _enter(u, now, s):
     with db.begin() as conn:
         if conn.execute(select(ic_trades.c.id).where(ic_trades.c.underlying == u, ic_trades.c.trade_day == day)).first():
             return
+    pz = pause_now(s, start.strftime("%Y-%m-%d"))
+    if pz and pz.get("computing"):
+        if now < start + timedelta(minutes=RETRY_MIN):
+            return                    # still being worked out: try again on the next pass
+        pz = None                     # not ready in time: trade as normal
+    if pz and pz.get("paused"):
+        tid = _insert(u, day, "skipped", {"expiry": expiry_for(start).isoformat()}, s, pz["message"])
+        rm.log_decision(u, "IRON_CONDOR_SKIP", f"Iron condor {u} #{tid} skipped: {pz['message']}", None,
+                        strategy="iron_condor")
+        return
     try:
         p = plan(u, now, s)
     except Exception as e:     # missing quote, network: try again on the next pass, then give up for today
@@ -316,6 +384,8 @@ def _enter(u, now, s):
         p = {"problems": [f"No usable prices: {e}"], "expiry": expiry_for(start).isoformat()}
     if p["problems"]:
         note = " ".join(p["problems"])
+        if p.get("iv_rv") is not None and "recent move" not in note:
+            note += f" Options {p['iv_rv']:.2f}x the recent move."
         tid = _insert(u, day, "skipped", {k: p.get(k) for k in ("expiry", "spot", "expected_move")}, s, note)
         rm.log_decision(u, "IRON_CONDOR_SKIP", f"Iron condor {u} #{tid} skipped: {note}", None, strategy="iron_condor")
         return
@@ -325,7 +395,9 @@ def _enter(u, now, s):
                      for l in p["legs"])
     rm.log_decision(u, "IRON_CONDOR_OPEN",
                     f"{STRUCTURES[s['structure']]} {u} #{tid} (paper): {legs}; {p['lots']} contracts, "
-                    f"max loss {p['max_loss_usd']:.2f} USD", {"trade_id": tid}, strategy="iron_condor")
+                    f"max loss {p['max_loss_usd']:.2f} USD"
+                    + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else ""),
+                    {"trade_id": tid, "iv_rv": p.get("iv_rv")}, strategy="iron_condor")
 
 
 # ---------------------------------------------------------------- exit
@@ -451,10 +523,69 @@ def close_trade(tid, why="Closed by hand."):
     return {"ok": True, "message": f"Iron condor {t.underlying} #{tid} closed (paper): P&L {pnl:.2f} USD"}
 
 
+# ---------------------------------------------------------------- losing-streak pause
+_pause = {"key": None, "state": None, "running": False, "error_at": 0.0}
+
+
+def _pause_key(s, day):
+    rules = {k: s.get(k) for k in DEFAULTS if k not in ("enabled", "pause_days", "capital_pct", "max_lots")}
+    return day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
+
+
+def _compute_pause(s, day, key):
+    import iron_condor_bt as ib
+    try:
+        n = int(s["pause_days"])
+        d = datetime.strptime(day, "%Y-%m-%d")
+        frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+        to = (d - timedelta(days=1)).strftime("%Y-%m-%d")
+        rep = ib.run_backtest(frm, to, {**s, "pause_days": None})
+        paused, gap = bt.pause_check(rep["trades"], n, day)
+        if gap is None:
+            msg = f"Not enough settled days yet for the {n}-day pause - trading."
+        elif paused:
+            msg = (f"Paused (losing streak): the strategy's running result is {-gap:.2f} R below its {n}-day "
+                   f"average (R = one trade's max loss). Skipped days still count; trading resumes once they recover.")
+        else:
+            msg = f"Not paused: the strategy's running result is {gap:.2f} R above its {n}-day average."
+        _pause["state"] = {"day": day, "paused": bool(paused), "gap_r": None if gap is None else round(gap, 3),
+                           "days": n, "trades": len(rep["trades"]), "message": msg, "key": key,
+                           "worked_out_at": datetime.now(timezone.utc).isoformat()}
+        rm.log_decision("BTC/ETH", "IRON_CONDOR_PAUSE", f"Iron condor {day}: {msg}", {"gap_r": gap, "days": n},
+                        strategy="iron_condor")
+    except Exception as e:
+        _pause["error_at"] = time.time()
+        _pause["state"] = {"day": day, "paused": False, "error": str(e), "key": key,
+                           "message": f"Could not work out the losing-streak pause ({e}) - trading as normal, retrying."}
+        app_logger.log_error("iron_condor", f"Iron condor pause check failed: {e}", {"traceback": traceback.format_exc()})
+    finally:
+        _pause["running"] = False
+
+
+def pause_now(s, day, start=True):
+    """The losing-streak pause for entries on `day` (UTC 'YYYY-MM-DD'): None = rule off, {"computing": True}
+    = being worked out (in a background thread), else {"paused": bool, "message": ...}. start=False only reads."""
+    if not s.get("pause_days"):
+        return None
+    key = _pause_key(s, day)
+    st = _pause["state"]
+    if st is not None and st.get("key") == key and not (st.get("error") and time.time() - _pause["error_at"] > 600):
+        return {k: v for k, v in st.items() if k != "key"}
+    if start and not _pause["running"]:
+        _pause["running"] = True
+        threading.Thread(target=_compute_pause, args=(dict(s), day, key), daemon=True, name="ic-pause").start()
+    return {"computing": True, "day": day, "message": "Working out the losing-streak pause..."}
+
+
 # ---------------------------------------------------------------- loop / view
 def run_pass(now=None):
     now = now or datetime.now(timezone.utc)
     s = get_settings()
+    if s["enabled"] and s.get("pause_days"):
+        try:                                                    # worked out ahead of the entry
+            pause_now(s, next_entry(s, now).strftime("%Y-%m-%d"))
+        except Exception as e:
+            app_logger.log_error("iron_condor", f"Iron condor pause: {e}", {"traceback": traceback.format_exc()})
     with db.begin() as conn:
         rows = conn.execute(select(ic_trades).where(ic_trades.c.status == "open")).all()
     jobs = [(_manage, t, t.underlying) for t in rows]           # also when switched off: an open trade must still finish
@@ -503,13 +634,14 @@ def status():
         if r.status != "open":
             continue
         d = trade_view(r)
-        d.update(take_profit_usd=float(s["tp"]) * r.credit * cv[r.underlying] * r.lots,
+        d.update(take_profit_usd=float(s["tp"]) * r.credit * cv[r.underlying] * r.lots if s["tp"] else None,
                  stop_loss_usd=float(s["sl"]) * r.credit * cv[r.underlying] * r.lots if s["sl"] else None,
                  adjust_at=_adjust_levels({**s, "structure": r.structure or "ic"}, r.legs, r.expected_move)
                  if r.adjustments == 0 else None)
         opens.append(d)
     return {"settings": s, "defaults": DEFAULTS, "mode": "paper", "coins": list(COINS),
             "next_entry": next_entry(s).isoformat(), "last_check": _last.get("checked_at"),
+            "pause": pause_now(s, next_entry(s).strftime("%Y-%m-%d"), start=False),
             "last_error": _last.get("error"), "open_trades": opens,
             "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
                       "win_rate": round(100 * wins / len(pnls), 1) if pnls else None}}

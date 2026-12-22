@@ -11,6 +11,14 @@ USD and contracts).
 
 The engine is research/dp_condor_fly.py (the condor / butterfly study) reduced
 to the rules the paper trade can run.
+
+Rules taken over from Daily Premium (see iron_condor_paper.DEFAULTS): the
+option-price filter (min_iv_rv / max_iv_rv), the "price already moved a lot
+today" skip (max_pre_move) and the losing-streak pause (pause_days).
+Research only, not in the paper trade (they did not help in 2025-2026): the
+24-hour trend tilt (tilt: the side the trend moves away from comes closer, the
+other goes further out) and the stop with part of the bought options held to
+expiry (sl + sl_keep).
 """
 import math
 import threading
@@ -18,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import daily_premium_bt as bt
-from iron_condor_paper import DEFAULTS, EXPIRY_HOUR, LAST_HOUR
+from iron_condor_paper import DEFAULTS, EXPIRY_HOUR, LAST_HOUR, market_filters
 
 BAR = bt.BAR
 COINS = ("BTC", "ETH")
@@ -28,9 +36,9 @@ GRID = {"BTC": (200, 1000), "ETH": (20, 100)}   # strike spacing near / far from
 class Book:
     """Cached option lookups + fill prices of one coin-day (expiry day)."""
 
-    def __init__(self, u, day, frm):
+    def __init__(self, u, day, frm, look_hours=24):
         self.u, self.d, self.frm = u, bt.Day(u, day), frm
-        self.sp = self.d.spot(need_from=frm - 86400)
+        self.sp = self.d.spot(need_from=frm - max(24, look_hours) * 3600)
         self.memo = {}
 
     def opt(self, typ, k):
@@ -81,14 +89,23 @@ def settle(s, S):
     return max(0.0, min(abs(kl - ks), (S - ks) if typ == "C" else (ks - S)))
 
 
-def entry(bk, s, te, em, atm):
+def short_distances(s, up):
+    """(call k, put k) in EM: the trend tilt brings the side the price moves away from closer
+    (the put side in an up trend) and moves the other side further out."""
+    k, tilt = float(s["k"]), float(s.get("tilt") or 0)
+    if not tilt or up is None:
+        return k, k
+    return (k + tilt, max(0.1, k - tilt)) if up else (max(0.1, k - tilt), k + tilt)
+
+
+def entry(bk, s, te, em, atm, up=None):
     S = bk.sp[te]
     w = float(s["w"]) * em
     if s["structure"] == "fly":
         sides = [bk.spread("C", atm, w, te, short=atm), bk.spread("P", atm, w, te, short=atm)]
     else:
-        k = float(s["k"])
-        sides = [bk.spread("C", S + k * em, w, te), bk.spread("P", S - k * em, w, te)]
+        kc, kp = short_distances(s, up)
+        sides = [bk.spread("C", S + kc * em, w, te), bk.spread("P", S - kp * em, w, te)]
     return None if None in sides else sides
 
 
@@ -114,9 +131,9 @@ def _ist(ts):
     return datetime.fromtimestamp(ts + 19800, timezone.utc).strftime("%H:%M")
 
 
-def simulate(bk, s, te, em, atm):
+def simulate(bk, s, te, em, atm, up=None):
     """One trade (dict for daily_premium_bt._report) or {"skip": reason}."""
-    sides = entry(bk, s, te, em, atm)
+    sides = entry(bk, s, te, em, atm, up)
     if sides is None:
         return {"skip": "strikes not listed"}
     cash = credit = fees = spr = 0.0
@@ -134,9 +151,11 @@ def simulate(bk, s, te, em, atm):
         return {"skip": "no usable credit"}
     risk, texp = width - cash, bk.d.texp
     tp, sl = float(s["tp"] or 0), float(s["sl"] or 0)
+    keep = min(max(float(s.get("sl_keep") or 0), 0.0), 1.0) if sl else 0.0
     adjust = s["adjust"] == "close"
     exits = {}                     # (typ, strike) -> exit price
     adj_note, reason, t_exit = None, "EXPIRY", texp
+    held = []                      # bought options (typ, strike) kept after the stop, `keep` of a contract each
 
     def close_cost(side, t):
         """(cost incl. fees, half spreads, {strike: price}) of buying the spread back at t, None without a price."""
@@ -156,7 +175,16 @@ def simulate(bk, s, te, em, atm):
                 exits.update({(x[0], k): v for k, v in c[3].items()})
                 spr += c[1]
                 fees += c[2]
-            cash, sides, reason, t_exit = pnl, [], hit, t + BAR
+            cash, reason, t_exit = pnl, hit, t + BAR
+            if hit == "STOP_LOSS" and keep:   # part of each bought option is not sold but held to expiry
+                for x in sides:
+                    b = bk.fill(x[0], x[2], t, True)
+                    cash -= keep * (b[0] - b[2])
+                    spr -= keep * b[1]
+                    fees -= keep * b[2]
+                    held.append((x[0], x[2]))
+                adj_note, t_exit = f"stop {_ist(t + BAR)}, {keep:.0%} of the bought options held", texp
+            sides = []
             break
         if adjust and texp - t > LAST_HOUR:
             x = tested(s, sides, bk.sp[t], em)
@@ -168,6 +196,9 @@ def simulate(bk, s, te, em, atm):
                 exits.update({(x[0], k): v for k, v in c[3].items()})
                 sides = [y for y in sides if y != x]
                 adj_note = f"{'call' if x[0] == 'C' else 'put'} side closed {_ist(t + BAR)}"
+    for typ, k in held:
+        S = bk.sp[texp - BAR]
+        cash += keep * max((S - k) if typ == "C" else (k - S), 0.0)
     if sides:                      # held to expiry
         S = bk.sp[texp - BAR]
         cash -= sum(settle(x, S) for x in sides)
@@ -183,11 +214,39 @@ def simulate(bk, s, te, em, atm):
             "reason": reason, "adjusted": adj_note, "fills": fills, "credit_ratio": credit / width}
 
 
-def one_day(u, day, s):
+def market(bk, te, em, trend_hours=24):
+    """{iv_rv, pre_move, up} at the entry, as Daily Premium measures them: the straddle's expected move
+    / the move the last VOL_DAYS days of 5-minute swings imply; the move since 00:00 UTC in EM; price
+    above (True) / below (False) its trend_hours average, None without enough history."""
+    S = bk.sp[te]
+    sig = bt.realized_sigma([bk.sp[t] for t in sorted(bk.sp) if te - bt.VOL_DAYS * 86400 <= t < te])
+    em_real = bt.expected_move(S, sig, (bk.d.texp - te) / 3600) if sig else None
+    th = int(trend_hours or 24)
+    hist = [bk.sp[t] for t in sorted(bk.sp) if te - th * 3600 <= t < te]
+    t0 = bk.sp.get(te - te % 86400)
+    return {"iv_rv": em / em_real if em_real else None,
+            "pre_move": abs(S - t0) / em if t0 else 0.0,
+            "up": (S > sum(hist) / len(hist)) if len(hist) >= th * 6 else None}
+
+
+def market_skip(s, m):
+    """The Daily Premium entry filters (iron_condor_paper.market_filters): a skip reason, or None."""
+    why = market_filters(s, m)
+    if why:
+        return why
+    if s.get("tilt") and s["structure"] == "ic" and m["up"] is None:
+        return "not enough history for the trend"
+    return None
+
+
+def one_day(u, day, s, variants=None):
+    """One coin-day. variants: list of settings dicts simulated on the same prices (research); returns
+    a list then, one result per variant, with the market filters NOT applied (iv_rv / pre_move / up are
+    on each trade, to filter afterwards)."""
     h = int(s["entry_hour_utc"])
     rel = h if h < EXPIRY_HOUR else h - 24          # hours from 00:00 UTC of the expiry day
     te = int(day.timestamp()) + rel * 3600
-    bk = Book(u, day, te)
+    bk = Book(u, day, te, max(bt.VOL_DAYS * 24, int(s.get("trend_hours") or 24)))
     try:
         if bk.d.texp - BAR not in bk.sp or te not in bk.sp:
             return {"skip": "no price data"}
@@ -195,9 +254,18 @@ def one_day(u, day, s):
         if atm is None:
             return {"skip": "no at-the-money straddle"}
         em = (bk.opt("C", atm)[te] + bk.opt("P", atm)[te]) / 0.8
-        r = simulate(bk, s, te, em, atm)
-        r["entry_hour"] = h
-        return r
+        m = market(bk, te, em, s.get("trend_hours"))
+        if variants is None:
+            why = market_skip(s, m)
+            if why:
+                return {"skip": why}
+        out = []
+        for v in (variants or [s]):
+            r = simulate(bk, v, te, em, atm, m["up"])
+            r.update(entry_hour=h, iv_rv=m["iv_rv"], pre_move=m["pre_move"],
+                     trend=None if m["up"] is None else "up" if m["up"] else "down")
+            out.append(r)
+        return out if variants is not None else out[0]
     finally:
         bk.d.save()
 
@@ -241,6 +309,8 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
                               "reason": r["skip"]})
             else:
                 trades.append(r)
+    if s.get("pause_days"):
+        trades = bt.pause_below_average(trades, s["pause_days"], skips)
     rs = {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd")}
     rep = bt._report(trades, skips, rs, coins, start_capital, from_date, d1.strftime("%Y-%m-%d"))
     sm = rep["summary"]
