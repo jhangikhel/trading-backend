@@ -12,13 +12,16 @@ One trade per coin (BTC, ETH) each evening, next to the same-day strategy
     at least another 1.5 x the move further out (from 23 Dec 2026; before that
     0.65 x / 1 x, and 1 x / 1 x until 22 Dec 2026).
   * Take profit: closed when the profit if closed now reaches 50% of the credit.
-  * Stop: closed when the open loss reaches 2 x the credit. Both are checked once
-    per 5-minute candle, as in the test. Otherwise held to expiry.
+  * Stop: when the open loss reaches 2 x the credit, the sold option is bought
+    back and half of the bought option is sold; the other half is held to expiry
+    (status "stop_hedge" until then, "stop_loss" once settled). Both are checked
+    once per 5-minute candle, as in the test. Otherwise held to expiry.
   * Risk 30% of the strategy capital per trade (no $400 cap).
 
 Rules = the variant ("tr", 1.0, 1.5, None, None, 0.5, 2.0) at hour -8 of
 research/dp_condor_fly.py. In the test at 30% risk, compounding from $1,000 with no
-cap: win rate 84% (2025) / 86% (2026), return +70% / +152%, largest drop 27% / 26%.
+cap: win rate 84% (2025) / 86% (2026), return +90% / +161%, largest drop 31% / 28%
+(closing the whole spread at the stop: +70% / +152%, drop 27% / 26%).
 
 The trade is kept only in dp_trades (strategy="trend2130"). Fills are the live
 bid/ask; no order is ever sent to the exchange and the result is not part of
@@ -44,9 +47,11 @@ WINDOW_MIN = 30
 RETRY_MIN = 20           # keep trying this long when a quote is missing
 SETTLE_DELAY_MIN = 6     # let the last 5-minute candle finish
 K, W, STOP_X, TP_X = 1.0, 1.5, 2.0, 0.5   # short strike, width (x expected move); stop, take profit (x credit)
+KEEP = 0.5               # share of the bought option held to expiry after the stop
 SETTINGS_ID = 3          # dp_settings row (1 = same-day strategy, 2 = overnight ETH trade)
 DEFAULTS = {"enabled": True, "risk_pct": 30.0, "max_loss_usd": 100000.0, "max_lots": 1000}
 DONE = ("expired", "take_profit", "stop_loss", "closed")
+LIVE = ("open", "stop_hedge")   # stop_hedge = stopped, part of the bought option still held to expiry
 
 _checked = {}            # {trade id: 5-minute candle of the last stop check}
 
@@ -237,25 +242,47 @@ def _utc(d):
     return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
 
 
-def _finish(t, status, spot, exits, note=None):
-    """exits: {leg name: price}; books P&L and fees of entry + exit."""
+def _left(l, lots):
+    """Contracts of a leg not closed yet."""
+    return lots - sum(n for n, _, _ in l.get("exits") or [])
+
+
+def _finish(t, status, spot, exits, note=None, keep=None):
+    """Close what is left of each leg at exits ({leg name: price}), except keep ({leg name: contracts}), which stays
+    open (status "stop_hedge" until it is settled). Books P&L and fees of the entry and of every exit.
+    Each leg records its exits as [[contracts, price, spot], ...]; exit_price is their average once the leg is closed."""
+    keep = keep or {}
     u, lots = t.underlying, t.lots
     cv = bt.CONTRACT_VALUE[u]
-    pnl = fees = 0.0
+    pnl = fees = held = 0.0
     legs = []
     for l in t.legs:
-        x = float(exits[l["leg"]])
-        pnl += (l["price"] - x if l["action"] == "sell" else x - l["price"]) * cv * lots
-        fees += (bt.fee(t.spot, l["price"]) + bt.fee(spot, x)) * cv * lots
-        legs.append({**l, "exit_price": x})
+        parts = [list(x) for x in l.get("exits") or []]
+        left = _left(l, lots)
+        n = left - keep.get(l["leg"], 0)
+        if n > 0:
+            parts.append([n, float(exits[l["leg"]]), spot])
+        fees += bt.fee(t.spot, l["price"]) * cv * lots
+        for k, x, s in parts:
+            pnl += (l["price"] - x if l["action"] == "sell" else x - l["price"]) * cv * k
+            fees += bt.fee(s, x) * cv * k
+        still = left - max(n, 0)
+        held += still * l["price"] * cv * (1 if l["action"] == "buy" else -1)   # premium of what is still open
+        nl = {**l, "exits": parts}
+        if still == 0:
+            nl["exit_price"] = sum(k * x for k, x, _ in parts) / lots
+        legs.append(nl)
+    result = pnl - fees - held          # held options counted at zero until they are settled
     with db.begin() as conn:
-        n = conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status == "open").values(
-            status=status, legs=legs, pnl_usd=pnl - fees, fees_usd=fees, note=note, closed_at=db.now_utc())).rowcount
+        n = conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status.in_(LIVE)).values(
+            status=status, legs=legs, pnl_usd=result, fees_usd=fees, note=note,
+            closed_at=None if status == "stop_hedge" else db.now_utc())).rowcount
     _checked.pop(t.id, None)
     if n:
-        rm.log_decision(u, "DAILY_PREMIUM_DONE", f"21:30 {u} trend spread #{t.id} {status}: P&L {pnl - fees:.2f} USD",
-                        {"trade_id": t.id, "pnl": pnl - fees}, strategy="daily_premium")
-    return pnl - fees
+        what = "stopped, part of the bought option held to expiry" if status == "stop_hedge" else status
+        rm.log_decision(u, "DAILY_PREMIUM_DONE", f"21:30 {u} trend spread #{t.id} {what}: P&L {result:.2f} USD",
+                        {"trade_id": t.id, "pnl": result}, strategy="daily_premium")
+    return result
 
 
 def settle_price(u, expiry):
@@ -272,6 +299,8 @@ def _live_exits(t):
     q = om.tickers(t.underlying)
     exits = {}
     for l in t.legs:
+        if _left(l, t.lots) <= 0:
+            continue
         x = (q.get(l["symbol"]) or {}).get("ask" if l["action"] == "sell" else "bid")
         if l["action"] == "sell" and not x:
             raise ValueError("No seller for the sold option right now - try again in a minute.")
@@ -286,9 +315,13 @@ def _manage(t, now):
         if now < exp + timedelta(minutes=SETTLE_DELAY_MIN):
             return
         px = settle_price(u, exp)
-        _finish(t, "expired", px, {l["leg"]: max((px - l["strike"]) * (1 if l["leg"].endswith("call") else -1), 0.0)
-                                   for l in t.legs}, f"{u} settled at {px:,.2f}")
+        hedge = t.status == "stop_hedge"
+        _finish(t, "stop_loss" if hedge else "expired", px,
+                {l["leg"]: max((px - l["strike"]) * (1 if l["leg"].endswith("call") else -1), 0.0) for l in t.legs},
+                (f"{t.note} " if hedge and t.note else "") + f"{u} settled at {px:,.2f}")
         return
+    if t.status == "stop_hedge":
+        return                        # the rest of the bought option is held to expiry
     bar = int(now.timestamp()) // bt.BAR
     if _checked.get(t.id) == bar:
         return
@@ -301,7 +334,11 @@ def _manage(t, now):
     if -loss >= TP_X * t.credit:
         _finish(t, "take_profit", spot, _live_exits(t), f"Take profit: the profit reached {TP_X:.0%} of the credit received")
     elif loss >= STOP_X * t.credit:
-        _finish(t, "stop_loss", spot, _live_exits(t), f"Stop-loss: the open loss reached {STOP_X:g} x the credit received")
+        long = next(l for l in t.legs if l["action"] == "buy")
+        kept = round(t.lots * KEEP)
+        _finish(t, "stop_hedge" if kept else "stop_loss", spot, _live_exits(t),
+                f"Stop-loss: the open loss reached {STOP_X:g} x the credit received; sold option bought back, "
+                f"{t.lots - kept} of {t.lots} bought options sold, {kept} held to expiry", keep={long["leg"]: kept})
     _checked[t.id] = bar
 
 
@@ -317,7 +354,7 @@ def close_trade(t, why="manual"):
 def run_pass(now=None):
     now = now or datetime.now(timezone.utc)
     with db.begin() as conn:
-        rows = conn.execute(select(dp_trades).where(dp_trades.c.strategy == STRATEGY, dp_trades.c.status == "open")).all()
+        rows = conn.execute(select(dp_trades).where(dp_trades.c.strategy == STRATEGY, dp_trades.c.status.in_(LIVE))).all()
     on = get_settings()["enabled"]
     jobs = [(_manage, t, t.underlying) for t in rows]          # also when switched off: an open trade must still finish
     jobs += [(_enter, u, u) for u in COINS] if on else []
@@ -334,11 +371,13 @@ def info():
     pnls = [r.pnl_usd or 0 for r in rows if r.status in DONE]
     wins = sum(1 for x in pnls if x > 0)
     return {"settings": get_settings(), "mode": "paper", "rules": {"short_x_move": K, "width_x_move": W,
-            "take_profit_pct_of_credit": TP_X * 100, "stop_loss_x_credit": STOP_X}, "coins": list(COINS), "next_entry": next_entry().isoformat(),
-            "open_trades": [{"id": r.id, "underlying": r.underlying, "lots": r.lots, "spot": r.spot, "credit": r.credit,
+            "take_profit_pct_of_credit": TP_X * 100, "stop_loss_x_credit": STOP_X, "kept_after_stop": KEEP}, "coins": list(COINS), "next_entry": next_entry().isoformat(),
+            "open_trades": [{"id": r.id, "underlying": r.underlying, "status": r.status, "note": r.note,
+                             "held": {l["leg"]: _left(l, r.lots) for l in r.legs} if r.status == "stop_hedge" else None,
+                             "lots": r.lots, "spot": r.spot, "credit": r.credit,
                              "legs": r.legs, "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd,
                              "stop_loss_usd": STOP_X * r.credit * bt.CONTRACT_VALUE[r.underlying] * r.lots,
                              "take_profit_usd": TP_X * r.credit * bt.CONTRACT_VALUE[r.underlying] * r.lots}
-                            for r in rows if r.status == "open"],
+                            for r in rows if r.status in LIVE],
             "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
                       "win_rate": round(100 * wins / len(pnls), 1) if pnls else None}}

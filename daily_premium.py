@@ -412,7 +412,7 @@ def close_trade(tid, why="manual"):
         t = conn.execute(select(dp_trades).where(dp_trades.c.id == tid)).first()
     if t is None:
         raise LookupError(f"Daily Premium trade #{tid} not found")
-    if t.status != "open":
+    if t.status != "open" and not (t.strategy == "trend2130" and t.status == "stop_hedge"):
         raise ValueError(f"Trade #{tid} is {t.status}")
     if t.strategy == "overnight":
         import daily_premium_overnight as ov
