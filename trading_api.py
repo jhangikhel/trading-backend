@@ -517,6 +517,31 @@ def balance():
     return data
 
 
+@router.get("/balance/paper", summary="Paper account: starting equity + realized paper P&L, and the paper-only strategies kept outside it")
+def paper_balance():
+    """equity = paper_starting_equity + every realized paper trade (futures, and options after fees) - the
+    number Daily Premium sizes its paper trades from. Iron Condor and the Daily Premium Overnight / Trend 21:30
+    trades are simulated on their own and are not part of it: their settled P&L is listed under separate."""
+    import db
+    from sqlalchemy import func, select
+    cfg = rm.get_config()
+    start = float(cfg.get("paper_starting_equity") or 0)
+    realized = rm.total_paper_pnl()
+    done = ("expired", "take_profit", "stop_loss", "closed")
+    separate = []
+    with db.begin() as conn:
+        for label, table, where in (
+                ("Iron condor", db.ic_trades, db.ic_trades.c.status.in_(done)),
+                ("DP Overnight", db.dp_trades, db.dp_trades.c.status.in_(done) & (db.dp_trades.c.strategy == "overnight")),
+                ("DP Trend 21:30", db.dp_trades, db.dp_trades.c.status.in_(done) & (db.dp_trades.c.strategy == "trend2130"))):
+            n, pnl = conn.execute(select(func.count(), func.coalesce(func.sum(table.c.pnl_usd), 0.0)).where(where)).one()
+            if n:
+                separate.append({"name": label, "trades": n, "pnl": round(float(pnl or 0), 2)})
+    return {"starting": round(start, 2), "realized_pnl": round(realized, 2), "equity": round(start + realized, 2),
+            "account_mode": rm.get_mode(), "separate": separate,
+            "fetched_at": datetime.now(timezone.utc).isoformat()}
+
+
 # ---------------- Open-position P&L ----------------
 @router.get("/positions/pnl", summary="Unrealized P&L of every open position at the current mark price")
 def positions_pnl():
