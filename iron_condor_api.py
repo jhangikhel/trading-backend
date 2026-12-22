@@ -132,18 +132,14 @@ def _page_row(r):
     return d
 
 
-@router.get("/trades/page", summary="Iron condor trades: server-paged, sorted and filtered")
-def trades_page(p: GridParams = Depends(grid_params),
-                coins: Optional[str] = Query(None, description="comma list, e.g. BTC,ETH"),
-                statuses: Optional[str] = Query(None, description="comma list, e.g. take_profit,expired"),
-                results: Optional[str] = Query(None, description="win and/or loss"),
-                structures: Optional[str] = Query(None, description="ic and/or fly"),
-                period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y")):
+CLOSED = ("take_profit", "stop_loss", "expired", "closed")   # closed with a result
+
+
+def _chip_conds(coins, results, structures, period):
+    """The Paper trades chips (all but Status) as SQL conditions."""
     conds = []
     if _csv(coins):
         conds.append(T.c.underlying.in_(_csv(coins)))
-    if _csv(statuses):
-        conds.append(T.c.status.in_(_csv(statuses)))
     if _csv(structures):
         conds.append(T.c.structure.in_(_csv(structures)))
     res = set(_csv(results))
@@ -154,11 +150,37 @@ def trades_page(p: GridParams = Depends(grid_params),
             raise HTTPException(400, f"period must be one of {list(PERIODS)}")
         start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=PERIODS[period])
         conds.append(T.c.opened_at >= start)
+    return conds
+
+
+@router.get("/trades/page", summary="Iron condor trades: server-paged, sorted and filtered")
+def trades_page(p: GridParams = Depends(grid_params),
+                coins: Optional[str] = Query(None, description="comma list, e.g. BTC,ETH"),
+                statuses: Optional[str] = Query(None, description="comma list, e.g. take_profit,expired"),
+                results: Optional[str] = Query(None, description="win and/or loss"),
+                structures: Optional[str] = Query(None, description="ic and/or fly"),
+                period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y")):
+    conds = _chip_conds(coins, results, structures, period)
+    if _csv(statuses):
+        conds.append(T.c.status.in_(_csv(statuses)))
     bar = {"underlying": lambda v: T.c.underlying == v, "status": lambda v: T.c.status == v,
            "structure": lambda v: T.c.structure == v, **time_range_bar(T.c.opened_at)}
     return query_table(T, p, TRADE_COLUMNS, search=("underlying", "status", "note", "trade_day"), bar=bar,
                        default_sort="id", base_where=and_(*conds) if conds else None, row=_page_row,
                        sums=("pnl_usd", "fees_usd", "max_profit_usd"))
+
+
+@router.get("/trades/breakdown", summary="Iron condor paper trades: summary, by month, by coin, by entry time")
+def trades_breakdown(coins: Optional[str] = Query(None, description="comma list, e.g. BTC,ETH"),
+                     statuses: Optional[str] = Query(None, description="Status chips; only closed statuses count"),
+                     results: Optional[str] = Query(None, description="win and/or loss"),
+                     structures: Optional[str] = Query(None, description="ic and/or fly"),
+                     period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y")):
+    """Closed trades with a result (take profit, stop-loss, expired, closed) that
+    match the chips. Status chips that name no closed status (e.g. just Open)
+    leave every closed status in."""
+    import live_breakdown
+    return live_breakdown.breakdown(T, _chip_conds(coins, results, structures, period), _csv(statuses), CLOSED)
 
 
 @router.post("/trades/{trade_id}/close", summary="Close an open iron condor paper trade now")

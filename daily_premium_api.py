@@ -218,24 +218,21 @@ def _csv(v):
     return [x.strip() for x in (v or "").split(",") if x.strip()]
 
 
-@router.get("/trades/page", summary="Daily Premium trades: server-paged, sorted and filtered")
-def trades_page(p: GridParams = Depends(grid_params),
-                coins: Optional[str] = Query(None, description="comma list, e.g. BTC,ETH"),
-                statuses: Optional[str] = Query(None, description="comma list, e.g. take_profit,expired"),
-                results: Optional[str] = Query(None, description="win and/or loss"),
-                modes: Optional[str] = Query(None, description="paper and/or live"),
-                entry_hours: Optional[str] = Query(None, description="comma list of UTC entry hours"),
-                period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y")):
-    from sqlalchemy import and_, or_
+CLOSED = ("take_profit", "stop_loss", "stop_hedge", "expired", "closed")   # closed with a result
+
+
+def _chip_conds(coins, results, modes, entry_hours, period):
+    """The Live trades chips (all but Status) as SQL conditions."""
     conds = []
     if _csv(coins):
         conds.append(T.c.underlying.in_(_csv(coins)))
-    if _csv(statuses):
-        conds.append(T.c.status.in_(_csv(statuses)))
     if _csv(modes):
         conds.append(T.c.mode.in_(_csv(modes)))
     if _csv(entry_hours):
-        conds.append(T.c.entry_hour.in_([int(x) for x in _csv(entry_hours)]))
+        try:
+            conds.append(T.c.entry_hour.in_([int(x) for x in _csv(entry_hours)]))
+        except ValueError:
+            raise HTTPException(400, "entry_hours must be whole UTC hours, e.g. 3,16")
     res = set(_csv(results))
     if res and res != {"win", "loss"}:
         conds.append(T.c.pnl_usd > 0 if "win" in res else T.c.pnl_usd < 0)
@@ -244,6 +241,21 @@ def trades_page(p: GridParams = Depends(grid_params),
             raise HTTPException(400, f"period must be one of {list(PERIODS)}")
         start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=PERIODS[period])
         conds.append(T.c.opened_at >= start)
+    return conds
+
+
+@router.get("/trades/page", summary="Daily Premium trades: server-paged, sorted and filtered")
+def trades_page(p: GridParams = Depends(grid_params),
+                coins: Optional[str] = Query(None, description="comma list, e.g. BTC,ETH"),
+                statuses: Optional[str] = Query(None, description="comma list, e.g. take_profit,expired"),
+                results: Optional[str] = Query(None, description="win and/or loss"),
+                modes: Optional[str] = Query(None, description="paper and/or live"),
+                entry_hours: Optional[str] = Query(None, description="comma list of UTC entry hours"),
+                period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y")):
+    from sqlalchemy import and_
+    conds = _chip_conds(coins, results, modes, entry_hours, period)
+    if _csv(statuses):
+        conds.append(T.c.status.in_(_csv(statuses)))
     base = and_(*conds) if conds else None
     bar = {
         "underlying": _eq(T.c.underlying), "mode": _eq(T.c.mode), "status": _eq(T.c.status),
@@ -253,6 +265,21 @@ def trades_page(p: GridParams = Depends(grid_params),
     }
     return query_table(T, p, TRADE_COLUMNS, search=("underlying", "status", "note", "trade_day"), bar=bar,
                        default_sort="id", base_where=base, row=_page_row, sums=("pnl_usd", "fees_usd", "max_profit_usd"))
+
+
+@router.get("/trades/breakdown", summary="Daily Premium live trades: summary, by month, by coin, by entry time")
+def trades_breakdown(coins: Optional[str] = Query(None, description="comma list, e.g. BTC,ETH"),
+                     statuses: Optional[str] = Query(None, description="Status chips; only closed statuses count"),
+                     results: Optional[str] = Query(None, description="win and/or loss"),
+                     modes: Optional[str] = Query(None, description="paper and/or live"),
+                     entry_hours: Optional[str] = Query(None, description="comma list of UTC entry hours"),
+                     period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y")):
+    """Closed trades with a result (take profit, stop-loss, stopped with the hedge
+    held, expired, closed) that match the chips. Status chips that name no closed
+    status (e.g. just Open) leave every closed status in."""
+    import live_breakdown
+    return live_breakdown.breakdown(T, _chip_conds(coins, results, modes, entry_hours, period),
+                                    _csv(statuses), CLOSED, minute=True)
 
 
 @router.post("/trades/{trade_id}/close", summary="Buy an open Daily Premium condor back now")
