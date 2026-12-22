@@ -1,6 +1,6 @@
 """
-Combined backtest - Iron condor + Daily premium + Gold condor trading from ONE pot
-=================================================================================
+Combined backtest - Iron condor + Iron butterfly + Daily premium + Gold condor trading from ONE pot
+==================================================================================================
 Each strategy picks its trades with its own rules, exactly as its own backtest does
 (iron_condor_bt.select_trades / daily_premium_bt.select_trades: every filter there works
 in R, so no capital is needed yet). Then one balance pays for all of them:
@@ -16,9 +16,12 @@ in R, so no capital is needed yet). Then one balance pays for all of them:
   * the day's P&L of all of them goes back into the one pot, so a strategy's win or loss
     changes what the others trade with from the next day on.
 
-Timing: Daily premium enters 02-07 UTC and settles 12:00 UTC the same day; Iron condor enters
-16:05 UTC the day before and settles 12:00 UTC; Gold condor enters 17:05 UTC the day before
-and settles 16:00 UTC. So everything that settles on a day was opened after the day before's
+Iron condor and Iron butterfly are both the BTC/ETH Iron condor section's engine (iron_condor_bt),
+each with its structure fixed: "ic" (shorts k x the move out) and "fly" (both shorts at the money).
+
+Timing: Daily premium enters 02-07 UTC and settles 12:00 UTC the same day; Iron condor and Iron
+butterfly enter 16:05 UTC the day before and settle 12:00 UTC; Gold condor enters 17:05 UTC the
+day before and settles 16:00 UTC. So everything that settles on a day was opened after the day before's
 results were known - the start-of-day balance Daily premium sizes from is already final.
 
 With one strategy at 100 % the result is that strategy's own backtest.
@@ -30,8 +33,9 @@ import iron_condor_bt as icbt
 import iron_condor_paper as icp
 import gold_condor_paper as gcp
 
-ORDER = ("ic", "dp", "gc")
-TITLES = {"ic": "Iron condor", "dp": "Daily premium", "gc": "Gold condor"}
+ORDER = ("ic", "fly", "dp", "gc")
+TITLES = {"ic": "Iron condor", "fly": "Iron butterfly", "dp": "Daily premium", "gc": "Gold condor"}
+CONDOR_STRUCTURE = {"ic": "ic", "fly": "fly"}   # parts on the Iron condor section, each with its structure fixed
 GOLD_FROM = "2026-07-24"      # Delta's Gold options began 24 Jul 2026
 
 
@@ -40,7 +44,7 @@ def _select(key, from_date, to_date, settings, progress):
     if key == "dp":
         trades, skips, s, unders, to_day = bt.select_trades(from_date, to_date, settings, progress)
         return trades, skips, s, s, unders, to_day
-    sec = icp.SECTION if key == "ic" else gcp.SECTION
+    sec = gcp.SECTION if key == "gc" else icp.SECTION
     trades, skips, s, coins, to_day = icbt.select_trades(from_date, to_date, settings, progress, section=sec)
     return trades, skips, s, icbt.sizing_settings(s, coins), coins, to_day
 
@@ -52,7 +56,7 @@ def strategy_from(key, from_date):
 
 def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None):
     """from/to: 'YYYY-MM-DD' (inclusive). parts: {key: {"settings": {...}, "share_pct": 1-100}} for the
-    strategies to run (keys ic / dp / gc; settings as each strategy's own backtest takes them, with lots_cap).
+    strategies to run (keys ic / fly / dp / gc; settings as each strategy's own backtest takes them, with lots_cap).
     progress(key, done, total). Returns the report (daily_premium_bt._report format plus the per-strategy
     parts: strategies, together, months[].by, equity_curve[].cum / .day_pnl, trades[].strategy)."""
     keys = [k for k in ORDER if k in parts]

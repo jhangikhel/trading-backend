@@ -1,5 +1,6 @@
 """
-Combined backtest endpoints (combo_bt.py): Iron condor + Daily premium + Gold condor from one pot.
+Combined backtest endpoints (combo_bt.py): Iron condor + Iron butterfly + Daily premium + Gold condor
+from one pot.
 
 POST /combo/backtest       start it in the background -> {job_id}
 GET  /combo/backtest/{id}  progress (per strategy too), then the report
@@ -9,6 +10,9 @@ same way (saved settings + the rules sent + the live contracts cap), plus share_
 pot it sizes its trades from - Daily premium from the balance at the start of each day, a condor
 from the starting pot, as their own backtests do (100 = that strategy's own backtest from the same
 starting amount).
+
+Iron condor (ic) and Iron butterfly (fly) are both run on the BTC/ETH Iron condor section, each with
+its structure fixed (combo_bt.CONDOR_STRUCTURE) whatever the body says.
 """
 import threading
 import traceback
@@ -34,7 +38,7 @@ _jobs_lock = threading.Lock()
 
 
 class CondorPartIn(icapi.SettingsIn):
-    """Iron condor / Gold condor rules (as their own backtest takes them) and the share of the pot."""
+    """Iron condor / Iron butterfly / Gold condor rules (as their own backtest takes them) and the share of the pot."""
     share_pct: float = Field(100.0, gt=0, le=100)
 
 
@@ -48,12 +52,13 @@ class ComboIn(BaseModel):
     to_date: date
     start_capital: float = Field(1000.0, gt=0)
     ic: Optional[CondorPartIn] = None    # left out = not in the test
+    fly: Optional[CondorPartIn] = None
     dp: Optional[DpPartIn] = None
     gc: Optional[CondorPartIn] = None
 
 
-def _rules(part, model):
-    return model(**part.model_dump(exclude_unset=True, exclude={"share_pct"}))
+def _rules(part, model, **fixed):
+    return model(**{**part.model_dump(exclude_unset=True, exclude={"share_pct"}), **fixed})
 
 
 def _run_job(job_id, from_date, to_date, parts, capital):
@@ -74,7 +79,8 @@ def _run_job(job_id, from_date, to_date, parts, capital):
             _jobs[job_id].update(status="error", error=str(e), running=None)
 
 
-@router.post("/backtest", summary="Start a combined Iron condor + Daily premium + Gold condor backtest from one pot")
+@router.post("/backtest", summary="Start a combined Iron condor + Iron butterfly + Daily premium + Gold condor "
+                                  "backtest from one pot")
 def start_backtest(body: ComboIn):
     if body.to_date < body.from_date:
         raise HTTPException(400, "to_date must not be before from_date.")
@@ -84,15 +90,16 @@ def start_backtest(body: ComboIn):
         raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")
     if body.from_date < HISTORY_FROM:
         raise HTTPException(400, f"Option history starts on {HISTORY_FROM:%d %b %Y}.")
-    if not (body.ic or body.dp or body.gc):
+    if not (body.ic or body.fly or body.dp or body.gc):
         raise HTTPException(400, "Pick at least one strategy.")
     gold_from = date.fromisoformat(combo_bt.GOLD_FROM)
-    if body.gc and not (body.ic or body.dp) and body.to_date < gold_from:
+    if body.gc and not (body.ic or body.fly or body.dp) and body.to_date < gold_from:
         raise HTTPException(400, f"Gold condor options start on {gold_from:%d %b %Y}.")
     parts = {}
-    if body.ic:
-        parts["ic"] = {"settings": icapi.backtest_settings(icp.SECTION, _rules(body.ic, icapi.SettingsIn)),
-                       "share_pct": body.ic.share_pct}
+    for k, part in (("ic", body.ic), ("fly", body.fly)):
+        if part:
+            rules = _rules(part, icapi.SettingsIn, structure=combo_bt.CONDOR_STRUCTURE[k])
+            parts[k] = {"settings": icapi.backtest_settings(icp.SECTION, rules), "share_pct": part.share_pct}
     if body.dp:
         parts["dp"] = {"settings": dpapi.backtest_settings(_rules(body.dp, dpapi.BacktestRulesIn)),
                        "share_pct": body.dp.share_pct}
