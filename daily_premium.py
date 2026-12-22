@@ -22,7 +22,8 @@ Each pass (at most every CHECK_SECONDS):
      (capital_pct of the account equity), capped by max_lots and the risk
      config's max_option_contracts. Skipped when options are cheap: the straddle's expected
      move below min_iv_rv x the move the last 3 days' price swings imply, and when they are
-     expensive: above max_iv_rv x that move. Paused for the day
+     expensive: above max_iv_rv x that move. No entries on skip_weekdays (UTC; default Sunday).
+     Calm market (the straddle's annual IV <= low_iv): low_iv_size x the lots. Paused for the day
     (losing streak) when the strategy's running result is below its average of the last
     pause_below_avg_days settled days: worked out once a UTC day in a background thread by
     simulating every trade of the last PAUSE_LOOKBACK_DAYS days with the backtest (so the
@@ -60,7 +61,7 @@ LIVE_PHRASE = "SELL OPTIONS"
 SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 1000}
 LIMITS = {"entry_hour_utc": (0, 17), "k": (0.25, 3.0), "short_premium": (0.03, 0.5), "w": (0.25, 4.0), "tp": (0.0, 0.95),
           "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
-          "max_trades_per_day": (1, 20), "pause_below_avg_days": (2, 30)}
+          "max_trades_per_day": (1, 20), "pause_below_avg_days": (2, 30), "low_iv_size": (0.0, 1.0)}
 PAUSE_LOOKBACK_DAYS = 40   # days of simulated trades behind the losing-streak pause
 
 _lock = threading.Lock()
@@ -81,10 +82,16 @@ def save_settings(updates, phrase=None):
     cur = get_settings()
     new = dict(cur)
     for k, v in (updates or {}).items():
-        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days"):
+        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "low_iv", "skip_weekdays"):
             continue
         if k == "pause_below_avg_days" and v in (None, "", 0):
             new[k] = None
+            continue
+        if k == "skip_weekdays":
+            v = sorted({int(x) for x in (v or [])})
+            if any(not 0 <= x <= 6 for x in v):
+                raise ValueError("skip_weekdays: 0 (Monday) to 6 (Sunday)")
+            new[k] = v
             continue
         if k in LIMITS:
             lo, hi = LIMITS[k]
@@ -108,7 +115,7 @@ def save_settings(updates, phrase=None):
         elif k == "em_source":
             if v not in ("straddle", "realized"):
                 raise ValueError("em_source must be straddle or realized")
-        elif k in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv"):
+        elif k in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv", "low_iv"):
             if v in (None, "", 0):
                 v = None
             else:
@@ -300,6 +307,13 @@ def plan(u, s=None, mode=None):
         cap = min(cap, int(float(s["max_risk_usd"]) // sz))
     out.update(capital=capital, max_loss_per_lot=per_lot, size_loss_per_lot=sz, lots_by_risk=lots, lots_cap=cap)
     lots = min(lots, cap)
+    out["atm_iv"] = bt.annual_iv(em_mkt, spot, hours)
+    size = bt.iv_size(s, out["atm_iv"])
+    if size < 1:   # calm market: most of the big losses came there
+        out["lots_full"] = lots
+        lots = int(lots * size)
+        out["size_note"] = (f"Calm market (annual IV {out['atm_iv'] * 100:.0f}% <= {float(s['low_iv']) * 100:g}%): "
+                            f"{size:g}x size, {lots} of {out['lots_full']} lots.")
     out["lots"] = lots
     if lots < 1:
         out["problems"].append(f"One lot risks {per_lot:.2f} USD - more than {s['risk_pct']}% of the strategy capital "
@@ -360,7 +374,8 @@ def open_today(u, s=None, hour=None):
         legs_txt = ", ".join(f"{l['action']} {l['strike']:g}{'P' if 'put' in l['leg'] else 'C'}" for l in p["legs"])
         text = (f"{mode.upper()} Daily Premium {u} x{p['lots']} ({p.get('side')} spread): {legs_txt} "
                 f"(expires {p['expiry']}) - credit {credit * cv * p['lots']:.2f} USD, "
-                f"max loss {(p['width'] - credit) * cv * p['lots']:.2f} USD")
+                f"max loss {(p['width'] - credit) * cv * p['lots']:.2f} USD"
+                + (f" - {p['size_note']}" if p.get("size_note") else ""))
         rm.log_decision(u, "DAILY_PREMIUM_OPENED", text, {"trade_id": tid, "plan": _brief(p)}, strategy="daily_premium")
         app_logger.log_info("daily_premium", text)
         return {"ok": True, "message": text, "trade_id": tid}
@@ -478,7 +493,8 @@ def _compute_pause(s, day, key):
         d = datetime.strptime(day, "%Y-%m-%d")
         frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
         to = (d - timedelta(days=1)).strftime("%Y-%m-%d")
-        rep = bt.run_backtest(frm, to, {k: s[k] for k in bt.DEFAULTS if k in s} | {"pause_below_avg_days": None})
+        # every trade counts, also the ones skipped for the weekday (as in the backtest)
+        rep = bt.run_backtest(frm, to, {k: s[k] for k in bt.DEFAULTS if k in s} | {"pause_below_avg_days": None, "skip_weekdays": None})
         paused, gap = bt.pause_check(rep["trades"], n, day)
         if gap is None:
             msg = f"Not enough settled days yet for the {n}-day pause - trading."
@@ -586,6 +602,11 @@ def _pass():
                     dp_trades.c.underlying == u, dp_trades.c.mode == s["mode"], dp_trades.c.strategy.is_(None),
                     dp_trades.c.status.in_(("open", "opening")))).first()
             if seen is not None:
+                continue
+            if now.weekday() in {int(x) for x in (s.get("skip_weekdays") or [])}:
+                msg = f"No trades on {bt.WEEKDAYS[now.weekday()]} (UTC)."
+                _insert_trade(u, day, s["mode"], "skipped", {}, note=msg, hour=h)
+                rm.log_decision(u, "DAILY_PREMIUM_SKIP", f"Daily Premium {u} {day}: {msg}", {}, strategy="daily_premium")
                 continue
             limit = int(s.get("max_trades_per_day") or 0)
             if limit:

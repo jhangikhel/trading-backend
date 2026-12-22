@@ -18,8 +18,11 @@ same day at 12:00 UTC (17:30 IST); an evening entry (13:00-17:00 UTC = 18:30-
   Pause (losing streak): no new entries on a day when the strategy's running
   result (all its trades, also the ones the pause skipped) is below its
   average of the last 8 settled days.
+  No trades on Sunday (UTC): Sunday trades lost money in both years. They are
+  still simulated and counted by the pause, which works as if they were taken.
   Size: lots so that the spread's max loss = RISK % of the strategy capital
-  (per coin; BTC and ETH trade the same day).
+  (per coin; BTC and ETH trade the same day). Calm market (the straddle's
+  annual IV <= 40%): 60% of those lots - most of the big losses came there.
 
 Research (research/opt0dte_*.py, research/dp_*.py; real Delta 5-minute marks
 of every expired contract, Dec 2025 - Dec 2026, tuned Dec-Jul / checked
@@ -121,6 +124,10 @@ DEFAULTS = {
     "usd_stop": None,         # close a trade when its open loss reaches this many USD (checked every 5 min)
     "max_risk_usd": 100.0,    # size cap: a trade's maximum possible loss never above this many USD (None = off)
     "max_trades_per_day": 5,  # at most this many trades open in one day (all coins together)
+    "skip_weekdays": [6],     # no entries on these UTC weekdays (0 = Monday, 6 = Sunday); the pause still
+                              # counts their trades as if they were taken
+    "low_iv": 0.4,            # calm market: the ATM straddle's annual IV at or below this (0.4 = 40%) ...
+    "low_iv_size": 0.6,       # ... trades this share of the normal lots (None / 0 low_iv = off)
     "one_per_coin": True,     # skip an entry while the same coin's earlier trade is still open
     "one_open_total": False,  # skip an entry while ANY trade (either coin) is still open
     "k_by_coin": {},          # per-coin short-strike distance, e.g. {"XAUT": 1.0}
@@ -483,7 +490,7 @@ def simulate_day(u, day, s):
                 "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees,
                 "exit_fees": exit_fees, "spread_cost": spread_in + spread_out, "fills": fills, "exit_cost": exit_cost, "width": width,
                 "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason,
-                "path": path}
+                "atm_iv": annual_iv(em_mkt, spot, (texp - te) / 3600), "path": path}
     finally:
         d.save()
 
@@ -544,7 +551,42 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
     trades = daily_loss_limit(trades, s.get("daily_loss_pct"), float(s["risk_pct"]), skips)
     trades = max_per_day(trades, s.get("max_trades_per_day"), skips)
     trades = pause_below_average(trades, s.get("pause_below_avg_days"), skips)
+    trades = skip_weekdays(trades, s.get("skip_weekdays"), skips)
     return _report(trades, skips, s, unders, start_capital, from_date, d1.strftime("%Y-%m-%d"))
+
+
+def annual_iv(em_mkt, spot, hours):
+    """The ATM straddle's annual implied volatility: em_mkt = straddle / 0.8 = sigma sqrt(T) S."""
+    if not em_mkt or not spot or not hours or hours <= 0:
+        return None
+    return em_mkt / spot / math.sqrt(hours / 8760.0)
+
+
+def iv_size(s, atm_iv):
+    """Share of the normal lots: low_iv_size in a calm market (annual IV <= low_iv), else 1."""
+    if s.get("low_iv") and atm_iv is not None and atm_iv <= float(s["low_iv"]):
+        return float(s.get("low_iv_size") if s.get("low_iv_size") is not None else 1.0)
+    return 1.0
+
+
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def skip_weekdays(trades, days, skips=None):
+    """Drops the entries made on these UTC weekdays (after the pause, which counts them)."""
+    if not days:
+        return trades
+    days = {int(x) for x in days}
+    out = []
+    for t in trades:
+        wd = datetime.fromisoformat(t["entry_time"]).weekday()
+        if wd in days:
+            if skips is not None:
+                skips.append({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                              "reason": f"no trades on {WEEKDAYS[wd]}"})
+            continue
+        out.append(t)
+    return out
 
 
 def results_curve(trades, before_day):
@@ -737,6 +779,7 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
                 lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
             if s.get("lots_cap"):        # live limit (max option contracts / max lots)
                 lots = min(lots, int(s["lots_cap"]))
+            lots = int(lots * iv_size(s, t.get("atm_iv")))   # calm market: smaller size
             if limit is not None and s.get("daily_limit_mode", "budget") == "budget" and per_lot_loss > 0:
                 lots = max(0, min(lots, int(max(limit - used, 0) // per_lot_loss)))
                 used += per_lot_loss * lots

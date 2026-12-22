@@ -138,7 +138,7 @@ def _example_table(r, P):
 def _is_default(st):
     import daily_premium_bt as bt
     d = bt.DEFAULTS
-    keys = ("k", "w", "tp", "strike_rule", "short_premium", "risk_pct", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days")
+    keys = ("k", "w", "tp", "strike_rule", "short_premium", "risk_pct", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "skip_weekdays", "low_iv", "low_iv_size")
     return (sorted(st.get("entry_hours_utc") or []) == sorted(d["entry_hours_utc"])
             and all(str(st.get(k)) == str(d[k]) for k in keys) and sorted(st["underlyings"]) == ["BTC", "ETH"])
 
@@ -209,6 +209,11 @@ def build_pdf(report, path=None):
              ["Pause", (f"no new trades on a day when the strategy's running result (every trade counted, also the "
                         f"skipped ones) is below its average of the last {int(st['pause_below_avg_days'])} days"
                         if st.get("pause_below_avg_days") else "none")],
+             ["Days off", ("no trades on " + ", ".join(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")[int(x)]
+                                                     for x in st["skip_weekdays"])
+                           + " (UTC); the pause still counts them") if st.get("skip_weekdays") else "none"],
+             ["Calm market", (f"annual IV at or below {float(st['low_iv']) * 100:g}%: {float(st.get('low_iv_size') or 0):g}x size"
+                              if st.get("low_iv") else "normal size")],
              ["Short strike", (f"the option whose price is about {float(st.get('short_premium') or 0.16):g}x the expected move "
                                f"(at-the-money straddle)" if st.get("strike_rule") == "premium" else
                                f"{st['k']}x the expected move (at-the-money straddle) from the price")],
