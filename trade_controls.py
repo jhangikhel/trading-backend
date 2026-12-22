@@ -1,6 +1,6 @@
 """
-Trade controls for Daily Premium (dp_trades) and Iron Condor (ic_trades) trades
-================================================================================
+Trade controls for Daily Premium (dp_trades), Iron Condor (ic_trades) and Gold condor (gc_trades) trades
+=========================================================================================================
   - Close part of a trade: the sold legs, the bought legs, or all of it. After a one-side close the trade
     stays open with the other legs; its P&L counts what was closed plus what is still open.
   - Levels on the coin price (perp mark): stop-loss / target above or below, and a trailing stop that follows
@@ -30,12 +30,15 @@ import daily_premium_bt as bt
 import daily_premium_overnight as ov
 import daily_premium_trend21 as t21
 import db
+import gold_condor_paper as gcp
 import iron_condor_paper as icp
 import options_market as om
 import risk_manager as rm
-from db import app_settings, dp_trades, ic_trades, option_positions, trade_controls
+from db import app_settings, dp_trades, option_positions, trade_controls
 
-KINDS = ("dp", "ic")
+KINDS = ("dp", "ic", "gc")
+# The condor kinds: one paper section each (same engine, own trades table).
+CONDORS = {"ic": icp.SECTION, "gc": gcp.SECTION}
 SIDES = ("sell", "buy", "all")
 TIMEFRAMES = tuple(om.CANDLE_RES)            # 15m 1h 4h 1d
 LEVEL_KEYS = ("sl_above", "sl_below", "tp_above", "tp_below")
@@ -287,11 +290,25 @@ AI_SYSTEM = (
 )
 
 
+def _name(kind, t):
+    """'Iron condor' / 'Gold condor' / 'Daily Premium <strategy>' - in messages."""
+    return CONDORS[kind].title if kind in CONDORS else f"Daily Premium {t.strategy or 'same-day'}"
+
+
+def _strategy(kind):
+    """Decision-log strategy of a kind."""
+    return CONDORS[kind].key if kind in CONDORS else "daily_premium"
+
+
+def _close_all(kind, tid, why):
+    return dp.close_trade(tid, why) if kind == "dp" else CONDORS[kind].close_trade(tid, why if why.endswith(".") else why + ".")
+
+
 def _trade_brief(kind, t):
     legs = [{k: l.get(k) for k in ("leg", "action", "strike", "price", "exit_price")} for l in t.legs or []]
     exp = t.expiry
     left_h = round((_utc(exp) - _now()).total_seconds() / 3600, 1) if exp else None
-    return {"strategy": "Iron condor section" if kind == "ic" else f"Daily Premium ({t.strategy or 'same-day'})",
+    return {"strategy": f"{CONDORS[kind].title} section" if kind in CONDORS else f"Daily Premium ({t.strategy or 'same-day'})",
             "coin": t.underlying, "structure": getattr(t, "structure", None) or _spread_type(t),
             "entry_coin_price": t.spot, "credit_per_coin": t.credit, "contracts": t.lots,
             "expiry_utc": _utc(exp).isoformat() if exp else None, "hours_to_expiry": left_h,
@@ -353,7 +370,7 @@ def _utc(d):
 def _table(kind):
     if kind not in KINDS:
         raise ControlError(f"kind must be one of {list(KINDS)}")
-    return dp_trades if kind == "dp" else ic_trades
+    return dp_trades if kind == "dp" else CONDORS[kind].trades_t
 
 
 def _trade(kind, tid):
@@ -394,12 +411,12 @@ def close_side(kind, tid, which, why="Closed by hand"):
     t = _trade(kind, tid)
     _require_live(kind, t)
     if which == "all":
-        r = dp.close_trade(tid, "manual close") if kind == "dp" else icp.close_trade(tid)
+        r = _close_all(kind, tid, "manual close" if kind == "dp" else "Closed by hand.")
         _upsert(kind, tid, triggered="closed by hand")
         return r
     label = "sold" if which == "sell" else "bought"
-    if kind == "ic":
-        return _close_ic(t, which, label, why)
+    if kind in CONDORS:
+        return _close_condor(kind, t, which, label, why)
     if t.strategy == "overnight":
         names = {l["leg"] for l in t.legs if l["action"] == which and l.get("exit_price") is None}
         if not names:
@@ -444,23 +461,25 @@ def _close_t21(t, which, label, why):
                                    + ("" if status == "stop_hedge" else f", trade closed: P&L {pnl:.2f} USD")}
 
 
-def _close_ic(t, which, label, why):
+def _close_condor(kind, t, which, label, why):
+    sec = CONDORS[kind]
     open_legs = icp._open_legs(t)
     names = {l["leg"] for l in open_legs if l["action"] == which}
     if not names:
         raise ControlError(f"No open {label} leg left in trade #{t.id}.")
     if names == {l["leg"] for l in open_legs}:
-        return icp.close_trade(t.id, f"{why} ({label} legs).")
+        return sec.close_trade(t.id, f"{why} ({label} legs).")
     spot = om.spot(t.underlying) or t.spot
     legs, _, fees = icp._book(t, icp._exit_prices(t, names), spot)
     note = ((t.note + " ") if t.note else "") + f"{why}: {label} legs closed at {t.underlying} {spot:,.2f}."
     with db.begin() as conn:
-        n = conn.execute(update(ic_trades).where(ic_trades.c.id == t.id, ic_trades.c.status == "open").values(
+        T = sec.trades_t
+        n = conn.execute(update(T).where(T.c.id == t.id, T.c.status == "open").values(
             legs=legs, fees_usd=fees, note=note)).rowcount
     if n:
-        rm.log_decision(t.underlying, "IRON_CONDOR_ADJUST", f"Iron condor {t.underlying} #{t.id}: {note}",
-                        {"trade_id": t.id, "which": which}, strategy="iron_condor")
-    return {"ok": bool(n), "message": f"Iron condor {t.underlying} #{t.id}: {label} legs closed (paper)"}
+        rm.log_decision(t.underlying, f"{sec.act}_ADJUST", f"{sec.title} {t.underlying} #{t.id}: {note}",
+                        {"trade_id": t.id, "which": which}, strategy=sec.key)
+    return {"ok": bool(n), "message": f"{sec.title} {t.underlying} #{t.id}: {label} legs closed (paper)"}
 
 
 # ---------------------------------------------------------------- live P&L of one trade (USD)
@@ -646,13 +665,13 @@ def _trail(r, rules, px, u):
 def _fire(kind, t, why):
     _upsert(kind, t.id, triggered=why[:200])
     try:
-        r = dp.close_trade(t.id, why) if kind == "dp" else icp.close_trade(t.id, why + ".")
+        r = _close_all(kind, t.id, why)
     except Exception:
         _upsert(kind, t.id, triggered=None)              # not closed (no seller...): try again on the next pass
         raise
-    rm.log_decision(t.underlying, "TRADE_CONTROL", f"{'Daily Premium' if kind == 'dp' else 'Iron condor'} "
+    rm.log_decision(t.underlying, "TRADE_CONTROL", f"{'Daily Premium' if kind == 'dp' else CONDORS[kind].title} "
                     f"#{t.id} closed - {why}. {r.get('message', '')}", {"trade_id": t.id, "kind": kind},
-                    strategy="daily_premium" if kind == "dp" else "iron_condor")
+                    strategy=_strategy(kind))
 
 
 # ---------------------------------------------------------------- loss e-mail
@@ -708,7 +727,7 @@ def send_email(subject, body, s=None):
 def test_email():
     s = email_settings(with_secret=True)
     send_email("Trading alerts: test e-mail",
-               f"This is a test. Loss alerts go to this address when an open Daily Premium or Iron Condor trade "
+               f"This is a test. Loss alerts go to this address when an open Daily Premium, Iron Condor or Gold condor trade "
                f"is down {s['threshold_usd']:,.2f} USD or more at live prices.", s)
     return {"ok": True, "message": f"Test e-mail sent to {s['to'] or s['gmail']}."}
 
@@ -720,10 +739,11 @@ def _check_losses():
     limit = float(s["threshold_usd"])
     with db.begin() as conn:
         dps = conn.execute(select(dp_trades).where(dp_trades.c.status.in_(("open", "stop_hedge")))).all()
-        ics = conn.execute(select(ic_trades).where(ic_trades.c.status == "open")).all()
+        condors = [(k, conn.execute(select(sec.trades_t).where(sec.trades_t.c.status == "open")).all())
+                   for k, sec in CONDORS.items()]
         sent = {(r.kind, r.trade_id) for r in conn.execute(
             select(trade_controls.c.kind, trade_controls.c.trade_id).where(trade_controls.c.loss_alert_at.isnot(None)))}
-    for kind, rows in (("dp", dps), ("ic", ics)):
+    for kind, rows in [("dp", dps)] + condors:
         for t in rows:
             key = (kind, t.id)
             if key in sent or not _live(kind, t) or time.time() - _state["mail_failed"].get(key, 0) < EMAIL_RETRY_SECONDS:
@@ -739,7 +759,7 @@ def _check_losses():
 
 
 def _mail_loss(kind, t, pnl, limit, s):
-    name = "Iron condor" if kind == "ic" else f"Daily Premium {t.strategy or 'same-day'}"
+    name = _name(kind, t)
     try:
         spot = om.spot(t.underlying)
     except Exception:
@@ -755,7 +775,7 @@ def _mail_loss(kind, t, pnl, limit, s):
     try:
         send_email(f"Loss alert: {name} {t.underlying} #{t.id} down {-pnl:,.0f} USD", body, s)
         rm.log_decision(t.underlying, "LOSS_ALERT", f"Loss e-mail sent for {name} #{t.id}: {pnl:,.2f} USD",
-                        {"trade_id": t.id, "kind": kind}, strategy="daily_premium" if kind == "dp" else "iron_condor")
+                        {"trade_id": t.id, "kind": kind}, strategy=_strategy(kind))
     except Exception as e:
         _state["mail_failed"][(kind, t.id)] = time.time()
         _upsert(kind, t.id, loss_alert_at=None)

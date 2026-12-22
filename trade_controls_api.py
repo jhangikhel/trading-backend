@@ -1,7 +1,7 @@
 """
 Trade controls, AI settings and loss e-mail endpoints (trade_controls.py)
 
-  GET  /trade-controls/{kind}/{id}            levels, last AI suggestion, alert state (kind = dp / ic)
+  GET  /trade-controls/{kind}/{id}            levels, last AI suggestion, alert state (kind = dp / ic / gc)
   PUT  /trade-controls/{kind}/{id}/rules      set the coin-price levels (stop-loss, target, trailing stop)
   POST /trade-controls/{kind}/{id}/close      close the sold legs, the bought legs or all (body: which, confirm)
   POST /trade-controls/{kind}/{id}/ai-suggest ask the AI for levels from a timeframe's candles (nothing applied)
@@ -23,7 +23,7 @@ import app_logger
 import trade_controls as tc
 
 router = APIRouter(tags=["trade controls"])
-Kind = Literal["dp", "ic"]
+Kind = Literal["dp", "ic", "gc"]
 
 
 def _run(fn, *args, **kw):
