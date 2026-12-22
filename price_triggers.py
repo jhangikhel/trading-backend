@@ -192,7 +192,7 @@ def validate_levels(side, entry, stop_loss, take_profit):
 
 
 def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profit, note=None, created_by=None,
-                   take_profit_2=None, take_profit_3=None):
+                   take_profit_2=None, take_profit_3=None, source=None):
     """take_profit is T1. T2/T3 default to T1 + (T1 - entry) and T2 + (T2 - T1);
     the position exits 65% / 25% / 10% at T1 / T2 / T3 with a trailing stop."""
     symbol = (symbol or "").upper()
@@ -236,7 +236,7 @@ def create_trigger(symbol, condition, trigger_price, side, stop_loss, take_profi
             stop_loss=stop_loss, take_profit=take_profit, take_profit_2=take_profit_2,
             take_profit_3=take_profit_3, mode=mode,
             note=(note or "").strip()[:200] or None, status="active", created_at=db.now_utc(),
-            created_by=created_by, price_at_creation=current,
+            created_by=created_by, price_at_creation=current, source=source,
         )).inserted_primary_key[0]
 
     desc = _describe(get_trigger(trigger_id))
@@ -335,11 +335,12 @@ def _execute(t, price):
     rm.ensure_today_row(cfg["paper_starting_equity"])
     equity, equity_source = ts._current_equity()
     size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], price, sl)
-    tags = {"source": SOURCE_TAG, "trigger_id": t["id"]}
+    source = t.get("source") or SOURCE_TAG
+    tags = {"source": source, "trigger_id": t["id"]}
 
     if mode == "paper":
         rm.open_position(symbol, side, price, sl, tp, size, order_ids={"paper": True, **tags},
-                         take_profit_2=tp2, take_profit_3=tp3, strategy=SOURCE_TAG, leverage=rm.get_leverage(cfg))
+                         take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=rm.get_leverage(cfg))
         text = (f"PAPER {side.upper()} {symbol} @ {price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
                 f"SL={sl:g}{sl_note} {targets_text} size={size:.6f} risk=${risk_amount:.2f}")
         rm.log_decision(symbol, "TRIGGER_ENTRY", text,
@@ -366,13 +367,72 @@ def _execute(t, price):
         app_logger.log_error("price_triggers", f"Live order failed for trigger #{t['id']}: {e}", {"symbol": symbol})
         return "failed", f"Live order failed: {e}"
     rm.open_position(symbol, side, price, sl, tp, lots, order_ids={**order_resp, **tags},
-                     take_profit_2=tp2, take_profit_3=tp3, strategy=SOURCE_TAG, leverage=leverage)
+                     take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=leverage)
     text = (f"LIVE {side.upper()} {symbol} @ ~{price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
             f"SL={sl:g}{sl_note} {targets_text} lots={lots} split={split_contracts(lots)} risk=${risk_amount:.2f}")
     rm.log_decision(symbol, "TRIGGER_ENTRY", text,
                     {"trigger_id": t["id"], "equity": equity, "equity_source": equity_source,
                      "risk_amount": risk_amount, "order_ids": order_resp, "mode": mode})
     return "triggered", text
+
+
+def trade_now(symbol, side, stop_loss, take_profit, note=None, created_by=None,
+              take_profit_2=None, take_profit_3=None, source=None):
+    """Market order NOW with the given stop and targets (the Zones chart's
+    'Trade now'). Same gates, sizing and exchange orders as a fired trigger;
+    kept as a trigger row (fired at once) so it shows in the trigger history.
+    Returns the finished row; its status is 'triggered' or 'failed'."""
+    symbol = (symbol or "").upper()
+    if symbol not in SYMBOLS:
+        raise TriggerError(f"symbol must be one of {SYMBOLS}")
+    if side not in SIDES:
+        raise TriggerError("side must be 'buy' or 'sell'")
+    for name, v in (("stop_loss", stop_loss), ("take_profit", take_profit)):
+        if v is None or v <= 0:
+            raise TriggerError(f"{name} must be a positive number")
+    try:
+        price = mark_price(symbol)
+    except Exception as e:
+        raise TriggerError(f"Could not read the current {symbol} price: {e}") from e
+    err = validate_levels(side, price, stop_loss, take_profit)
+    if err:
+        raise TriggerError(f"{symbol} is at {price:g} now. {err}")
+    d2, d3 = default_targets(side, price, take_profit)
+    take_profit_2 = take_profit_2 or d2
+    take_profit_3 = take_profit_3 or (d3 if take_profit_2 == d2 else take_profit_2 + (take_profit_2 - take_profit))
+    err = validate_targets(side, price, take_profit, take_profit_2, take_profit_3)
+    if err:
+        raise TriggerError(err)
+
+    mode = rm.get_mode()
+    with _exec_lock:
+        with db.begin() as conn:
+            trigger_id = conn.execute(pt_table.insert().values(
+                symbol=symbol, direction="above" if side == "buy" else "below", trigger_price=price, side=side,
+                stop_loss=stop_loss, take_profit=take_profit, take_profit_2=take_profit_2,
+                take_profit_3=take_profit_3, mode=mode, note=(note or "").strip()[:200] or None,
+                status="executing", created_at=db.now_utc(), created_by=created_by,
+                price_at_creation=price, source=source,
+            )).inserted_primary_key[0]
+        t = get_trigger(trigger_id)
+        try:
+            status, text = _execute(t, price)
+        except Exception as e:
+            status, text = "failed", f"Error while executing: {e}"
+            app_logger.log_error("price_triggers", f"Trade now #{trigger_id} crashed: {e}",
+                                 {"traceback": traceback.format_exc()})
+        _finish(trigger_id, status, text, price)
+    if status == "failed":
+        rm.log_decision(symbol, "TRIGGER_FAILED", f"#{trigger_id} (trade now): {text}", {"trigger_id": trigger_id})
+    ensure_monitor_running()   # watches the new position's targets and trailing stop
+    return get_trigger(trigger_id)
+
+
+def list_by_source(source, limit=200):
+    with db.begin() as conn:
+        rows = conn.execute(select(pt_table).where(pt_table.c.source == source)
+                            .order_by(pt_table.c.id.desc()).limit(limit)).all()
+    return [_row(r) for r in rows]
 
 
 def _is_trigger_position(pos):
@@ -382,7 +442,7 @@ def _is_trigger_position(pos):
             ids = json.loads(ids)
         except ValueError:
             return False
-    return isinstance(ids, dict) and ids.get("source") == SOURCE_TAG
+    return isinstance(ids, dict) and ids.get("source") in (SOURCE_TAG, "zones")
 
 
 def _check_position_exits(prices):

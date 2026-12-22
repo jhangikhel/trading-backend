@@ -408,6 +408,64 @@ def cancel_trigger(trigger_id: int):
     return t
 
 
+# ---------------- Zones: one-click trades ----------------
+ZONES = "zones"
+
+
+class ZoneTradeIn(BaseModel):
+    symbol: str
+    side: str = Field(..., description="'buy' (demand zone) or 'sell' (supply zone)")
+    entry: str = Field(..., description="'now' = market order now; 'zone' = market order when price reaches trigger_price")
+    trigger_price: float | None = Field(None, gt=0, description="The zone edge (entry='zone')")
+    stop_loss: float = Field(..., gt=0)
+    take_profit: float = Field(..., gt=0, description="T1")
+    take_profit_2: float | None = Field(None, gt=0)
+    take_profit_3: float | None = Field(None, gt=0)
+    note: str | None = Field(None, max_length=200)
+    confirm: bool = Field(False, description="Required (true) in live mode - places a real order")
+
+
+@router.post("/zones/trade", summary="One-click zone trade: market now, or at the zone edge, with the ATR stop and three targets")
+def zone_trade(body: ZoneTradeIn, request: Request):
+    if rm.get_mode() == "live" and not body.confirm:
+        raise HTTPException(400, "Live mode - resend with confirm=true to place a real order.")
+    user = (getattr(request.state, "user", None) or {}).get("username")
+    try:
+        if body.entry == "now":
+            return pt.trade_now(body.symbol, body.side, body.stop_loss, body.take_profit, body.note,
+                                created_by=user, take_profit_2=body.take_profit_2,
+                                take_profit_3=body.take_profit_3, source=ZONES)
+        if body.entry != "zone" or not body.trigger_price:
+            raise HTTPException(400, "entry must be 'now', or 'zone' with trigger_price")
+        # demand (buy): fires when price comes DOWN to the zone; supply (sell): when it comes UP
+        condition = "below" if body.side == "buy" else "above"
+        return pt.create_trigger(body.symbol, condition, body.trigger_price, body.side, body.stop_loss,
+                                 body.take_profit, body.note, created_by=user,
+                                 take_profit_2=body.take_profit_2, take_profit_3=body.take_profit_3, source=ZONES)
+    except pt.TriggerError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.get("/zones/trades", summary="Zone trades: open positions (with P&L now), closed exits and zone triggers")
+def zone_trades(limit: int = 1000):
+    import db
+    from sqlalchemy import select
+    pnl_now = {p["symbol"]: p for p in positions_pnl()["positions"]}
+    open_rows = []
+    for p in rm.get_all_open_positions():
+        if p.get("strategy") != ZONES:
+            continue
+        live = pnl_now.get(p["symbol"], {})
+        open_rows.append({**p, "order_ids": None, "is_paper": live.get("is_paper"),
+                          "mark_price": live.get("mark_price"), "pnl": live.get("pnl"), "pnl_pct": live.get("pnl_pct")})
+    with db.begin() as conn:
+        rows = conn.execute(select(db.trades).where(db.trades.c.strategy == ZONES)
+                            .order_by(db.trades.c.id.desc()).limit(limit)).all()
+    return {"open": open_rows, "closed": [rm._trade_dict(r) for r in rows],
+            "triggers": pt.list_by_source(ZONES), "mode": rm.get_mode(),
+            "risk_per_trade_pct": rm.get_config().get("risk_per_trade_pct")}
+
+
 # ---------------- Account balance ----------------
 _BALANCE_CACHE_SECONDS = 15
 _balance_cache = {"at": 0.0, "key": None, "data": None}
