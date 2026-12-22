@@ -505,6 +505,7 @@ CREATE TABLE IF NOT EXISTS trade_controls (
 	loss_alert_at DATETIME(6), 
 	triggered VARCHAR(200), 
 	updated_at DATETIME(6) NOT NULL, 
+	leg_levels LONGTEXT, 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
