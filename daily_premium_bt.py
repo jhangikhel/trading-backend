@@ -15,6 +15,9 @@ same day at 12:00 UTC (17:30 IST); an evening entry (13:00-17:00 UTC = 18:30-
   Exit: buy it back once it costs <= (1 - TP) x the credit (TP 0.7 = 70% of the
   credit kept), else it settles at expiry. No stop-loss: the long leg caps the
   loss (stops on option prices lost money in every test).
+  Pause (losing streak): no new entries on a day when the strategy's running
+  result (all its trades, also the ones the pause skipped) is below its
+  average of the last 8 settled days.
   Size: lots so that the spread's max loss = RISK % of the strategy capital
   (per coin; BTC and ETH trade the same day).
 
@@ -105,6 +108,9 @@ DEFAULTS = {
     "max_pre_move": None,     # skip when price moved more than this x EM since 00:00 UTC
     "min_iv_rv": 0.6,         # skip when options are cheap: the straddle's expected move below this x the
                               # move the last VOL_DAYS days of price swings imply (None = off)
+    "pause_below_avg_days": 8,  # losing-streak pause: no new entries on a day when the strategy's running
+                                # result (every trade counted, also the skipped ones) is below its average
+                                # of the last N settled days (None = off)
     "sides": "trend",         # trend: only the credit spread on the side away from the trend (put spread
                               # above the moving average, call spread below) / both: iron condor
     "trend_hours": 24,        # moving average of the perp's 5-minute closes for "trend"
@@ -535,7 +541,54 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
         trades = one_at_a_time(trades, skips)
     trades = daily_loss_limit(trades, s.get("daily_loss_pct"), float(s["risk_pct"]), skips)
     trades = max_per_day(trades, s.get("max_trades_per_day"), skips)
+    trades = pause_below_average(trades, s.get("pause_below_avg_days"), skips)
     return _report(trades, skips, s, unders, start_capital, from_date, d1.strftime("%Y-%m-%d"))
+
+
+def results_curve(trades, before_day):
+    """The strategy's running result in R (a trade's P&L / the loss it was sized
+    by), one point per UTC day on which trades settled, counting only trades
+    that settled before `before_day` ('YYYY-MM-DD'). Starts at 0."""
+    by_day = {}
+    for t in trades:
+        d = t["exit_time"][:10]
+        if d < before_day:
+            by_day[d] = by_day.get(d, 0.0) + t["r"]
+    curve = [0.0]
+    for d in sorted(by_day):
+        curve.append(curve[-1] + by_day[d])
+    return curve
+
+
+def pause_check(trades, n, day):
+    """Losing-streak pause for `day`: True when the running result (results_curve)
+    is below its average of the last n points. Returns (paused, gap in R)."""
+    n = int(n or 0)
+    curve = results_curve(trades, day)
+    if n < 2 or len(curve) <= n:
+        return False, None
+    gap = curve[-1] - sum(curve[-n:]) / n
+    return gap < 0, gap
+
+
+def pause_below_average(trades, n, skips=None):
+    """Drops every trade of a day on which pause_check says pause. The result
+    is measured on ALL the trades (also the dropped ones), as live tracks the
+    skipped trades to know when the streak has ended."""
+    if not n:
+        return trades
+    out, paused = [], {}
+    for t in sorted(trades, key=lambda t: (t["entry_time"], t["underlying"])):
+        day = t["entry_time"][:10]
+        if day not in paused:
+            paused[day] = pause_check(trades, n, day)[0]
+        if paused[day]:
+            if skips is not None:
+                skips.append({"day": t["day"], "underlying": t["underlying"], "entry_hour": t.get("entry_hour"),
+                              "reason": f"paused: results below their {int(n)}-day average"})
+            continue
+        out.append(t)
+    return out
 
 
 def one_open_total(trades, skips=None):

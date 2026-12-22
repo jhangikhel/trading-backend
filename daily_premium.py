@@ -21,13 +21,18 @@ Each pass (at most every CHECK_SECONDS):
      after that expiry and takes the next day's option). Lots: max loss <= risk_pct of the strategy capital
      (capital_pct of the account equity), capped by max_lots and the risk
      config's max_option_contracts. Skipped when options are cheap: the straddle's expected
-     move below min_iv_rv x the move the last 3 days' price swings imply. Longs (protection) are bought first,
+     move below min_iv_rv x the move the last 3 days' price swings imply. Paused for the day
+    (losing streak) when the strategy's running result is below its average of the last
+    pause_below_avg_days settled days: worked out once a UTC day in a background thread by
+    simulating every trade of the last PAUSE_LOOKBACK_DAYS days with the backtest (so the
+    skipped trades still count and the pause ends when they recover). Longs (protection) are bought first,
      then the shorts sold; if any leg fails every filled leg is undone.
 Expired legs are settled by options_trading.settle_expired (same loop).
 
 The strategy has its OWN mode (paper / live), independent of the futures
 account mode. Live needs the phrase "SELL OPTIONS" when switched on.
 """
+import json
 import math
 import threading
 import time
@@ -54,7 +59,8 @@ LIVE_PHRASE = "SELL OPTIONS"
 SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 1000}
 LIMITS = {"entry_hour_utc": (0, 17), "k": (0.25, 3.0), "short_premium": (0.03, 0.5), "w": (0.25, 4.0), "tp": (0.0, 0.95),
           "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
-          "max_trades_per_day": (1, 20)}
+          "max_trades_per_day": (1, 20), "pause_below_avg_days": (2, 30)}
+PAUSE_LOOKBACK_DAYS = 40   # days of simulated trades behind the losing-streak pause
 
 _lock = threading.Lock()
 _last = {"at": 0.0, "error": None, "checked_at": None}
@@ -74,14 +80,17 @@ def save_settings(updates, phrase=None):
     cur = get_settings()
     new = dict(cur)
     for k, v in (updates or {}).items():
-        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv"):
+        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "pause_below_avg_days"):
+            continue
+        if k == "pause_below_avg_days" and v in (None, "", 0):
+            new[k] = None
             continue
         if k in LIMITS:
             lo, hi = LIMITS[k]
             v = float(v)
             if not lo <= v <= hi:
                 raise ValueError(f"{k} must be between {lo} and {hi}")
-            v = int(v) if k in ("entry_hour_utc", "max_lots", "trend_hours", "max_trades_per_day") else v
+            v = int(v) if k in ("entry_hour_utc", "max_lots", "trend_hours", "max_trades_per_day", "pause_below_avg_days") else v
         elif k == "mode":
             if v not in ("paper", "live"):
                 raise ValueError("mode must be paper or live")
@@ -455,6 +464,61 @@ def _cost_to_close(t):
     return cost
 
 
+# ---------------------------------------------------------------- losing-streak pause
+_pause = {"key": None, "state": None, "running": False, "error_at": 0.0}
+
+
+def _pause_key(s, day):
+    keep = {k: s.get(k) for k in bt.DEFAULTS if k != "pause_below_avg_days"}
+    return day + json.dumps(keep, sort_keys=True, default=str) + str(s.get("pause_below_avg_days"))
+
+
+def _compute_pause(s, day, key):
+    try:
+        n = int(s["pause_below_avg_days"])
+        d = datetime.strptime(day, "%Y-%m-%d")
+        frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+        to = (d - timedelta(days=1)).strftime("%Y-%m-%d")
+        rep = bt.run_backtest(frm, to, {k: s[k] for k in bt.DEFAULTS if k in s} | {"pause_below_avg_days": None})
+        paused, gap = bt.pause_check(rep["trades"], n, day)
+        if gap is None:
+            msg = f"Not enough settled days yet for the {n}-day pause - trading."
+        elif paused:
+            msg = (f"Paused (losing streak): the strategy's running result is {-gap:.2f} R below its {n}-day average "
+                   f"(R = one trade's max loss). Skipped trades are still tracked; trading resumes once they recover.")
+        else:
+            msg = f"Not paused: the strategy's running result is {gap:.2f} R above its {n}-day average."
+        _pause["state"] = {"day": day, "paused": bool(paused), "gap_r": None if gap is None else round(gap, 3),
+                           "days": n, "trades": len(rep["trades"]), "message": msg,
+                           "worked_out_at": datetime.now(timezone.utc).isoformat(), "key": key}
+        rm.log_decision("OPTIONS", "DAILY_PREMIUM_PAUSE", f"Daily Premium {day}: {msg}",
+                        {"gap_r": gap, "days": n}, strategy="daily_premium")
+    except Exception as e:
+        _pause["error_at"] = time.time()
+        _pause["state"] = {"day": day, "paused": False, "error": str(e), "key": key,
+                           "message": f"Could not work out the losing-streak pause ({e}) - trading as normal, retrying."}
+        app_logger.log_error("daily_premium", f"Daily Premium pause check failed: {e}", {"traceback": traceback.format_exc()})
+    finally:
+        _pause["running"] = False
+
+
+def pause_now(s, start=True):
+    """Today's losing-streak pause: None = rule off, {"computing": True} = being worked out,
+    else {"paused": bool, "message": ...}. start=False only reads."""
+    if not s.get("pause_below_avg_days"):
+        return None
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    key = _pause_key(s, day)
+    st = _pause["state"]
+    fresh = st is not None and st.get("key") == key and not (st.get("error") and time.time() - _pause["error_at"] > 600)
+    if fresh:
+        return {k: v for k, v in st.items() if k != "key"}
+    if start and not _pause["running"]:
+        _pause["running"] = True
+        threading.Thread(target=_compute_pause, args=(dict(s), day, key), daemon=True, name="dp-pause").start()
+    return {"computing": True, "day": day, "message": "Working out today's losing-streak pause..."}
+
+
 # ---------------------------------------------------------------- loop
 def monitor_pass(prices_for=None):
     if time.time() - _last["at"] < CHECK_SECONDS or not _lock.acquire(blocking=False):
@@ -507,6 +571,7 @@ def _pass():
             close_trade(t.id, "take profit")
     if not s["enabled"]:
         return
+    pause = pause_now(s)
     now = datetime.now(timezone.utc)
     day = now.strftime("%Y-%m-%d")
     for h in _hours(s):
@@ -534,6 +599,13 @@ def _pass():
                     continue
             if busy is not None:   # one trade per coin at a time
                 _insert_trade(u, day, s["mode"], "skipped", {}, note="Earlier trade on this coin is still open.", hour=h)
+                continue
+            if pause and pause.get("computing"):
+                continue   # decided on a later pass, once today's pause is known
+            if pause and pause.get("paused"):
+                _insert_trade(u, day, s["mode"], "skipped", {}, note=pause["message"], hour=h)
+                rm.log_decision(u, "DAILY_PREMIUM_SKIP", f"Daily Premium {u} {day}: no trade - {pause['message']}",
+                                {}, strategy="daily_premium")
                 continue
             open_today(u, s, h)
 
@@ -578,7 +650,7 @@ def status():
                                                     dp_trades.c.mode == s["mode"], dp_trades.c.strategy.is_(None))).all()
     pnls = [r.pnl_usd or 0 for r in done]
     return {"settings": s, "next_entry": nxt.isoformat(), "last_check": _last.get("checked_at"),
-            "last_error": _last.get("error"), "account_mode": rm.get_mode(), "overnight": ov.info(), "trend2130": t21.info(),
+            "last_error": _last.get("error"), "account_mode": rm.get_mode(), "pause": pause_now(s, start=False), "overnight": ov.info(), "trend2130": t21.info(),
             "stats": {"trades": len(pnls), "wins": sum(1 for x in pnls if x > 0),
                       "win_rate": round(100 * sum(1 for x in pnls if x > 0) / len(pnls), 1) if pnls else None,
                       "pnl": round(sum(pnls), 2)}}
