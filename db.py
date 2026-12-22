@@ -617,6 +617,7 @@ trade_controls = Table(
     Column("loss_alert_at", UtcDateTime, nullable=True),     # when the loss e-mail went out (once per trade)
     Column("triggered", String(200), nullable=True),         # what closed the trade, once a level was hit
     Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("leg_levels", JSONText, nullable=True),           # {leg name: {sl, tp, action, symbol, sl_order, tp_order, ...}} option-premium SL / target per leg
     Index("ux_trade_controls_trade", "kind", "trade_id", unique=True),
 )
 

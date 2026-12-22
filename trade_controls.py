@@ -33,7 +33,9 @@ import db
 import gold_condor_paper as gcp
 import iron_condor_paper as icp
 import options_market as om
+import options_trading as ot
 import risk_manager as rm
+from delta_broker import DeltaBrokerError
 from db import app_settings, dp_trades, option_positions, trade_controls
 
 KINDS = ("dp", "ic", "gc")
@@ -48,9 +50,16 @@ EMAIL_RETRY_SECONDS = 600                    # after a failed e-mail, try that t
 
 PROVIDERS = ("anthropic", "openai")
 DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "openai": ""}
-# Shown before a key is saved (the live list comes from the provider once it is).
-ANTHROPIC_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-5",
-                    "claude-sonnet-5", "claude-opus-4-8"]
+# Every Claude model the API serves, newest first in each family. The picker always shows all of them (a model
+# the key may not use answers the test with an error); models the account lists that are not here are added.
+# Mythos models are open to verified organizations only; claude-opus-4-5 retires on 2027-01-22.
+ANTHROPIC_MODELS = [
+    "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+    "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
+    "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+    "claude-haiku-5-5", "claude-haiku-4-5",
+    "claude-mythos-5-2", "claude-mythos-5-1", "claude-mythos-5",
+]
 # Server-side refusal fallback (beta) is offered on these models only.
 FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
 EMAIL_DEFAULTS = {"enabled": False, "gmail": "", "to": "", "threshold_usd": 50.0}
@@ -131,12 +140,13 @@ def save_ai_settings(provider=None, models=None, keys=None, clear=None):
     return ai_settings()
 
 
-def _key_and_model(provider=None, model=None):
+def _key_and_model(provider=None, model=None, key=None):
+    """Provider, key and model to call: the saved ones unless given. A key given here is used once, never stored."""
     s = ai_settings(with_keys=True)
     provider = provider or s["provider"]
     if provider not in PROVIDERS:
         raise ControlError(f"provider must be one of {list(PROVIDERS)}")
-    key = s["_secrets"].get(provider)
+    key = (key or "").strip() or s["_secrets"].get(provider)
     if not key:
         raise ControlError(f"No {provider} API key saved - add it on the AI settings page.")
     model = (model or s["models"].get(provider) or "").strip()
@@ -152,13 +162,14 @@ def list_models(provider):
     key = ai_settings(with_keys=True)["_secrets"].get(provider)
     if provider == "anthropic":
         if not key:
-            return {"models": ANTHROPIC_MODELS, "live": False}
+            return {"models": ANTHROPIC_MODELS, "live": False, "account": []}
         client = _anthropic_client(key, timeout=30)
         try:
             ids = [m.id for m in client.models.list()]
         except Exception as e:
-            raise ControlError(_anthropic_error(e))
-        return {"models": ids or ANTHROPIC_MODELS, "live": True}
+            # The full list still shows, so a model can be picked and tested; the error says why the account list failed.
+            return {"models": ANTHROPIC_MODELS, "live": False, "account": [], "error": _anthropic_error(e)}
+        return {"models": ANTHROPIC_MODELS + [m for m in ids if m not in ANTHROPIC_MODELS], "live": True, "account": ids}
     if not key:
         return {"models": [], "live": False}
     r = requests.get("https://api.openai.com/v1/models", headers={"Authorization": f"Bearer {key}"}, timeout=30)
@@ -251,8 +262,9 @@ def ask(provider, key, model, system, prompt, schema=None):
     return _ask_openai(key, model, system, prompt, schema)
 
 
-def test_ai(provider=None, model=None):
-    provider, key, model = _key_and_model(provider, model)
+def test_ai(provider=None, model=None, key=None):
+    """Short test message. With key, tests that key (not saved) instead of the saved one."""
+    provider, key, model = _key_and_model(provider, model, key)
     t0 = time.time()
     text, used = ask(provider, key, model, "You are a connection test. Answer in one short sentence.",
                      "Reply with the word OK and the name of your model.")
@@ -323,12 +335,12 @@ def _atr(rows, n=14):
     return sum(trs[-n:]) / min(n, len(trs)) if trs else None
 
 
-def suggest_levels(kind, tid, timeframe, provider=None, model=None):
+def _levels_prompt(kind, tid, timeframe):
+    """(spot, atr, prompt) for the AI levels of an open trade: the trade, the price, ATR and the candles."""
     if timeframe not in TIMEFRAMES:
         raise ControlError(f"timeframe must be one of {list(TIMEFRAMES)}")
     t = _trade(kind, tid)
     _require_live(kind, t)
-    provider, key, model = _key_and_model(provider, model)
     u = t.underlying
     rows = om.candles(u, timeframe, bars=150)
     spot = om.spot(u)
@@ -339,6 +351,22 @@ def suggest_levels(kind, tid, timeframe, provider=None, model=None):
               f"Current {u} price: {spot:g}\nATR(14) on {timeframe}: {atr:.2f}\n\n"
               f"{u} {timeframe} candles (UTC time,open,high,low,close), oldest first:\n{table}\n\n"
               "Suggest the stop-loss, target and trailing-stop levels for this trade.")
+    return spot, atr, prompt
+
+
+def levels_prompt(kind, tid, timeframe, provider=None, model=None):
+    """What Ask AI would send, without calling the AI: the system text, the prompt, the provider and model."""
+    spot, atr, prompt = _levels_prompt(kind, tid, timeframe)
+    s = ai_settings()
+    provider = provider or s["provider"]
+    return {"provider": provider, "model": (model or s["models"].get(provider) or "").strip(), "timeframe": timeframe,
+            "spot": spot, "atr": atr, "system": AI_SYSTEM, "prompt": prompt, "schema": LEVELS_SCHEMA,
+            "key_set": bool(s["keys"].get(provider, {}).get("set"))}
+
+
+def suggest_levels(kind, tid, timeframe, provider=None, model=None):
+    provider, key, model = _key_and_model(provider, model)
+    spot, atr, prompt = _levels_prompt(kind, tid, timeframe)
     text, used = ask(provider, key, model, AI_SYSTEM, prompt, LEVELS_SCHEMA)
     try:
         d = json.loads(text[text.find("{"): text.rfind("}") + 1])
@@ -410,6 +438,14 @@ def close_side(kind, tid, which, why="Closed by hand"):
         raise ControlError(f"which must be one of {list(SIDES)}")
     t = _trade(kind, tid)
     _require_live(kind, t)
+    try:
+        return _close_side(kind, t, which, why)
+    finally:
+        _tidy_leg_orders(kind, tid)
+
+
+def _close_side(kind, t, which, why):
+    tid = t.id
     if which == "all":
         r = _close_all(kind, tid, "manual close" if kind == "dp" else "Closed by hand.")
         _upsert(kind, tid, triggered="closed by hand")
@@ -431,12 +467,12 @@ def close_side(kind, tid, which, why="Closed by hand"):
     return _close_dp_sameday(t, which, label, why)
 
 
-def _close_dp_sameday(t, which, label, why):
+def _close_dp_sameday(t, which, label, why, names=None):
     pos = {p.id: p for p in dp._leg_positions(t)}
     legs = []
     for l in t.legs or []:
         p = pos.get(l.get("position_id"))
-        if l["action"] == which and p is not None and p.status == "open" and p.contracts > 0:
+        if (l["leg"] in names if names else l["action"] == which) and p is not None and p.status == "open" and p.contracts > 0:
             legs.append({**l, "contracts": p.contracts})
     if not legs:
         raise ControlError(f"No open {label} leg left in trade #{t.id}.")
@@ -461,10 +497,10 @@ def _close_t21(t, which, label, why):
                                    + ("" if status == "stop_hedge" else f", trade closed: P&L {pnl:.2f} USD")}
 
 
-def _close_condor(kind, t, which, label, why):
+def _close_condor(kind, t, which, label, why, names=None):
     sec = CONDORS[kind]
     open_legs = icp._open_legs(t)
-    names = {l["leg"] for l in open_legs if l["action"] == which}
+    names = {l["leg"] for l in open_legs if (l["leg"] in names if names else l["action"] == which)}
     if not names:
         raise ControlError(f"No open {label} leg left in trade #{t.id}.")
     if names == {l["leg"] for l in open_legs}:
@@ -601,6 +637,7 @@ def monitor_pass(mark_prices=None):
         if now - _state["rules_at"] >= RULES_SECONDS:
             _state["rules_at"] = now
             _check_rules()
+            _check_leg_levels()
         if now - _state["loss_at"] >= LOSS_SECONDS:
             _state["loss_at"] = now
             _check_losses()
@@ -672,6 +709,350 @@ def _fire(kind, t, why):
     rm.log_decision(t.underlying, "TRADE_CONTROL", f"{'Daily Premium' if kind == 'dp' else CONDORS[kind].title} "
                     f"#{t.id} closed - {why}. {r.get('message', '')}", {"trade_id": t.id, "kind": kind},
                     strategy=_strategy(kind))
+
+
+# ---------------------------------------------------------------- option-premium SL / target per leg
+# A leg's stop-loss / target is on its own premium (per coin, as Delta quotes it):
+#   sold leg   - stop-loss when the premium rises to sl, target when it falls to tp (buy it back)
+#   bought leg - stop-loss when the premium falls to sl, target when it rises to tp (sell it)
+# Only that leg is closed; the other legs stay open.
+# Live Daily Premium same-day legs (real Delta positions): reduce-only stop-limit orders on Delta
+# (stop_loss_order / take_profit_order, triggered by the mark price), replaced when a level changes and
+# cancelled when the leg closes; a fill on Delta is booked here by the monitor. Paper legs (and a live leg
+# whose order was cancelled on Delta) are watched by the monitor every RULES_SECONDS against the mark.
+LEG_SLIP = 0.20          # a triggered live order is a limit this far past the trigger (thin option books)
+LEG_SOURCE = "leg_level"
+_leg_lock = threading.RLock()
+
+
+def _marks(u):
+    return {s: (x or {}).get("mark") for s, x in (om.tickers(u) or {}).items()}
+
+
+def _leg_mode(kind, t):
+    """'live' only for Daily Premium same-day trades placed in live mode (real Delta positions)."""
+    return "live" if kind == "dp" and not t.strategy and getattr(t, "mode", None) == "live" else "paper"
+
+
+def _open_legs_now(kind, t):
+    """The legs still open: [{leg, action, symbol, entry, contracts, product_id}]."""
+    if kind == "dp" and not t.strategy:
+        pos = {p.id: p for p in dp._leg_positions(t)}
+        out = []
+        for l in t.legs or []:
+            p = pos.get(l.get("position_id"))
+            if p is not None and p.status == "open" and p.contracts > 0:
+                out.append({"leg": l["leg"], "action": l["action"], "symbol": p.product_symbol, "entry": p.entry_price,
+                            "contracts": p.contracts, "product_id": p.product_id})
+        return out
+    out = []
+    for l in t.legs or []:
+        if kind == "dp" and t.strategy == "trend2130":
+            left = t21._left(l, t.lots)
+        else:
+            left = 0 if l.get("exit_price") is not None else t.lots
+        if left > 0:
+            out.append({"leg": l["leg"], "action": l["action"], "symbol": l.get("symbol"), "entry": l.get("price"),
+                        "contracts": left, "product_id": None})
+    return out
+
+
+def _num(v):
+    if v in (None, "", 0):
+        return None
+    v = float(v)
+    if v <= 0:
+        raise ControlError("Premium levels must be positive numbers.")
+    return v
+
+
+def get_leg_levels(kind, tid):
+    t = _trade(kind, tid)
+    r = _row(kind, tid)
+    lv = (getattr(r, "leg_levels", None) if r else None) or {}
+    live_now = _live(kind, t)
+    open_legs = {l["leg"]: l for l in _open_legs_now(kind, t)} if live_now else {}
+    try:
+        marks = _marks(t.underlying) if open_legs else {}
+    except Exception:
+        marks = {}
+    legs = []
+    for l in t.legs or []:
+        n, o, e = l["leg"], open_legs.get(l["leg"]), lv.get(l["leg"]) or {}
+        sym = (o or {}).get("symbol") or l.get("symbol")
+        legs.append({"leg": n, "action": l["action"], "symbol": sym, "strike": l.get("strike"),
+                     "entry": (o or {}).get("entry") or l.get("price"), "contracts": (o or {}).get("contracts") or 0,
+                     "open": o is not None, "mark": marks.get(sym), "sl": e.get("sl"), "tp": e.get("tp"),
+                     "status": e.get("status"), "note": e.get("note"),
+                     "sl_order": e.get("sl_order"), "tp_order": e.get("tp_order")})
+    return {"kind": kind, "trade_id": tid, "underlying": t.underlying, "live_trade": live_now,
+            "mode": _leg_mode(kind, t), "legs": legs}
+
+
+def set_leg_levels(kind, tid, levels):
+    """levels: {leg name: {sl, tp}} - premium per coin; null / 0 = off. Legs not named are left as they are."""
+    with _leg_lock:
+        t = _trade(kind, tid)
+        _require_live(kind, t)
+        legs = {l["leg"]: l for l in _open_legs_now(kind, t)}
+        mode = _leg_mode(kind, t)
+        want = {}
+        marks = None
+        for name, v in (levels or {}).items():
+            if name not in legs:
+                raise ControlError(f"The {name} leg of trade #{tid} is not open.")
+            v = v or {}
+            sl, tp = _num(v.get("sl")), _num(v.get("tp"))
+            l = legs[name]
+            if sl or tp:
+                if marks is None:
+                    marks = _marks(t.underlying)
+                m = marks.get(l["symbol"])
+                if not m:
+                    raise ControlError(f"No mark price for {l['symbol']} right now - try again in a moment.")
+                sell = l["action"] == "sell"
+                side = "sold" if sell else "bought"
+                if sl and (sl <= m if sell else sl >= m):
+                    raise ControlError(f"The stop-loss of the {side} {name} must be {'above' if sell else 'below'} "
+                                       f"its premium now ({m:g}).")
+                if tp and (tp >= m if sell else tp <= m):
+                    raise ControlError(f"The target of the {side} {name} must be {'below' if sell else 'above'} "
+                                       f"its premium now ({m:g}).")
+            want[name] = (sl, tp)
+        r = _row(kind, tid)
+        cur = dict((getattr(r, "leg_levels", None) if r else None) or {})
+        failed = None
+        for name, (sl, tp) in want.items():
+            l, old = legs[name], dict(cur.get(name) or {})
+            e = {"action": l["action"], "symbol": l["symbol"], "sl": sl, "tp": tp, "mode": mode,
+                 "contracts": l["contracts"], "status": "active" if (sl or tp) else "off",
+                 "set_at": _now().isoformat(), "note": None, "sl_order": None, "tp_order": None}
+            if mode == "live":
+                try:
+                    e.update(_sync_orders(l, old, sl, tp, tid))
+                except ControlError as ex:
+                    e.update(_cancel_orders(old), status="off", note=str(ex)[:300])
+                    failed = failed or ex
+            cur[name] = e
+        _upsert(kind, tid, leg_levels=cur or None)
+        if failed:
+            raise failed
+        rm.log_decision(t.underlying, "TRADE_CONTROL", f"{_name(kind, t)} #{tid}: option SL / target set - " + "; ".join(
+            f"{n} SL {sl or '-'} target {tp or '-'}" for n, (sl, tp) in want.items()) + f" ({mode})",
+            {"trade_id": tid, "kind": kind}, strategy=_strategy(kind))
+    return get_leg_levels(kind, tid)
+
+
+def _cancel(b, pid, oid):
+    try:
+        b.cancel_order(pid, oid)
+    except DeltaBrokerError as e:          # already filled / cancelled: the monitor books a fill
+        app_logger.log_warning("trade_controls", f"Cancel of Delta order {oid} failed: {e}")
+
+
+def _cancel_orders(e):
+    """Cancels the Delta orders of a leg entry; returns the cleared order fields."""
+    pid = e.get("product_id")
+    if pid and (e.get("sl_order") or e.get("tp_order")):
+        b = ot._broker()
+        for k in ("sl_order", "tp_order"):
+            if e.get(k):
+                _cancel(b, pid, e[k])
+    return {"sl_order": None, "tp_order": None}
+
+
+def _sync_orders(l, old, sl, tp, tid):
+    """Keeps a live leg's Delta SL / target orders in step with sl / tp. Unchanged levels keep their order."""
+    try:
+        b = ot._broker()
+        p = om.product(l["symbol"])
+        pid = l.get("product_id") or old.get("product_id") or b.get_product(l["symbol"])["id"]
+    except (DeltaBrokerError, ot.OptionsError) as ex:
+        raise ControlError(f"Delta: {ex}")
+    tick = p.get("tick_size")
+    back = "buy" if l["action"] == "sell" else "sell"
+    out, placed = {"product_id": pid}, []
+    for key, price, otype in (("sl", sl, "stop_loss_order"), ("tp", tp, "take_profit_order")):
+        oid = old.get(f"{key}_order")
+        if oid and old.get(key) == price and old.get("contracts") == l["contracts"]:
+            out[f"{key}_order"] = oid
+            continue
+        if oid:
+            _cancel(b, pid, oid)
+        out[f"{key}_order"] = None
+        if not price:
+            continue
+        stop = ot._round_tick(price, tick, up=(back == "buy")) if tick else price
+        lim = price * (1 + LEG_SLIP) if back == "buy" else price * (1 - LEG_SLIP)
+        lim = ot._round_tick(lim, tick, up=(back == "buy")) if tick else round(lim, 8)
+        lim = max(lim, tick or 0)
+        try:
+            resp = b.place_stop_order(pid, l["contracts"], back, stop, order_type="limit_order", limit_price=lim,
+                                      reduce_only=True, stop_order_type=otype, stop_trigger_method="mark_price")
+        except DeltaBrokerError as ex:
+            for o in placed:
+                _cancel(b, pid, o)
+            for k in ("sl_order", "tp_order"):
+                if out.get(k) and out[k] not in placed:
+                    _cancel(b, pid, out[k])
+            raise ControlError(f"Delta refused the {'stop-loss' if key == 'sl' else 'target'} order for "
+                               f"{l['symbol']}: {ex}")
+        out[f"{key}_order"] = resp.get("id")
+        placed.append(resp.get("id"))
+        app_logger.log_info("trade_controls", f"Trade #{tid} {l['leg']}: Delta {otype} {back} {l['contracts']}x "
+                                              f"{l['symbol']} stop {stop:g} limit {lim:g} (order {resp.get('id')})")
+    return out
+
+
+def close_leg(kind, tid, name, why="Closed by hand"):
+    """Closes one leg (the other legs stay open)."""
+    t = _trade(kind, tid)
+    _require_live(kind, t)
+    leg = next((l for l in t.legs or [] if l["leg"] == name), None)
+    if leg is None:
+        raise ControlError(f"Trade #{tid} has no {name} leg.")
+    label = f"{name} ({'sold' if leg['action'] == 'sell' else 'bought'})"
+    if kind in CONDORS:
+        return _close_condor(kind, t, leg["action"], label, why, names={name})
+    if t.strategy == "overnight":
+        if leg.get("exit_price") is not None:
+            raise ControlError(f"The {label} leg is already closed.")
+        r = ov.close_legs(t, {name}, f"{why} ({label} leg)")
+        t2 = _trade(kind, tid)
+        if all(l.get("exit_price") is not None for l in t2.legs):
+            return ov.close_trade(t2, why)
+        return r
+    if t.strategy == "trend2130":
+        if sum(1 for l in t.legs if l["action"] == leg["action"]) != 1:
+            raise ControlError("This trade has more than one leg on that side - close it with Close sell / buy.")
+        return _close_t21(t, leg["action"], label, why)
+    return _close_dp_sameday(t, leg["action"], label, why, names={name})
+
+
+def _tidy_leg_orders(kind, tid):
+    """After a close: cancel the Delta orders of legs that are no longer open."""
+    try:
+        with _leg_lock:
+            r = _row(kind, tid)
+            lv = dict((getattr(r, "leg_levels", None) if r else None) or {})
+            busy = {n: e for n, e in lv.items() if e.get("status") == "active"}
+            if not busy:
+                return
+            t = _trade(kind, tid)
+            still = {l["leg"] for l in _open_legs_now(kind, t)} if _live(kind, t) else set()
+            changed = False
+            for n, e in busy.items():
+                if n in still:
+                    continue
+                if e.get("sl_order") or e.get("tp_order"):
+                    _poll_orders(kind, t, n, e, None)        # books a fill that raced the close, cancels the rest
+                else:
+                    e.update(status="done", note=e.get("note") or "Leg closed")
+                lv[n] = e
+                changed = True
+            if changed:
+                _upsert(kind, tid, leg_levels=lv)
+    except Exception as e:
+        app_logger.log_error("trade_controls", f"Tidying the leg orders of {kind} #{tid} failed: {e}",
+                             {"traceback": traceback.format_exc()})
+
+
+def _leg_hit(name, e, m):
+    sell = e["action"] == "sell"
+    sl, tp = e.get("sl"), e.get("tp")
+    if sl and (m >= sl if sell else m <= sl):
+        return f"Option stop-loss: {name} premium {m:g} {'≥' if sell else '≤'} {sl:g}"
+    if tp and (m <= tp if sell else m >= tp):
+        return f"Option target: {name} premium {m:g} {'≤' if sell else '≥'} {tp:g}"
+    return None
+
+
+def _poll_orders(kind, t, name, e, l):
+    """Live leg with Delta orders: books a filled order, cancels its sibling (and both when the leg is
+    already closed here). An order cancelled on Delta without a fill falls back to the monitor's watch."""
+    b = ot._broker()
+    pid = e.get("product_id")
+    back = "buy" if e["action"] == "sell" else "sell"
+    for key in ("sl", "tp"):
+        oid = e.get(f"{key}_order")
+        if not oid:
+            continue
+        o = b.get_order(oid) or {}
+        state = o.get("state")
+        filled = int(float(o.get("size") or 0)) - int(float(o.get("unfilled_size") or 0))
+        if state in ("closed", "cancelled") and filled > 0:
+            price = float(o.get("average_fill_price") or 0) or (e.get(key) or 0)
+            fee = abs(float(o.get("paid_commission") or 0))
+            ot._record_fill("live", om.product(e["symbol"]), back, filled, price, fee, o, LEG_SOURCE,
+                            f"{_name(kind, t)} #{t.id} {name} {'stop-loss' if key == 'sl' else 'target'} on Delta")
+            other = "tp" if key == "sl" else "sl"
+            if e.get(f"{other}_order"):
+                _cancel(b, pid, e[f"{other}_order"])
+            text = (f"Option {'stop-loss' if key == 'sl' else 'target'} filled on Delta: {back} {filled}x "
+                    f"{e['symbol']} @ {price:g}")
+            e.update(status="hit", note=text, sl_order=None, tp_order=None, hit_at=_now().isoformat())
+            rm.log_decision(t.underlying, "TRADE_CONTROL", f"{_name(kind, t)} #{t.id} {name}: {text}",
+                            {"trade_id": t.id, "kind": kind}, strategy=_strategy(kind))
+            if kind == "dp" and not t.strategy:
+                dp._finish_if_done(t.id)
+            return True
+        if state == "cancelled":
+            e[f"{key}_order"] = None
+            e["note"] = f"The {'stop-loss' if key == 'sl' else 'target'} order was cancelled on Delta - now watched by the bot."
+    if l is None:
+        e.update(_cancel_orders(e), status="done", note=e.get("note") or "Leg closed - Delta orders cancelled")
+    return True
+
+
+def _check_leg_levels():
+    with db.begin() as conn:
+        rows = conn.execute(select(trade_controls).where(trade_controls.c.leg_levels.isnot(None))).all()
+    marks = {}
+    for r in rows:
+        if not any((e or {}).get("status") == "active" for e in (r.leg_levels or {}).values()):
+            continue
+        try:
+            with _leg_lock:
+                fresh = _row(r.kind, r.trade_id)
+                lv = dict(fresh.leg_levels or {})
+                t = _trade(r.kind, r.trade_id)
+                open_legs = {l["leg"]: l for l in _open_legs_now(r.kind, t)} if _live(r.kind, t) else {}
+                changed = False
+                for name, e in list(lv.items()):
+                    if (e or {}).get("status") != "active":
+                        continue
+                    e = dict(e)
+                    l = open_legs.get(name)
+                    if e.get("sl_order") or e.get("tp_order"):
+                        changed |= _poll_orders(r.kind, t, name, e, l)
+                    elif l is None:
+                        e.update(status="done", note=e.get("note") or "Leg closed")
+                        changed = True
+                    else:
+                        u = t.underlying
+                        if u not in marks:
+                            marks[u] = _marks(u)
+                        m = marks[u].get(l["symbol"])
+                        hit = _leg_hit(name, e, m) if m else None
+                        if hit:
+                            res = close_leg(r.kind, t.id, name, hit)
+                            e.update(status="hit", note=f"{hit} - {res.get('message', '')}"[:300],
+                                     hit_at=_now().isoformat())
+                            changed = True
+                            rm.log_decision(t.underlying, "TRADE_CONTROL", f"{_name(r.kind, t)} #{t.id}: {hit}. "
+                                            f"{res.get('message', '')}", {"trade_id": t.id, "kind": r.kind},
+                                            strategy=_strategy(r.kind))
+                            t = _trade(r.kind, r.trade_id)
+                            open_legs = {x["leg"]: x for x in _open_legs_now(r.kind, t)} if _live(r.kind, t) else {}
+                    lv[name] = e
+                if changed:
+                    _upsert(r.kind, r.trade_id, leg_levels=lv)
+        except Exception as ex:
+            key = ("leg", r.kind, r.trade_id)
+            if time.time() - _state["errors"].get(key, 0) > 300:
+                _state["errors"][key] = time.time()
+                app_logger.log_error("trade_controls", f"Option SL / target check of {r.kind} #{r.trade_id} failed: {ex}",
+                                     {"traceback": traceback.format_exc()})
 
 
 # ---------------------------------------------------------------- loss e-mail

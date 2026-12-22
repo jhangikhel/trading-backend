@@ -4,11 +4,14 @@ Trade controls, AI settings and loss e-mail endpoints (trade_controls.py)
   GET  /trade-controls/{kind}/{id}            levels, last AI suggestion, alert state (kind = dp / ic / gc)
   PUT  /trade-controls/{kind}/{id}/rules      set the coin-price levels (stop-loss, target, trailing stop)
   POST /trade-controls/{kind}/{id}/close      close the sold legs, the bought legs or all (body: which, confirm)
+  GET  /trade-controls/{kind}/{id}/leg-levels  option-premium stop-loss / target per leg (with marks)
+  PUT  /trade-controls/{kind}/{id}/leg-levels  set them (live Daily Premium legs: reduce-only orders on Delta)
   POST /trade-controls/{kind}/{id}/ai-suggest ask the AI for levels from a timeframe's candles (nothing applied)
+  GET  /trade-controls/{kind}/{id}/ai-prompt?timeframe=  the prompt Ask AI would send (no AI call)
   GET  /ai/settings                           provider, models, keys (masked)          - admin
   PUT  /ai/settings                           change them (blank key = keep)
   GET  /ai/models?provider=                   model ids for the picker                  - admin
-  POST /ai/test                               send a short test message to a model
+  POST /ai/test                               send a short test message to a model (optional key: test it unsaved)
   GET  /alerts/email                          loss e-mail settings (password masked)    - admin
   PUT  /alerts/email                          change them
   POST /alerts/email/test                     send a test e-mail
@@ -56,6 +59,15 @@ class CloseIn(BaseModel):
     confirm: bool = False
 
 
+class LegLevelIn(BaseModel):
+    sl: Optional[float] = Field(None, ge=0)
+    tp: Optional[float] = Field(None, ge=0)
+
+
+class LegLevelsIn(BaseModel):
+    legs: Dict[str, LegLevelIn]                     # {leg name: {sl, tp}}; null / 0 = off
+
+
 class SuggestIn(BaseModel):
     timeframe: Literal["15m", "1h", "4h", "1d"] = "1h"
     provider: Optional[Literal["anthropic", "openai"]] = None
@@ -72,6 +84,7 @@ class AiSettingsIn(BaseModel):
 class AiTestIn(BaseModel):
     provider: Optional[Literal["anthropic", "openai"]] = None
     model: Optional[str] = None
+    key: Optional[str] = Field(None, max_length=400)   # test this key without saving it; blank = the saved key
 
 
 class EmailIn(BaseModel):
@@ -100,9 +113,25 @@ def close(kind: Kind, trade_id: int, body: CloseIn):
     return _run(tc.close_side, kind, trade_id, body.which)
 
 
+@router.get("/trade-controls/{kind}/{trade_id}/leg-levels")
+def get_leg_levels(kind: Kind, trade_id: int):
+    return _run(tc.get_leg_levels, kind, trade_id)
+
+
+@router.put("/trade-controls/{kind}/{trade_id}/leg-levels")
+def put_leg_levels(kind: Kind, trade_id: int, body: LegLevelsIn):
+    return _run(tc.set_leg_levels, kind, trade_id, {k: v.model_dump() for k, v in body.legs.items()})
+
+
 @router.post("/trade-controls/{kind}/{trade_id}/ai-suggest")
 def ai_suggest(kind: Kind, trade_id: int, body: SuggestIn):
     return _run(tc.suggest_levels, kind, trade_id, body.timeframe, body.provider, body.model)
+
+
+@router.get("/trade-controls/{kind}/{trade_id}/ai-prompt")
+def ai_prompt(kind: Kind, trade_id: int, timeframe: Literal["15m", "1h", "4h", "1d"] = "1h",
+              provider: Optional[Literal["anthropic", "openai"]] = None, model: Optional[str] = None):
+    return _run(tc.levels_prompt, kind, trade_id, timeframe, provider, model)
 
 
 @router.get("/ai/settings")
@@ -122,7 +151,7 @@ def ai_models(provider: Literal["anthropic", "openai"]):
 
 @router.post("/ai/test")
 def ai_test(body: AiTestIn):
-    return _run(tc.test_ai, body.provider, body.model)
+    return _run(tc.test_ai, body.provider, body.model, body.key)
 
 
 @router.get("/alerts/email")

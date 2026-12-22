@@ -237,10 +237,12 @@ class DeltaBroker:
         return self._request("POST", f"/v2/products/{product_id}/orders/leverage", json_body={"leverage": str(lev)})
 
     def place_stop_order(self, product_id, size, side, stop_price, order_type="market_order",
-                          limit_price=None, reduce_only=True):
-        """Places a stop order (used here exclusively as the mandatory
-        stop-loss attached to every live entry - reduce_only defaults to
-        True so it can never accidentally open/flip a position)."""
+                          limit_price=None, reduce_only=True, stop_order_type=None, stop_trigger_method=None):
+        """Places a stop order (the mandatory stop-loss attached to every live
+        entry, and the option-leg SL / target orders - reduce_only defaults to
+        True so it can never accidentally open/flip a position).
+        stop_order_type: "stop_loss_order" / "take_profit_order" (None = Delta's default);
+        stop_trigger_method: "mark_price" / "last_traded_price" / "spot_price"."""
         body = {
             "product_id": product_id,
             "size": size,
@@ -249,6 +251,10 @@ class DeltaBroker:
             "stop_price": str(stop_price),
             "reduce_only": reduce_only,
         }
+        if stop_order_type:
+            body["stop_order_type"] = stop_order_type
+        if stop_trigger_method:
+            body["stop_trigger_method"] = stop_trigger_method
         if order_type == "limit_order":
             if limit_price is None:
                 raise ValueError("limit_price is required for a stop-limit order")
