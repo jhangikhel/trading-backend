@@ -290,6 +290,9 @@ price_triggers = Table(
     Column("triggered_at", UtcDateTime, nullable=True),
     Column("fired_price", Money, nullable=True),
     Column("result", Text, nullable=True),
+    # Who made it: NULL / "price_trigger" (Price Triggers page) or "zones"
+    # (one-click trade from the Zones chart). Tags the position and its trades.
+    Column("source", String(20), nullable=True),
     CheckConstraint("direction IN ('above', 'below')", name="ck_price_triggers_direction"),
     CheckConstraint("side IN ('buy', 'sell')", name="ck_price_triggers_side"),
     CheckConstraint("status IN ('active', 'executing', 'triggered', 'failed', 'cancelled')",
