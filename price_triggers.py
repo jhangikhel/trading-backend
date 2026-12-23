@@ -60,6 +60,7 @@ import requests
 from delta_broker import DeltaBroker, DeltaBrokerError
 from trade_rules import MIN_T1_R, default_targets, enforce_min_reward, split_contracts, validate_targets
 import exit_manager
+import liq_guard
 
 CHECK_SECONDS = 15
 SYMBOLS = list(fetch_data.ASSETS.keys())
@@ -339,13 +340,21 @@ def _execute(t, price):
     tags = {"source": source, "trigger_id": t["id"]}
 
     if mode == "paper":
+        # Liquidation guard: leverage from the stop distance, then the margin cap.
+        leverage, lev_info = liq_guard.choose_leverage(symbol, price, sl, cfg,
+                                                       contracts=liq_guard.paper_contracts(symbol, size))
+        ok, why, _ = liq_guard.margin_check("paper", size * price, leverage, cfg, equity=equity)
+        if not ok:
+            return "failed", f"Not executed: {why}"
         rm.open_position(symbol, side, price, sl, tp, size, order_ids={"paper": True, **tags},
-                         take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=rm.get_leverage(cfg))
+                         take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=leverage)
+        guard = liq_guard.after_paper_entry(symbol, cfg)
         text = (f"PAPER {side.upper()} {symbol} @ {price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
-                f"SL={sl:g}{sl_note} {targets_text} size={size:.6f} risk=${risk_amount:.2f}")
+                f"SL={sl:g}{sl_note} {targets_text} size={size:.6f} risk=${risk_amount:.2f} "
+                f"{liq_guard.leverage_note(lev_info)}{guard}")
         rm.log_decision(symbol, "TRIGGER_ENTRY", text,
                         {"trigger_id": t["id"], "equity": equity, "equity_source": equity_source,
-                         "risk_amount": risk_amount, "mode": mode})
+                         "risk_amount": risk_amount, "mode": mode, "leverage": lev_info})
         return "triggered", text
 
     creds = cs.load_credentials()
@@ -356,7 +365,10 @@ def _execute(t, price):
         product = broker.get_product(symbol)
         contract_value = float(product.get("contract_value", 1) or 1)
         lots = max(1, round(size / contract_value))
-        leverage = rm.get_leverage(cfg)
+        leverage, lev_info = liq_guard.choose_leverage(symbol, price, sl, cfg, product=product, contracts=lots)
+        ok, why, _ = liq_guard.margin_check("live", lots * contract_value * price, leverage, cfg, broker=broker)
+        if not ok:
+            return "failed", f"Not executed: {why}"
         broker.set_leverage(product["id"], leverage)   # fails -> no entry with an unknown margin
         order_resp = broker.place_multi_target_entry(
             product_id=product["id"], size=lots, side=side, entry_type="market_order",
@@ -368,11 +380,13 @@ def _execute(t, price):
         return "failed", f"Live order failed: {e}"
     rm.open_position(symbol, side, price, sl, tp, lots, order_ids={**order_resp, **tags},
                      take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=leverage)
+    guard = liq_guard.verify_after_fill(broker, symbol, cfg)
     text = (f"LIVE {side.upper()} {symbol} @ ~{price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
-            f"SL={sl:g}{sl_note} {targets_text} lots={lots} split={split_contracts(lots)} risk=${risk_amount:.2f}")
+            f"SL={sl:g}{sl_note} {targets_text} lots={lots} split={split_contracts(lots)} risk=${risk_amount:.2f} "
+            f"{liq_guard.leverage_note(lev_info)}{guard}")
     rm.log_decision(symbol, "TRIGGER_ENTRY", text,
                     {"trigger_id": t["id"], "equity": equity, "equity_source": equity_source,
-                     "risk_amount": risk_amount, "order_ids": order_resp, "mode": mode})
+                     "risk_amount": risk_amount, "order_ids": order_resp, "mode": mode, "leverage": lev_info})
     return "triggered", text
 
 

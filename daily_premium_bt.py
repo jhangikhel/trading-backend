@@ -478,6 +478,16 @@ def simulate_day(u, day, s):
         tp = float(s["tp"] or 0)
         sl_x = float(s.get("sl_x") or 0)
         sl_confirm, hits = max(1, int(s.get("sl_confirm") or 1)), 0
+        # paper liquidation estimate (liq_guard): each sold leg's margin = the spread width less its credit;
+        # the whole trade closes once the sold leg's mark has risen liq_close_at of that from its fill
+        liq_at = float(s.get("liq_close_at") or 0)
+        liq_levels = []
+        if liq_at > 0:
+            for typ, ks, kl, a, b in legs:
+                se, le = a[te] - half_spread(u, a[te]), b[te] + half_spread(u, b[te])
+                margin = max(abs(kl - ks) - (se - le), 0.0)
+                if margin > 0:
+                    liq_levels.append((a, se + liq_at * margin))
         path = []   # (time, cost to close incl. fees) every 5 minutes until the exit
         exit_cost, reason, xt = None, "EXPIRY", texp
         exit_fees = spread_out = 0.0
@@ -510,6 +520,11 @@ def simulate_day(u, day, s):
                     break
             else:
                 hits = 0
+            if liq_levels and any(a[t] >= level for a, level in liq_levels):
+                exit_cost, reason, xt = cost + cfees, "LIQ_GUARD", t + BAR
+                exit_fees, spread_out = cfees, cspread
+                exit_t = t
+                break
         # Delta's own settlement, as the paper trade settles (options_trading.settle_expired)
         settle, settle_src = settlement(u, day, legs[0][1], sp, texp)
         if exit_cost is None:
@@ -549,6 +564,17 @@ def _iso(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat()
 
 
+def liq_close_at():
+    """The paper liquidation estimate's level for the option backtests (liq_guard.option_close_at): a trade
+    is closed whole once a sold leg's mark has risen by this share of its estimated margin (the spread's
+    width less the net credit), as the paper watchdog closes it. 0 = off (liq_paper_options unticked)."""
+    try:
+        import liq_guard
+        return liq_guard.option_close_at()
+    except Exception:
+        return 0.0
+
+
 # ---------------------------------------------------------------- backtest
 def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None):
     """from/to: 'YYYY-MM-DD' (UTC days, inclusive). Returns the report dict.
@@ -562,6 +588,8 @@ def select_trades(from_date, to_date, settings=None, progress=None):
     works in R. Returns (trades, skips, settings, underlyings, last day 'YYYY-MM-DD'). Shared with the
     combined backtest (combo_bt), which sizes them from one pot."""
     s = {**DEFAULTS, **(settings or {})}
+    if s.get("liq_close_at") is None:
+        s["liq_close_at"] = liq_close_at()   # the paper liquidation estimate, from the risk settings
     unders = [u for u in s["underlyings"] if u in UNDERLYINGS] or list(UNDERLYINGS)
     d0 = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     d1 = datetime.strptime(to_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -958,6 +986,7 @@ def summarize(out, months, n_skips, start_capital, equity, max_dd, from_date, to
         "losing_months": sum(1 for x in mret if x < 0), "months": len(mret),
         "take_profit_exits": sum(1 for t in out if t["reason"] == "TAKE_PROFIT"),
         "expiry_exits": sum(1 for t in out if t["reason"] == "EXPIRY"),
+        "liq_guard_exits": sum(1 for t in out if t["reason"] == "LIQ_GUARD"),
         "worst_trade_pct": round(100 * min((t["pnl_usd"] / t["equity_before"] for t in out if t["equity_before"] > 0), default=0), 2),
         "skipped_days": n_skips,
         "total_fees": round(sum(t.get("fees_usd", 0) for t in out), 2),

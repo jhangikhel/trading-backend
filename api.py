@@ -34,6 +34,7 @@ import gold_condor_api
 import gold_condor_paper
 import iron_condor_api
 import iron_condor_paper
+import liq_guard
 import options_api
 import options_tables_api
 import condor_manager_api
@@ -395,6 +396,10 @@ def _resume_trading_scheduler():
     # Coin-price levels and the loss e-mail of DP / IC trades (trade_controls.py), same loop.
     if trade_controls.monitor_pass not in price_triggers.EXTRA_PASSES:
         price_triggers.EXTRA_PASSES.append(trade_controls.monitor_pass)
+    # Liquidation guard (liq_guard.py): live positions' distance to liquidation, missing
+    # stop orders, stops that did not fill, short option legs - same loop.
+    if liq_guard.monitor_pass not in price_triggers.EXTRA_PASSES:
+        price_triggers.EXTRA_PASSES.append(liq_guard.monitor_pass)
     price_triggers.ensure_monitor_running()
 
 

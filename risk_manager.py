@@ -38,8 +38,18 @@ DEFAULT_CONFIG = {
     "max_daily_loss_pct": 8.0,       # % of start-of-day equity; breaker trips past this
     "paper_starting_equity": 1000.0, # used only in paper mode (no real balance to query)
     "max_option_contracts": 10,      # cap on the open contracts of any one option position
-    "leverage": 10,                  # futures leverage: margin = position value / leverage. Live
-                                      # entries set it on Delta first; size is still risk-based.
+    "leverage": 10,                  # MAX futures leverage, crypto and metals (margin = position value /
+                                      # leverage). liq_guard picks less when the stop is wide; live entries
+                                      # set it on Delta first; size is still risk-based.
+    # Liquidation guard (liq_guard.py):
+    "leverage_stocks": 10,           # max leverage of the bStocks perps (they can jump at the US open)
+    "liq_buffer_x": 2.0,             # liquidation price >= this x the stop distance from the entry
+    "max_margin_pct": 60.0,          # all live positions' margin <= this % of the wallet (0 = off)
+    "liq_paper_options": False,      # paper option trades: close at the estimated liquidation (Delta does
+                                      # not publish its short-option margin); the option backtests apply it too.
+                                      # Off by default: the estimate (margin = width - credit = the max loss)
+                                      # acts as a stop at 75% of the max loss, which cut the backtests' returns
+                                      # (Daily premium 158% -> 106% over 12 months on the saved settings)
     # Price Action entry time window (strategy_pa "session" option): no new
     # entries on signal bars whose 1H bar OPENS inside [start, end) India time.
     "pa_entry_window_enabled": True,

@@ -30,6 +30,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 import app_logger
 import exit_manager
+import liq_guard
 import strategy_core
 from smc import SMC
 from strategy_pa import PriceAction
@@ -183,21 +184,34 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
     levels = f"SL={sl:.4f} T1={t1:.4f} T2={t2:.4f} T3={t3:.4f}{' (targets moved out to 1.5R)' if moved else ''}"
     tags = {"strategy": strategy.name, "setup": setup.get("setup"), "confluence": setup.get("confluence")}
     if mode == "paper":
+        # Liquidation guard: leverage from the stop distance, then the margin cap.
+        leverage, lev_info = liq_guard.choose_leverage(symbol, price, sl, cfg,
+                                                       contracts=liq_guard.paper_contracts(symbol, size))
+        ok, why, _ = liq_guard.margin_check("paper", size * price, leverage, cfg, equity=equity)
+        if not ok:
+            return "skip", f"{strategy.label}: signal, but {why}"
         rm.open_position(symbol, side, price, sl, t1, size, order_ids={"paper": True, **tags},
-                         take_profit_2=t2, take_profit_3=t3, strategy=strategy.name, leverage=rm.get_leverage(cfg),
+                         take_profit_2=t2, take_profit_3=t3, strategy=strategy.name, leverage=leverage,
                          profit_lock=filled.get("profit_lock"))
+        guard = liq_guard.after_paper_entry(symbol, cfg)
         text = (f"[{strategy.label}] PAPER {side.upper()} {symbol} @ {price:.4f} {levels} size={size:.6f} "
-                f"(signal level {setup['entry_price']:.4f}; {setup.get('confluence')})")
+                f"{liq_guard.leverage_note(lev_info)}{guard} (signal level {setup['entry_price']:.4f}; "
+                f"{setup.get('confluence')})")
         rm.log_decision(symbol, "PAPER_ENTRY", text, {"bar_time": bar_time, "equity": equity, "equity_source": equity_source,
-                                                      "risk_amount": risk_amount, "strategy": strategy.name})
+                                                      "risk_amount": risk_amount, "strategy": strategy.name,
+                                                      "leverage": lev_info})
         return "paper_entry", text
     creds = cs.load_credentials()
     if not creds:
         return "error", "Mode is 'live' but no credentials are configured - entry skipped."
     broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
     product = broker.get_product(symbol)
-    lots = max(1, round(size / float(product.get("contract_value", 1) or 1)))
-    leverage = rm.get_leverage(cfg)
+    contract_value = float(product.get("contract_value", 1) or 1)
+    lots = max(1, round(size / contract_value))
+    leverage, lev_info = liq_guard.choose_leverage(symbol, price, sl, cfg, product=product, contracts=lots)
+    ok, why, _ = liq_guard.margin_check("live", lots * contract_value * price, leverage, cfg, broker=broker)
+    if not ok:
+        return "skip", f"{strategy.label}: signal, but {why}"
     broker.set_leverage(product["id"], leverage)   # raises -> no entry with an unknown margin
     order_resp = broker.place_multi_target_entry(
         product_id=product["id"], size=lots, side=side, entry_type="market_order", stop_loss_price=sl,
@@ -205,10 +219,12 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
     order_resp.update(product_id=product["id"], **tags)
     rm.open_position(symbol, side, price, sl, t1, lots, order_ids=order_resp, take_profit_2=t2, take_profit_3=t3,
                      strategy=strategy.name, leverage=leverage, profit_lock=filled.get("profit_lock"))
-    text = f"[{strategy.label}] LIVE {side.upper()} {symbol} @ ~{price:.4f} {levels} lots={lots} split={split_contracts(lots)}"
+    guard = liq_guard.verify_after_fill(broker, symbol, cfg)
+    text = (f"[{strategy.label}] LIVE {side.upper()} {symbol} @ ~{price:.4f} {levels} lots={lots} "
+            f"split={split_contracts(lots)} {liq_guard.leverage_note(lev_info)}{guard}")
     rm.log_decision(symbol, "LIVE_ENTRY", text, {"bar_time": bar_time, "equity": equity, "equity_source": equity_source,
                                                  "risk_amount": risk_amount, "order_ids": order_resp,
-                                                 "strategy": strategy.name})
+                                                 "strategy": strategy.name, "leverage": lev_info})
     return "live_entry", text
 
 

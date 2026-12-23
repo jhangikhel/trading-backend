@@ -231,8 +231,14 @@ def simulate(bk, s, te, em, atm, up=None):
         return {"skip": "strikes not listed"}
     cash = credit = fees = spr = 0.0
     fills = []
+    # paper liquidation estimate (liq_guard): each sold leg's margin = its spread's width less the credit; the
+    # whole trade closes once a sold leg's mark has risen liq_close_at of that from its fill
+    liq_at, liq_levels = float(s.get("liq_close_at") or 0), {}
     for typ, ks, kl in sides:
         a, b = bk.fill(typ, ks, te, True), bk.fill(typ, kl, te, False)
+        margin = max(abs(kl - ks) - (a[0] - b[0]), 0.0)
+        if liq_at > 0 and margin > 0:
+            liq_levels[(typ, ks)] = a[0] + liq_at * margin
         cash += a[0] - b[0] - a[2] - b[2]
         credit += a[0] - b[0]
         fees += a[2] + b[2]
@@ -267,6 +273,9 @@ def simulate(bk, s, te, em, atm, up=None):
             continue
         pnl = cash - sum(c[0] for c in cc)
         hit = "TAKE_PROFIT" if tp and pnl >= tp * credit else "STOP_LOSS" if sl and pnl <= -sl * credit else None
+        if not hit and liq_levels and any(bk.opt(x[0], x[1]).get(t, 0.0) >= liq_levels.get((x[0], x[1]), math.inf)
+                                          for x in sides):
+            hit = "LIQ_GUARD"
         if hit:
             for x, c in zip(sides, cc):
                 exits.update({(x[0], k): v for k, v in c[3].items()})
@@ -428,6 +437,8 @@ def _section(settings, section):
     """(section, settings, coins) of a run: section's defaults under the given settings, its coins only."""
     sec = section or icp.SECTION
     s = {**sec.defaults, **(settings or {})}
+    if s.get("liq_close_at") is None:
+        s["liq_close_at"] = bt.liq_close_at()   # the paper liquidation estimate, from the risk settings
     return sec, s, [u for u in s["coins"] if u in sec.coins] or list(sec.coins)
 
 
@@ -455,6 +466,7 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
     rep = bt._report(trades, skips, sizing_settings(s, coins), coins, start_capital, from_date, to_day)
     sm = rep["summary"]
     sm["stop_loss_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "STOP_LOSS")
+    sm["liq_guard_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "LIQ_GUARD")
     sm["adjusted_trades"] = sum(1 for t in rep["trades"] if t.get("adjusted"))
     sm["iv_sized_trades"] = sum(1 for t in rep["trades"] if t.get("size_mult", 1) < 1)
     sm["settled_on_index"] = sum(1 for t in rep["trades"] if t.get("settle_source") in ("index", "perp"))

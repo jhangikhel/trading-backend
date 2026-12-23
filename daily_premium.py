@@ -564,7 +564,8 @@ _pause = {"key": None, "state": None, "running": False, "error_at": 0.0}
 
 def _pause_key(s, day):
     keep = {k: s.get(k) for k in bt.DEFAULTS if k != "pause_below_avg_days"}
-    return day + json.dumps(keep, sort_keys=True, default=str) + str(s.get("pause_below_avg_days"))
+    return (day + json.dumps(keep, sort_keys=True, default=str) + str(s.get("pause_below_avg_days"))
+            + str(bt.liq_close_at()))   # the backtest's paper liquidation estimate
 
 
 def _compute_pause(s, day, key):

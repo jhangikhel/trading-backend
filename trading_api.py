@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 import contracts
 import credential_store as cs
 import fetch_data
+import liq_guard
 import risk_manager as rm
 import trading_scheduler as ts
 import price_triggers as pt
@@ -68,8 +69,16 @@ class ConfigIn(BaseModel):
                                        description="Skip entries whose stop is closer than this % of the price (0 = off)")
     paper_starting_equity: float | None = Field(None, gt=0)
     leverage: float | None = Field(None, ge=1, le=rm.MAX_LEVERAGE,
-                                   description="Futures leverage (margin = position value / leverage); live entries "
-                                               "set it on Delta first")
+                                   description="Max futures leverage for crypto and metals (margin = position value / "
+                                               "leverage); the bot picks less when the stop is wide")
+    leverage_stocks: float | None = Field(None, ge=1, le=rm.MAX_LEVERAGE,
+                                          description="Max futures leverage for the bStocks perps")
+    liq_buffer_x: float | None = Field(None, ge=1.2, le=10,
+                                       description="Liquidation price at least this x the stop distance from the entry")
+    max_margin_pct: float | None = Field(None, ge=0, le=100,
+                                         description="All live positions' margin at most this % of the wallet (0 = off)")
+    liq_paper_options: bool | None = Field(None, description="Paper option trades: close at 75% of the way to the "
+                                                         "estimated liquidation (the option backtests apply it too)")
     max_option_contracts: int | None = Field(None, ge=1, le=1000,
                                              description="Max open contracts in any one option position")
     pa_entry_window_enabled: bool | None = Field(None, description="Price Action: no entries inside the window")
@@ -515,6 +524,12 @@ def balance():
     data = {"configured": True, "environment": creds["environment"], "assets": assets, "fetched_at": now.isoformat()}
     _balance_cache.update(at=time.monotonic(), key=key, data=data)
     return data
+
+
+@router.get("/liquidation-guard", summary="Liquidation guard: settings, margin in use against the cap, and each "
+            "live position's distance to its liquidation price")
+def liquidation_guard():
+    return liq_guard.status()
 
 
 @router.get("/balance/paper", summary="Paper balance: starting equity + realized paper P&L + Iron condor, Gold condor, DP Overnight and DP Trend 21:30 results")

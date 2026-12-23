@@ -342,16 +342,32 @@ def lock_stop(side_buy, entry, initial_sl, lock, current_stop, best_price):
     return max(current_stop, new) if side_buy else min(current_stop, new)
 
 
+GAP_FILLS = True   # a stop gapped past fills at the bar's open (False: at the stop, the old model; for comparisons)
+
+
 def step_exits(trade, bar, i, now, hold_bars=MAX_HOLD_BARS):
     """Applies one 1H bar to an open backtest trade. True when it's done.
     The stop is checked first (conservative); a profit lock reached in this bar
-    takes effect from the next bar."""
+    takes effect from the next bar. A bar that OPENS past the stop fills it at
+    the open (a stop-market order fills at the market after a gap); if that
+    fill is past the trade's liquidation price (trade["liq_price"], set when
+    the backtest knows the leverage) the trade is LIQUIDATED at the bankruptcy
+    price instead (trade["bankruptcy_price"]: the whole margin lost)."""
     up = trade["side"] == "BUY"
     bars_held = i - trade["entry_bar"]
     stop = trade["current_sl"]
     if (bar["low"] <= stop) if up else (bar["high"] >= stop):
         locked = trade["targets_hit"] == 0 and trade.get("profit_lock") and stop != trade["sl"]
-        _exit_part(trade, "LOCK_STOP" if locked else stop_reason(trade["targets_hit"]), stop, trade["remaining"], now)
+        opened = float(bar["open"])
+        fill = opened if GAP_FILLS and ((opened < stop) if up else (opened > stop)) else stop
+        liq = trade.get("liq_price")
+        if liq is not None and ((fill <= liq) if up else (fill >= liq)):
+            _exit_part(trade, "LIQUIDATED", trade["bankruptcy_price"], trade["remaining"], now)
+        else:
+            if fill != stop:
+                trade["gap_fill"] = True
+            _exit_part(trade, "LOCK_STOP" if locked else stop_reason(trade["targets_hit"]), fill,
+                       trade["remaining"], now)
     else:
         levels = (trade["t1"], trade["t2"], trade["t3"])
         while trade["remaining"] > 1e-12 and trade["targets_hit"] < 3:

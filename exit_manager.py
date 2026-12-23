@@ -31,7 +31,7 @@ import contracts
 import credential_store as cs
 import risk_manager as rm
 from delta_broker import DeltaBroker, DeltaBrokerError
-from trade_rules import EXIT_REASONS, split_contracts, split_units, stop_reason, trailing_stop
+from trade_rules import EXIT_REASONS, past_level, split_contracts, split_units, stop_reason, trailing_stop
 
 # Same as the backtest (strategy_core.MAX_HOLD_BARS x 1H): whatever is still
 # open after this long is closed at the current price ("TIME").
@@ -115,6 +115,17 @@ def _profit_lock(pos, price):
     return new if new != pos["stop_loss"] else None
 
 
+def _paper_liquidation(pos):
+    """{liquidation_price, bankruptcy_price} of a paper position (liq_guard:
+    Delta's formula, stored at the entry), None if it can't be worked out."""
+    try:
+        import liq_guard   # local: liq_guard imports this module
+        return liq_guard.paper_levels_of(pos)
+    except Exception as e:
+        app_logger.log_warning("exits", f"{pos.get('symbol')}: paper liquidation price unknown ({e})")
+        return None
+
+
 def _manage_by_price(pos, price, paper):
     """Price-driven exits (all paper positions; legacy live bookkeeping)."""
     events = []
@@ -126,13 +137,29 @@ def _manage_by_price(pos, price, paper):
         hit = int(pos.get("targets_hit") or 0)
         tps = targets_of(pos)
 
+        if paper:
+            lv = _paper_liquidation(pos)
+            if lv is not None and past_level(side, price, lv["liquidation_price"]):
+                bk = float(lv["bankruptcy_price"])
+                pnl = rm.close_position(symbol, bk, "LIQUIDATED", is_paper=True)
+                if pnl is not None:
+                    events.append(_event(symbol, "CLOSE", "LIQUIDATED",
+                                         f"LIQUIDATED (paper): price {price:g} passed the liquidation price "
+                                         f"{lv['liquidation_price']:g} - booked at the bankruptcy price {bk:g} (the "
+                                         f"whole margin lost), P&L {pnl:.2f}", pnl, price=price))
+                break
+
         if _stop_hit(side, price, stop):
             reason = "LOCK_STOP" if hit == 0 and _lock_of(pos) and stop != (pos.get("initial_stop_loss") or stop) \
                 else stop_reason(hit)
-            pnl = rm.close_position(symbol, stop, reason, is_paper=paper)
+            # Paper: filled at the price that crossed the stop (a stop-market order fills at the market,
+            # so a gap past the stop costs the gap). Legacy live bookkeeping keeps the stop level.
+            fill = price if paper else stop
+            pnl = rm.close_position(symbol, fill, reason, is_paper=paper)
             if pnl is not None:
-                events.append(_event(symbol, "CLOSE", reason, f"Stop {stop:g} hit ({reason}) - closed the rest, "
-                                     f"P&L {pnl:.2f}", pnl, price=price))
+                at = f"filled at {fill:g}" if fill != stop else "filled at the stop"
+                events.append(_event(symbol, "CLOSE", reason, f"Stop {stop:g} hit ({reason}, {at}) - closed the "
+                                     f"rest, P&L {pnl:.2f}", pnl, price=price))
             break
 
         locked = _profit_lock(pos, price)

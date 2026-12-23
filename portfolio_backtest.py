@@ -20,6 +20,13 @@ different trades. This replays exactly that, hour by hour across all symbols:
          distance; the symbol's turn ends
   3. risk settings default to the live Risk Config (risk per trade, max
      concurrent positions, daily loss limit, paper starting equity)
+  4. liquidation guard (liq_guard, as live): each entry's leverage is chosen
+     from its stop distance (liquidation >= liq_buffer_x x the stop away,
+     within the max leverage of its class); the entry is skipped (next
+     strategy, as live) when its margin would take the margin locked over
+     max_margin_pct of equity or past the free equity. A bar that opens past
+     a stop fills it at the open; if that is past the liquidation price the
+     trade is LIQUIDATED at the bankruptcy price (strategy_core.step_exits).
 
 The daily loss limit uses UTC days and the start-of-day equity, as
 risk_manager.is_daily_breaker_tripped. Decisions are stored per strategy with
@@ -34,7 +41,7 @@ import pandas as pd
 
 import analysis_store
 import strategy_core as sc
-from trade_rules import TAKER_FEE, exit_fee_rate
+from trade_rules import TAKER_FEE, bankruptcy_price, exit_fee_rate, liquidation_price, margin_verdict
 from fetch_data_range import fetch_range_for_backtest, to_unix
 from smc import SMC
 from strategy_pa import PriceAction
@@ -88,9 +95,14 @@ def _build(job):
 
 
 def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_loss_pct, start_equity, symbols,
-             min_stop_pct=0.0):
-    """Hour-by-hour replay. Returns (trades, decisions, curve, equity, max_dd)."""
+             min_stop_pct=0.0, liq_cfg=None):
+    """Hour-by-hour replay. Returns (trades, decisions, curve, equity, max_dd).
+    liq_cfg: the risk config whose leverage / leverage_stocks / liq_buffer_x /
+    max_margin_pct the liquidation guard applies (None: no margin model)."""
     strategies = live_strategies()
+    if liq_cfg is not None:
+        import liq_guard          # local: it pulls in the broker / database modules
+        max_margin_pct = liq_guard.settings(liq_cfg)["max_margin_pct"]
     start = pd.Timestamp(from_date, tz="UTC")
     end = pd.Timestamp(to_unix(to_date, end_of_day=True), unit="s", tz="UTC")
     times = sorted({t for _, bars, _ in symbol_data.values() for t in bars})
@@ -170,6 +182,24 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                     continue
                 risk = equity * risk_pct / 100
                 dist = abs(setup["entry_price"] - setup["sl"])
+                guard = {}
+                if liq_cfg is not None:              # leverage from the stop distance, then the margin cap (as live)
+                    side = "buy" if setup["side"] == "BUY" else "sell"
+                    notional = risk / dist * setup["entry_price"]
+                    lev, info = liq_guard.choose_leverage(symbol, setup["entry_price"], setup["sl"], liq_cfg,
+                                                          contracts=liq_guard.paper_contracts(symbol, risk / dist))
+                    used = sum(o["units"] * o["remaining"] * o["entry_price"] / o["leverage"]
+                               for o in open_trades.values() if o.get("leverage"))
+                    ok, why = margin_verdict(notional / lev, notional * TAKER_FEE, equity, used, equity - used,
+                                             max_margin_pct, lev)
+                    if not ok:
+                        decisions.append({**row, "action": "SKIP",
+                                          "reason": f"[{s.label}] {d['bar_time']}: signal, but {why}"})
+                        continue
+                    guard = {"leverage": lev, "leverage_limited_by": info["limited_by"],
+                             "margin": round(notional / lev, 2),
+                             "liq_price": liquidation_price(side, setup["entry_price"], lev, info["mm_pct"] / 100),
+                             "bankruptcy_price": bankruptcy_price(side, setup["entry_price"], lev)}
                 entry_fee = risk / dist * setup["entry_price"] * TAKER_FEE      # market entry
                 equity -= entry_fee
                 days.setdefault(closed_at.date(), [equity + entry_fee, 0.0])[1] -= entry_fee
@@ -178,6 +208,7 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                     "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0, "exits": [],
                     "units": risk / dist, "position_size": risk / dist, "risk_amount": round(risk, 2),
                     "equity_before": round(equity + entry_fee, 2), "pnl": -entry_fee, "fees": entry_fee,
+                    **guard,
                 }
                 decisions.append({**row, "action": "ENTRY", "side": setup["side"], "price": setup["entry_price"],
                                   "reason": d["reason"].replace(f"@ {d['setup']['entry_price']:g}",
@@ -199,19 +230,37 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
     return trades, decisions, curve, equity, max_dd
 
 
+def guard_summary(trades, decisions):
+    """Liquidation-guard counts of a run: entries skipped by the margin cap / free equity, stops filled at a
+    gapped open, liquidations, and the leverage used."""
+    levs = [t["leverage"] for t in trades if t.get("leverage")]
+    return {
+        "skipped_by_margin": sum(1 for d in decisions if d["action"] == "SKIP"
+                                 and ("margin cap" in d["reason"] or "not enough free balance" in d["reason"])),
+        "stops_filled_at_gap": sum(1 for t in trades if t.get("gap_fill")),
+        "liquidations": sum(1 for t in trades if any(e["reason"] == "LIQUIDATED" for e in t["exits"])),
+        "avg_leverage": round(sum(levs) / len(levs), 1) if levs else None,
+        "leverage_lowered_by_stop": sum(1 for t in trades if t.get("leverage_limited_by") == "stop distance"),
+    }
+
+
 def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_positions=None,
                            daily_loss_pct=None, start_equity=None, symbols=None, timeframe="1h"):
     """Fetches history, replays the live portfolio and stores the run like the
     other backtests. Settings default to the live Risk Config.
     Returns (summary, trades, equity_curve, data_dir)."""
+    import liq_guard
     import risk_manager as rm
     cfg = rm.get_config()
+    guard = liq_guard.settings(cfg)
     settings = {
         "risk_per_trade_pct": float(risk_pct if risk_pct is not None else cfg.get("risk_per_trade_pct", 2.0)),
         "max_concurrent_positions": int(max_positions if max_positions is not None else cfg.get("max_concurrent_positions", 3)),
         "max_daily_loss_pct": float(daily_loss_pct if daily_loss_pct is not None else cfg.get("max_daily_loss_pct", 8.0)),
         "start_equity": float(start_equity if start_equity is not None else cfg.get("paper_starting_equity", 1000.0)),
         "min_stop_pct": float(cfg.get("min_stop_pct") or 0),
+        "max_leverage": guard["max_leverage"], "max_leverage_stocks": guard["max_leverage_stocks"],
+        "liq_buffer_x": guard["buffer_x"], "max_margin_pct": guard["max_margin_pct"],
         "strategies": [s.name for s in live_strategies()],
         "symbols": list(symbols or sc.SYMBOLS),
     }
@@ -232,7 +281,7 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
     symbol_data = {sym: (sym, bars, plans) for sym, bars, plans in built}
     trades, decisions, curve, equity, max_dd = simulate(
         symbol_data, from_date, to_date, settings["risk_per_trade_pct"], settings["max_concurrent_positions"],
-        settings["max_daily_loss_pct"], settings["start_equity"], symbols, settings["min_stop_pct"])
+        settings["max_daily_loss_pct"], settings["start_equity"], symbols, settings["min_stop_pct"], liq_cfg=cfg)
     summary = sc.per_hour(sc.summarize(portfolio, trades, equity, max_dd), timeframe)
     start_eq = settings["start_equity"]
     by_strategy = {}
@@ -251,6 +300,7 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
         "skipped_by_risk_gates": sum(1 for d in decisions if d["action"] == "SKIP" and "signal, but" in d["reason"]
                                      and ("Max concurrent" in d["reason"] or "circuit breaker" in d["reason"])),
         "skipped_past_levels": sum(1 for d in decisions if d["action"] == "SKIP" and "already past" in d["reason"]),
+        **guard_summary(trades, decisions),
         "by_strategy": by_strategy, "decisions_logged": len(decisions),
     })
     analysis_store.save_backtest(summary, trades, curve, decisions=decisions)

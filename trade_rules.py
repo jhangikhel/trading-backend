@@ -143,3 +143,59 @@ def trailing_stop(side, targets_hit, entry, t1, current_stop):
 def stop_reason(targets_hit):
     """Exit reason when the (trailing) stop is hit after N targets."""
     return {0: "SL", 1: "BE_STOP"}.get(targets_hit, "T1_STOP")
+
+
+# ----------------------------------------------------------------------------
+# Liquidation of a linear futures position (Delta Exchange India, isolated
+# margin). The position's margin is its value at entry / leverage; it is
+# liquidated when that margin less the unrealized loss falls to the
+# maintenance margin (mm x the position's value at the mark price), and the
+# whole margin is gone at the bankruptcy price. Shared by liq_guard (paper
+# positions are liquidated at these prices) and the portfolio backtest.
+#   long:  liquidation = entry x (1 - 1/L) / (1 - mm),  bankruptcy = entry x (1 - 1/L)
+#   short: liquidation = entry x (1 + 1/L) / (1 + mm),  bankruptcy = entry x (1 + 1/L)
+# ----------------------------------------------------------------------------
+def liquidation_price(side, entry, leverage, mm):
+    lev = max(float(leverage), 1.0)
+    if side in ("buy", "BUY", "long"):
+        return float(entry) * (1 - 1 / lev) / (1 - mm)
+    return float(entry) * (1 + 1 / lev) / (1 + mm)
+
+
+def bankruptcy_price(side, entry, leverage):
+    lev = max(float(leverage), 1.0)
+    return float(entry) * ((1 - 1 / lev) if side in ("buy", "BUY", "long") else (1 + 1 / lev))
+
+
+def past_level(side, price, level):
+    """True when `price` is at or beyond `level` on the losing side of a position."""
+    return price <= level if side in ("buy", "BUY", "long") else price >= level
+
+
+def margin_verdict(new_margin, fee, balance, used, available, max_margin_pct, leverage):
+    """(ok, reason) for opening a position that needs `new_margin` (+ `fee`):
+    all margin locked, the new one included, within max_margin_pct of the
+    balance (0 = no cap), and the new margin plus the fee within the available
+    balance. Shared by liq_guard.margin_check (paper and live) and the
+    portfolio backtest."""
+    if max_margin_pct > 0 and used + new_margin > max_margin_pct / 100.0 * balance + 1e-9:
+        share = (used + new_margin) / balance * 100 if balance > 0 else 0
+        return False, (f"margin cap: this trade needs {new_margin:,.2f} USD margin at {leverage}x; with {used:,.2f} "
+                       f"already locked that is {share:.0f}% of the {balance:,.2f} USD balance, over the "
+                       f"{max_margin_pct:g}% cap")
+    if new_margin + fee > available + 1e-9:
+        return False, (f"not enough free balance: needs {new_margin + fee:,.2f} USD (margin {new_margin:,.2f} at "
+                       f"{leverage}x + fee {fee:,.2f}), {available:,.2f} USD available")
+    return True, ""
+
+
+def option_liq_estimate(short_entry, long_entry, width):
+    """(margin, liquidation premium) ESTIMATED for a sold option covered by a
+    bought option of the same type `width` away. Delta does not publish how it
+    margins a sold option; the estimate takes the spread's maximum loss (the
+    width less the net credit) as the sold leg's margin, so the leg would be
+    liquidated when its premium has risen by that much. Paper option trades
+    (liq_guard) and the option backtests close the trade at close_at of that
+    rise: premium >= short_entry + close_at x margin."""
+    margin = max(float(width) - (float(short_entry) - float(long_entry)), 0.0)
+    return margin, float(short_entry) + margin

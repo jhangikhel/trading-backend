@@ -836,7 +836,8 @@ class CondorSection:
     def _pause_key(self, s, day):
         rules = {k: s.get(k) for k in self.defaults
                  if k not in ("enabled", "pause_days", "capital_pct", "account_usd", "max_lots") + IV_KEYS}
-        return day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
+        return (day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
+                + str(bt.liq_close_at()))   # the backtest's paper liquidation estimate
 
     def _compute_pause(self, s, day, key):
         import iron_condor_bt as ib
