@@ -660,6 +660,13 @@ def _utc(d):
     return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
 
 
+def _expired(t):
+    """The trade's options have expired: they settle by themselves at Delta's settlement price
+    (options_trading.settle_expired) and can no longer be closed."""
+    exp = getattr(t, "expiry", None)
+    return exp is not None and _utc(exp) <= _now()
+
+
 def _table(kind):
     if kind not in KINDS:
         raise ControlError(f"kind must be one of {list(KINDS)}")
@@ -924,6 +931,8 @@ def _check_rules():
             if not _live(r.kind, t):
                 _upsert(r.kind, r.trade_id, triggered=f"trade {t.status}")
                 continue
+            if _expired(t):
+                continue                 # settles by itself at Delta's settlement price
             u = t.underlying
             if u not in spots:
                 spots[u] = om.spot(u)
@@ -1293,6 +1302,8 @@ def _check_leg_levels():
                     elif l is None:
                         e.update(status="done", note=e.get("note") or "Leg closed")
                         changed = True
+                    elif _expired(t):
+                        continue         # settles by itself at Delta's settlement price
                     else:
                         u = t.underlying
                         if u not in marks:

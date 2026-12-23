@@ -3,18 +3,20 @@ Combined backtest - Iron condor + Iron butterfly + Daily premium + Gold condor t
 ==================================================================================================
 Each strategy picks its trades with its own rules, exactly as its own backtest does
 (iron_condor_bt.select_trades / daily_premium_bt.select_trades: every filter there works
-in R, so no capital is needed yet). Then one balance pays for all of them:
+in R, so no capital is needed yet). Then one pot holds all of them:
 
-  * the expiry days of all the strategies are walked in order; each day starts from the
-    pot's balance at that moment;
-  * every strategy sizes its trades of that day with its own size rules (risk %, $ cap, contracts
-    cap, IV / calm-market share - daily_premium_bt.size_day) from share_pct % of:
-      - that balance: Daily premium, which compounds like its own backtest;
-      - the starting pot: the condors, whose own backtest and paper trade size from the strategy
-        capital and not from their own results (iron_condor_bt.sizing_settings); a condor trade too
+  * the expiry days of all the strategies are walked in order;
+  * every strategy has its own part of the pot: share_pct % of the starting pot plus its own results so far,
+    and sizes its trades of the day with its own size rules (risk %, $ cap, contracts cap, IV / calm-market
+    share - daily_premium_bt.size_day) exactly as its own backtest started with that share does:
+      - Daily premium from its part at the start of the day (it compounds on its own results, as its own
+        backtest and paper trade do);
+      - the condors from share_pct % of the starting pot (their own backtest and paper trade size from the
+        strategy capital and not from their own results: iron_condor_bt.sizing_settings); a condor trade too
         small for one contract is skipped, as there;
-  * the day's P&L of all of them goes back into the one pot, so a strategy's win or loss
-    changes what the others trade with from the next day on.
+  * the day's P&L of all of them is added up in the one pot. One strategy's wins and losses do not change
+    another's trade sizes, so each strategy's trades here (the Strategy filter) are its own backtest's trades
+    with share_pct % of the starting pot as its starting amount.
 
 Iron condor and Iron butterfly are both the BTC/ETH Iron condor section's engine (iron_condor_bt),
 each with its structure fixed: "ic" (shorts k x the move out) and "fly" (both shorts at the money).
@@ -92,7 +94,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
             if k not in by_day[day]:
                 continue
             p = sel[k]
-            day_eq = max(start_eq, 0.0) * p["share"]      # its share of the pot now
+            day_eq = max(float(start_capital) * p["share"] + cum[k], 0.0)   # its part of the pot now: its own results
             base = float(start_capital) * p["share"] if p["sizing"].get("size_from_start") else day_eq
             sized, counted[k] = bt.size_day(by_day[day][k], p["sizing"], day_eq, base, p["skips"])
             if not sized:                                 # all too small for one contract

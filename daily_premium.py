@@ -33,7 +33,8 @@ Each pass (at most every CHECK_SECONDS):
     simulating every trade of the last PAUSE_LOOKBACK_DAYS days with the backtest (so the
     skipped trades still count and the pause ends when they recover). Longs (protection) are bought first,
      then the shorts sold; if any leg fails every filled leg is undone.
-Expired legs are settled by options_trading.settle_expired (same loop).
+Expired legs are settled by options_trading.settle_expired (same loop) at Delta's own settlement price, as the
+backtest settles them.
 
 The strategy has its OWN mode (paper / live), independent of the futures
 account mode. Live needs the phrase "SELL OPTIONS" when switched on.
@@ -511,6 +512,8 @@ def close_trade(tid, why="manual"):
     if t.strategy == "trend2130":
         import daily_premium_trend21 as t21
         return t21.close_trade(t, why)
+    if t.expiry and (t.expiry if t.expiry.tzinfo else t.expiry.replace(tzinfo=timezone.utc)) <= datetime.now(timezone.utc):
+        raise ValueError("The option has expired; the trade settles by itself at Delta's settlement price within a few minutes.")
     pos = {p.id: p for p in _leg_positions(t)}
     legs = []
     # shorts first (buy back), then longs

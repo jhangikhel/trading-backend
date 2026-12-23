@@ -29,7 +29,6 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_
 
 import app_logger
-import daily_premium as dp
 import iron_condor_bt as icbt
 import iron_condor_paper as ic
 from listing import Col, GridParams, grid_params, query_table, time_range_bar
@@ -65,6 +64,7 @@ class SettingsIn(BaseModel):
     risk_pct: Optional[float] = None
     max_loss_usd: Optional[float] = None       # null = no $ limit
     capital_pct: Optional[float] = None
+    account_usd: Optional[float] = None        # the amount capital_pct is taken of (null / 0 = the paper account now)
     max_lots: Optional[int] = None
 
 
@@ -236,9 +236,8 @@ def build_router(sec, prefix, tag, history_from, coin_example):
         settings = backtest_settings(sec, body)
         if body.start_capital:
             capital = body.start_capital
-        else:
-            eq, _ = dp.account_equity("paper")
-            capital = (eq or 1000.0) * float(settings["capital_pct"]) / 100
+        else:   # the strategy capital paper trading sizes from
+            capital = ic.strategy_capital(settings) or 1000.0 * float(settings["capital_pct"]) / 100
         job_id = uuid.uuid4().hex[:12]
         with jobs_lock:
             for k in [k for k, j in jobs.items() if j["started"] < datetime.now(timezone.utc) - timedelta(hours=6)]:

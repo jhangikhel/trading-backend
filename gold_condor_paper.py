@@ -55,7 +55,7 @@ DEFAULTS = {"enabled": False, "coins": ["XAUT"], "structure": "fly", "entry_hour
             "min_quiet_range": None, "quiet_hours": 12,
             "iv_rank_below": None, "iv_rv24_above": None, "iv_size": 0.5,
             "skip_weekdays": [], "iv_off_weekdays": [5],
-            "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "max_lots": 1000,
+            "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "account_usd": 1000.0, "max_lots": 1000,
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = icp.KEEP_ON_UPGRADE
 

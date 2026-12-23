@@ -26,8 +26,8 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
     its index over the last 30 minutes; the backtest uses the same values). Delta
     charges its fee on the options that expire in the money (both use bt.fee).
   * Size: max loss at entry (widest wing - credit + fees) = risk_pct of the
-    strategy capital (capital_pct of the paper account), never more than
-    max_loss_usd.
+    strategy capital (capital_pct of account_usd, $1,000 by default - what the backtest sizes
+    from; account_usd empty = of the paper account's balance now), never more than max_loss_usd.
 
   * Rules taken over from Daily Premium:
     - option-price filter: skip when the straddle's expected move is below
@@ -113,16 +113,18 @@ DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entr
             "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
             "min_quiet_range": None, "quiet_hours": 12,
             "iv_rank_below": 0.2, "iv_rv24_above": 1.4, "iv_size": 0.5,
-            "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "max_lots": 1000,
+            "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "account_usd": 1000.0, "max_lots": 1000,
             "rules_version": RULES_VERSION}
-KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "max_lots")
+KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "account_usd", "max_lots")
 LIMITS = {"k": (0.2, 3.0), "w": (0.25, 4.0), "trigger": (0.0, 3.0), "tp": (0.1, 0.95), "sl": (0.25, 10.0),
           "min_iv_rv": (0.1, 5.0), "max_iv_rv": (0.1, 5.0), "max_pre_move": (0.1, 10.0), "pause_days": (2, 30),
           "min_quiet_range": (0.1, 3.0), "quiet_hours": (2, 48),
           "iv_rank_below": (0.01, 0.99), "iv_rv24_above": (0.5, 5.0), "iv_size": (0.1, 1.0),
-          "risk_pct": (0.5, 50.0), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000)}
+          "risk_pct": (0.5, 50.0), "capital_pct": (1.0, 100.0), "account_usd": (10.0, 10_000_000.0),
+          "max_lots": (1, 10000)}
 OPTIONAL = ("tp", "sl", "max_loss_usd", "min_iv_rv", "max_iv_rv", "max_pre_move", "pause_days",
-            "min_quiet_range", "iv_rank_below", "iv_rv24_above")   # empty = off
+            "min_quiet_range", "iv_rank_below", "iv_rv24_above",
+            "account_usd")   # empty = off (account_usd: the paper account's balance now)
 IV_KEYS = ("iv_rank_below", "iv_rv24_above", "iv_size")   # size only: the backtest R (and so the pause) is the same
 IV_RANK_DAYS = 30        # entry IVs behind the IV rank
 IV_RANK_MIN = 15         # ... at least this many of them
@@ -357,13 +359,13 @@ def _book(t, prices, spot):
     return legs, pnl - fees, fees
 
 
-def delta_settlement(symbol):
+def delta_settlement(symbol, timeout=20, tries=3):
     """Delta's settlement value of an expired option, USD per coin (0 = expired worthless); None while Delta
     has not published it (still live, not settled yet) or with no such option. Raises on a network error.
-    Shared with the backtest."""
-    for k in range(3):
+    Shared with the backtest and options_trading.settle_expired."""
+    for k in range(tries):
         try:
-            r = bt._sess.get(f"{bt.BASE}/products/{symbol}", timeout=20)
+            r = bt._sess.get(f"{bt.BASE}/products/{symbol}", timeout=timeout)
             if r.status_code in (400, 404):             # invalid_contract: never listed
                 return None
             r.raise_for_status()
@@ -371,16 +373,16 @@ def delta_settlement(symbol):
             v = p.get("settlement_price")
             return float(v) if p.get("state") == "expired" and v not in (None, "") else None
         except Exception:
-            if k == 2:
+            if k >= tries - 1:
                 raise
             time.sleep(1 + 2 * k)
 
 
-def index_settlement(u, texp):
+def index_settlement(u, texp, timeout=20):
     """Delta's settlement rule from its index: the average of the index's 1-minute closes of the 30 minutes
     before expiry (texp, UTC timestamp); None with fewer than 25 of them. Shared with the backtest."""
     r = bt._sess.get(f"{bt.BASE}/history/candles", params={"resolution": "1m", "symbol": INDEX[u],
-                                                         "start": texp - 1800, "end": texp}, timeout=20)
+                                                         "start": texp - 1800, "end": texp}, timeout=timeout)
     r.raise_for_status()
     px = [float(x["close"]) for x in r.json().get("result") or []
           if texp - 1800 <= int(x["time"]) < texp and x.get("close") is not None]
@@ -426,10 +428,15 @@ def settle_legs(t, now):
     return px, {l["leg"]: _intrinsic(l, px) for l in legs}, "index"
 
 
-def _capital(s):
-    import daily_premium as dp
-    eq = dp.account_equity("paper")[0] or 0
-    return eq * float(s["capital_pct"]) / 100
+def strategy_capital(s):
+    """What a trade's size comes from: capital_pct of account_usd (a fixed amount, $1,000 by default, as the
+    backtest sizes from its start capital and not from results), or of the paper account's balance now when
+    account_usd is empty. Shared with the backtest page (iron_condor_api)."""
+    base = float(s.get("account_usd") or 0)
+    if not base:
+        import daily_premium as dp
+        base = dp.account_equity("paper")[0] or 0
+    return base * float(s["capital_pct"]) / 100
 
 
 def _lots_cap(s):
@@ -665,7 +672,7 @@ class CondorSection:
             p["problems"].append("No usable credit at live prices.")
             return p
         loss1 = (width - credit + fee1) * cv
-        budget = _capital(s) * float(s["risk_pct"]) / 100
+        budget = strategy_capital(s) * float(s["risk_pct"]) / 100
         if s["max_loss_usd"]:
             budget = min(budget, float(s["max_loss_usd"]))
         lots = int(max(0, min(self.lots_cap(s), int(budget / loss1))) * size)   # IV sizing after every cap
@@ -828,7 +835,7 @@ class CondorSection:
     # ------------------------------------------------------------ losing-streak pause
     def _pause_key(self, s, day):
         rules = {k: s.get(k) for k in self.defaults
-                 if k not in ("enabled", "pause_days", "capital_pct", "max_lots") + IV_KEYS}
+                 if k not in ("enabled", "pause_days", "capital_pct", "account_usd", "max_lots") + IV_KEYS}
         return day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
 
     def _compute_pause(self, s, day, key):

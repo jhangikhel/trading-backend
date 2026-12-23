@@ -34,8 +34,11 @@ measured spreads (BTC also with 2x).
 Backtest fills: sell at mark - half spread, buy at mark + half spread, the
 half spread fitted to Delta's live same-day quotes (see SPREAD); Delta's
 option fee (0.01% of the underlying, capped at 3.5% of the premium) on every
-leg, in and out; expiry settles at the perp's price at 12:00 UTC. Prices are
-Delta's 5-minute MARK candles of the actual (expired) option contracts.
+leg, in and out; expiry settles at Delta's own settlement price, as the paper
+trade does (settlement). Prices are Delta's 5-minute MARK candles of the actual
+(expired) option contracts; strikes are searched on the STEP grid plus the
+strikes Delta lists between its points (OFF_GRID), as live picks from every
+listed strike.
 
 Data is fetched from Delta on demand and cached per day under
 data_backtest/daily_premium/<U>/<YYYY-MM-DD>.pkl.
@@ -58,6 +61,10 @@ UNDERLYINGS = ("BTC", "ETH", "XAUT")
 PERP = {"BTC": "BTCUSD", "ETH": "ETHUSD", "XAUT": "XAUTUSD"}
 STEP = {"BTC": 200, "ETH": 10, "XAUT": 10}  # finest listed strike spacing
 CONTRACT_VALUE = {"BTC": 0.001, "ETH": 0.01, "XAUT": 0.001}
+# Strikes Delta lists between the STEP grid's points: BTC's Friday expiries also list every 500 (93,500,
+# 46,500 ...); ETH and Gold list nothing between their 10s (checked on the 2025-2026 options). Live picks
+# from every listed strike (daily_premium.plan, iron_condor_paper.pick), so the backtest looks at them too.
+OFF_GRID = {"BTC": (1000, 500)}   # coin: (every, at) - strikes k with k % every == at
 # Half the bid/ask spread, fitted to Delta's live same-day quotes (75th
 # percentile per price band, Dec 2026): cheap wings ~0.25 USD (BTC), mid
 # premiums ~1 USD, then ~0.7% of the price. SPREAD_MULT scales it (stress tests).
@@ -227,6 +234,16 @@ def fee(spot, premium):
     return min(FEE_RATE * spot, FEE_CAP * max(premium, 0.0))
 
 
+def strike_candidates(u, lo, hi):
+    """Every strike in [lo, hi] Delta may list for the coin, ascending: the STEP grid and OFF_GRID."""
+    step = STEP[u]
+    ks = set(range(math.ceil(lo / step) * step, math.floor(hi / step) * step + 1, step))
+    if u in OFF_GRID:
+        every, at = OFF_GRID[u]
+        ks.update(range(math.ceil((lo - at) / every) * every + at, math.floor(hi) + 1, every))
+    return sorted(ks)
+
+
 def option_symbol(u, typ, strike, day):
     return f"{typ}-{u}-{int(strike)}-{day.strftime('%d%m%y')}"
 
@@ -287,15 +304,18 @@ class Day:
         return self.data["opts"][sym]
 
     def first_listed(self, typ, start, direction, te, tries=12):
-        """First strike from `start` (on the STEP grid) moving `direction`
-        (+1 up / -1 down) whose mark exists at the entry time."""
+        """First strike from `start` moving `direction` (+1 up / -1 down) whose mark exists at the entry
+        time, among the STEP grid's next `tries` strikes and the OFF_GRID strikes up to there - the range
+        live picks from among every listed strike (pick_strikes with the same tries)."""
         step = STEP[self.u]
-        k = (math.ceil(start / step) if direction > 0 else math.floor(start / step)) * step
-        for _ in range(tries):
+        if direction > 0:
+            ks = strike_candidates(self.u, start, math.ceil(start / step) * step + (tries - 1) * step)
+        else:
+            ks = strike_candidates(self.u, math.floor(start / step) * step - (tries - 1) * step, start)[::-1]
+        for k in ks:
             s = self.option(typ, k, need_from=te)
             if s and te in s:
                 return k, s
-            k += direction * step
         return None, None
 
     def save(self):
@@ -312,7 +332,8 @@ class Day:
 def _side_marks(d, typ, k0, q, spot, te, target, step, tries=60):
     """Option prices at entry for the out-of-the-money strikes around k0 (the K x EM short):
     walks toward the price until an option costs at least the target, and away from it
-    while options still cost more than the target. {strike: price}."""
+    while options still cost more than the target, over every strike Delta may list (the STEP grid
+    and OFF_GRID, at most tries x step from k0). {strike: price}."""
     marks = {}
 
     def look(k):
@@ -322,22 +343,34 @@ def _side_marks(d, typ, k0, q, spot, te, target, step, tries=60):
             return s_[te]
         return None
 
+    below = [k for k in strike_candidates(d.u, k0 - tries * step, k0) if k < k0][::-1]   # nearest k0 first
+    above = [k for k in strike_candidates(d.u, k0, k0 + tries * step) if k > k0]
+    toward, away = (below, above) if q > 0 else (above, below)
     look(k0)
-    k = k0
-    for _ in range(tries):         # toward the price
-        k -= q * step
+    for k in toward:               # toward the price
         if (k - spot) * q <= 0:
             break
         m = look(k)
         if m is not None and m >= target:
             break
-    k = k0
-    for _ in range(tries):         # away from the price, only while every option seen costs more
+    for k in away:                 # away from the price, only while every option seen costs more
         if marks and min(marks.values()) <= target:
             break
-        k += q * step
         look(k)
     return marks
+
+
+def settlement(u, day, k, sp, texp):
+    """(price, source) the day's options settled at, as the paper trade settles them
+    (options_trading.settle_expired): Delta's own settlement ("delta", read from its settled option at
+    strike k, cached - iron_condor_bt.settlement), else Delta's rule from its index ("index"); without
+    either the perp's average over the last 30 minutes ("perp"), else its 12:00 close."""
+    import iron_condor_bt as ib      # local: iron_condor_bt imports this module
+    S, src = ib.settlement(u, day, k)
+    if S is None:
+        px = [sp[t] for t in range(texp - 1800, texp, BAR) if t in sp]
+        S, src = (sum(px) / len(px) if px else sp[texp - BAR]), "perp"
+    return S, src
 
 
 def simulate_day(u, day, s):
@@ -365,10 +398,9 @@ def simulate_day(u, day, s):
             return {"skip": "not enough history for volatility"}
         em_real = expected_move(spot, sigma, (texp - te0) / 3600)
         k, w, step = coin_kw(s, u) + (STEP[u],)
-        atm = round(spot / step) * step
-        ac, ac_s = d.first_listed("C", atm, +1, te, tries=3)
-        ap, ap_s = d.first_listed("P", atm, -1, te, tries=3)
-        straddle = (ac_s[te] + ap_s[te]) if ac is not None and ap is not None and ac == ap else None
+        atm = round(spot / step) * step   # as live (daily_premium.plan): the grid strike nearest the price, call and put both listed
+        ac_s, ap_s = d.option("C", atm, need_from=te), d.option("P", atm, need_from=te)
+        straddle = (ac_s[te] + ap_s[te]) if ac_s and ap_s and te in ac_s and te in ap_s else None
         em_mkt = straddle / 0.8 if straddle else None   # E|move| = 0.8 sigma sqrt(T) S  ->  sigma sqrt(T) S
         if s.get("em_source", "straddle") == "straddle":
             if not em_mkt:
@@ -478,7 +510,8 @@ def simulate_day(u, day, s):
                     break
             else:
                 hits = 0
-        settle = sp[texp - BAR]
+        # Delta's own settlement, as the paper trade settles (options_trading.settle_expired)
+        settle, settle_src = settlement(u, day, legs[0][1], sp, texp)
         if exit_cost is None:
             exit_cost = sum(max(0.0, min(abs(kl - ks), (settle - ks) if typ == "C" else (ks - settle)))
                             for typ, ks, kl, a, b in legs)
@@ -501,7 +534,7 @@ def simulate_day(u, day, s):
             size_loss = min(max_loss, (sl_x - 1) * credit + 2 * fees)
         return {"underlying": u, "day": day.strftime("%Y-%m-%d"), "entry_time": _iso(te0), "exit_time": _iso(xt),
                 "spot": spot, "sigma": sigma, "expected_move": em, "em_realized": em_real, "em_market": em_mkt,
-                "pre_move": pre_move, "credit_ratio": credit / width, "settle": settle, "trend_avg": trend_avg,
+                "pre_move": pre_move, "credit_ratio": credit / width, "settle": settle, "settle_source": settle_src, "trend_avg": trend_avg,
                 "leg_prices": {f"{typ}{ks:g}": a[te] for typ, ks, kl, a, b in legs} | {f"{typ}{kl:g}": b[te] for typ, ks, kl, a, b in legs},
                 "short_put": sp_, "long_put": lp, "short_call": sc, "long_call": lc,
                 "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees,

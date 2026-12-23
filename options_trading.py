@@ -342,19 +342,65 @@ def fills(position_id):
 
 
 # ---------------------------------------------------------------- expiry
+SETTLE_DELAY_MIN = 6      # first look for Delta's settlement this long after expiry (as iron_condor_paper)
+SETTLE_WAIT_MIN = 30      # still not published this long after expiry: Delta's rule from its index
+SETTLE_ASK_SECONDS = 30   # ask Delta about one position at most this often
+SETTLE_TIMEOUT_S = 5      # one try, short: this runs in the price monitor loop
+_settle_asked = {}        # position id -> when Delta was last asked
+_settle_paused = {"until": None}   # Delta could not be reached: no asking before this time
+
+
+def _settlement(r, now):
+    """(value of the option at expiry per coin, settlement price or None, source) of an expired position:
+    Delta's own settlement value of the option ("Delta"; the price is worked out from it when the option
+    expired in the money), as the Iron condor section and the backtests settle (iron_condor_paper); still
+    not published SETTLE_WAIT_MIN after expiry, Delta's rule from its index ("index": the average of its
+    last 30 minutes). None while neither is available yet."""
+    import iron_condor_paper as icp     # local: its settlement helpers are shared with the backtests
+    exp = r.expiry.replace(tzinfo=timezone.utc) if r.expiry.tzinfo is None else r.expiry
+    late = now >= exp + timedelta(minutes=SETTLE_WAIT_MIN)
+    try:
+        v = icp.delta_settlement(r.product_symbol, timeout=SETTLE_TIMEOUT_S, tries=1)
+    except Exception:
+        if not late:
+            raise                        # Delta can't be reached: asked again later
+        v = None
+    if v is not None:
+        return v, (icp.price_from_settled(r.strike, r.option_type, v) if v > 0 else None), "Delta"
+    if not late:
+        return None
+    px = icp.index_settlement(r.underlying, int(exp.timestamp()), timeout=SETTLE_TIMEOUT_S)   # raises on a network error
+    if px is None:
+        return None
+    return (max(px - r.strike, 0.0) if r.option_type == "call" else max(r.strike - px, 0.0)), px, "index"
+
+
 def settle_expired():
-    """Closes open positions whose option has expired, at intrinsic value."""
-    cutoff = db.now_utc() - timedelta(minutes=2)
+    """Closes open positions whose option has expired, at Delta's own settlement value of the option
+    (_settlement), looked for from SETTLE_DELAY_MIN after expiry."""
+    now = db.now_utc()
+    if _settle_paused["until"] and now < _settle_paused["until"]:
+        return
     with db.begin() as conn:
-        rows = conn.execute(select(option_positions).where(option_positions.c.status == "open",
-                                                           option_positions.c.expiry <= cutoff)).all()
+        rows = conn.execute(select(option_positions).where(
+            option_positions.c.status == "open",
+            option_positions.c.expiry <= now - timedelta(minutes=SETTLE_DELAY_MIN))).all()
+    for k in [k for k, t in _settle_asked.items() if t < now - timedelta(hours=6)]:
+        _settle_asked.pop(k, None)
     for r in rows:
+        if r.id in _settle_asked and _settle_asked[r.id] > now - timedelta(seconds=SETTLE_ASK_SECONDS):
+            continue
+        _settle_asked[r.id] = now
         try:
-            s = om.settlement_price(r.underlying, db.iso(r.expiry))
+            got = _settlement(r, now)
         except Exception as e:
             app_logger.log_warning("options", f"Can't settle #{r.id} {r.product_symbol} yet: {e}")
-            continue
-        intrinsic = max(s - r.strike, 0.0) if r.option_type == "call" else max(r.strike - s, 0.0)
+            _settle_paused["until"] = now + timedelta(seconds=SETTLE_ASK_SECONDS)
+            break                        # Delta can't be reached: no more asking on this pass
+        if got is None:
+            continue                     # Delta has not published it yet
+        intrinsic, s, src = got
+        _settle_asked.pop(r.id, None)
         direction = 1 if r.side == "long" else -1
         realized = (intrinsic - r.entry_price) * r.contracts * r.contract_value * direction
         now = db.now_utc()
@@ -367,11 +413,11 @@ def settle_expired():
                 conn.execute(option_fills.insert().values(
                     position_id=r.id, ts=now, action="settle", contracts=r.contracts, price=intrinsic,
                     realized_pnl=realized, fee=0, mode=r.mode,
-                    order_json={"settlement_price_approx": s, "intrinsic": intrinsic}))
+                    order_json={"settlement_price": s, "source": src, "intrinsic": intrinsic}))
         if done:
             _book_pnl(realized)
-            text = (f"{r.mode.upper()} {r.product_symbol} expired: {r.underlying} ~{s:g} -> intrinsic {intrinsic:g}, "
-                    f"P&L {realized:.4f}")
+            at = f"{r.underlying} {s:g} ({src})" if s is not None else f"worthless ({src})"
+            text = f"{r.mode.upper()} {r.product_symbol} expired: {at} -> value {intrinsic:g}, P&L {realized:.4f}"
             rm.log_decision(r.underlying, "OPTION_EXPIRED", text, {"position_id": r.id})
             app_logger.log_info("options", text)
 
@@ -615,6 +661,8 @@ def manage_exits(prices_for):
         if pos is None or pos.status != "open" or pos.contracts <= 0:
             _plan_note(e.id, f"Position {'closed' if pos is not None else 'missing'} - exits finished.", "done")
             continue
+        if pos.expiry and (pos.expiry if pos.expiry.tzinfo else pos.expiry.replace(tzinfo=timezone.utc)) <= db.now_utc():
+            continue        # expired: settle_expired closes it at Delta's settlement
         if pos.mode != mode:
             continue        # a paper position can't be closed in live mode (and vice versa); wait
         price = prices.get(e.watch_symbol)

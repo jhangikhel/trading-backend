@@ -17,7 +17,8 @@ Strikes are picked the way the paper trade picks them from the live chain
 (iron_condor_paper.pick): the at-the-money strike is the listed strike nearest
 the price with both a call and a put mark (at most 2% away), and each wing is
 the nearest listed strike at or beyond its target, searched on Delta's finest
-strike grid (daily_premium_bt.STEP: BTC 200, ETH 10, Gold 10).
+strike grid (daily_premium_bt.STEP: BTC 200, ETH 10, Gold 10) plus the strikes
+it lists between that grid's points (daily_premium_bt.OFF_GRID: BTC's every 500).
 
 The engine is research/dp_condor_fly.py (the condor / butterfly study) reduced
 to the rules the paper trade can run.
@@ -50,7 +51,7 @@ from iron_condor_paper import PAUSE_LOOKBACK_DAYS, delta_settlement, index_settl
 
 BAR = bt.BAR
 ATM_LIMIT = 0.02     # the at-the-money strike is at most this share of the price away (iron_condor_paper.pick)
-LIST_TRIES = 30      # strikes looked at beyond a target (on the bt.STEP grid) before it counts as not listed
+LIST_TRIES = 30      # bt.STEP grid strikes looked at beyond a target (and the OFF_GRID ones among them) before it counts as not listed
 
 
 class Book:
@@ -69,27 +70,24 @@ class Book:
 
     def listed(self, typ, start, dr, t, tries=LIST_TRIES):
         """The nearest strike at or beyond `start` (dr: +1 up, -1 down) with a mark at t, or None - as the paper
-        trade picks a leg from the live chain (iron_condor_paper.pick), on Delta's finest grid (bt.STEP)."""
+        trade picks a leg from the live chain (iron_condor_paper.pick), on Delta's finest grid (bt.STEP) and
+        the strikes it lists between that grid's points (bt.OFF_GRID)."""
         step = bt.STEP[self.u]
-        k = (math.floor(start / step) if dr > 0 else math.ceil(start / step)) * step
-        while (k - start) * dr < 0:                     # pick's own test: at or beyond the target
-            k += dr * step
-        for _ in range(tries):
+        if dr > 0:                                      # pick's own test: at or beyond the target
+            ks = bt.strike_candidates(self.u, start, math.ceil(start / step) * step + (tries - 1) * step)
+        else:
+            ks = bt.strike_candidates(self.u, math.floor(start / step) * step - (tries - 1) * step, start)[::-1]
+        for k in ks:
             if t in self.opt(typ, k):
                 return k
-            k += dr * step
         return None
 
     def atm(self, spot, t):
         """The strike nearest `spot` with both a call and a put mark at t, at most ATM_LIMIT of the price away,
-        or None - as iron_condor_paper.pick picks it from the live chain (on the bt.STEP grid; a price exactly
-        halfway between two such strikes takes the lower one)."""
-        step = bt.STEP[self.u]
-        c = round(spot / step) * step
-        n = int(ATM_LIMIT * spot / step) + 2
-        for k in sorted((c + i * step for i in range(-n, n + 1)), key=lambda x: abs(x - spot)):
-            if abs(k - spot) > ATM_LIMIT * spot:
-                break
+        or None - as iron_condor_paper.pick picks it from the live chain (on the bt.STEP grid and bt.OFF_GRID;
+        a price exactly halfway between two such strikes takes the lower one)."""
+        lim = ATM_LIMIT * spot
+        for k in sorted(bt.strike_candidates(self.u, spot - lim, spot + lim), key=lambda x: abs(x - spot)):
             if t in self.opt("C", k) and t in self.opt("P", k):
                 return k
         return None
