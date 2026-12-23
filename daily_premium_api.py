@@ -228,20 +228,25 @@ def _page_row(r):
 def _add_exits(items):
     """Each closed leg's exit price on the page's rows: the price it was bought back / sold at, or Delta's
     settlement value at expiry, per 1 coin - from the leg's option position, which the trade's P&L also comes
-    from. Sets short_exit / long_exit, and short_leg / long_leg then read "strike @ entry \u2192 exit". A leg
-    still open has none."""
+    from; a leg with no option position (trades that keep their fills on the legs) has its exit price written
+    on the leg when it closes. Sets short_exit / long_exit, and short_leg / long_leg then read
+    "strike @ entry \u2192 exit". A leg still open, or only partly closed, has none."""
     ids = {l["position_id"] for d in items for l in (d.get("legs") or []) if l.get("position_id")}
-    if not ids:
-        return items
-    with db.begin() as conn:
-        px = {r.id: float(r.exit_price) for r in conn.execute(
-            select(option_positions.c.id, option_positions.c.status, option_positions.c.exit_price)
-            .where(option_positions.c.id.in_(ids))) if r.status != "open" and r.exit_price is not None}
+    px = {}
+    if ids:
+        with db.begin() as conn:
+            px = {r.id: float(r.exit_price) for r in conn.execute(
+                select(option_positions.c.id, option_positions.c.status, option_positions.c.exit_price)
+                .where(option_positions.c.id.in_(ids))) if r.status != "open" and r.exit_price is not None}
     for d in items:
         legs = d.get("legs") or []
         for key, action in (("short", "sell"), ("long", "buy")):
             leg = next((l for l in legs if l.get("action") == action), None)
-            x = px.get(leg.get("position_id")) if leg else None
+            x = None
+            if leg and leg.get("position_id"):
+                x = px.get(leg["position_id"])
+            elif leg and leg.get("exit_price") is not None:
+                x = float(leg["exit_price"])
             d[f"{key}_exit"] = x
             if x is not None and leg.get("price") is not None and d.get(f"{key}_leg"):
                 d[f"{key}_leg"] = f"{d[f'{key}_leg']} \u2192 {round(x, 2):g}"
