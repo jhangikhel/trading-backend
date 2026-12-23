@@ -269,25 +269,87 @@ def ensure_today_row(start_equity):
 
 
 def record_realized_pnl(pnl):
+    """Adds to today's combined realized P&L (daily_pnl.realized_pnl, kept as
+    a record - the loss limit counts each mode from the trades themselves)."""
     with _begin() as conn:
         conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
                      .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))
 
 
-def is_daily_breaker_tripped():
-    cfg = get_config()
+def _day_start():
+    return datetime.combine(_today(), datetime.min.time(), tzinfo=timezone.utc)
+
+
+def today_realized_pnl(mode):
+    """Realized P&L booked today (UTC) in one mode ('paper' / 'live'):
+    futures trades after fees and option fills less their fees - the same
+    amounts that go into daily_pnl.realized_pnl, split by mode."""
+    paper = mode == "paper"
+    since = _day_start()
     with _begin() as conn:
-        row = conn.execute(select(daily_pnl).where(daily_pnl.c.trade_date == _today())).first()
-    if not row:
-        return False, None
-    loss_pct = -row.realized_pnl / row.start_equity * 100 if row.start_equity else 0
-    tripped = loss_pct >= cfg["max_daily_loss_pct"]
+        futures = conn.execute(select(func.coalesce(func.sum(trades.c.pnl), 0.0))
+                               .where(trades.c.is_paper.is_(paper), trades.c.closed_at >= since)).scalar_one() or 0.0
+        options = conn.execute(select(func.coalesce(func.sum(option_fills.c.realized_pnl - option_fills.c.fee), 0.0))
+                               .where(option_fills.c.mode == mode, option_fills.c.ts >= since)).scalar_one() or 0.0
+    return float(futures) + float(options)
+
+
+def note_live_balance(balance):
+    """Called whenever the live account balance is read: the first read of a
+    day stores that day's live start equity (the balance less the live P&L
+    already booked today, so a read after a loss doesn't lower it). Never
+    raises - a failure here must not stop the caller."""
+    try:
+        balance = float(balance)
+        if balance <= 0:
+            return
+        ensure_today_row(get_config()["paper_starting_equity"])
+        start = balance - today_realized_pnl("live")
+        with _begin() as conn:
+            conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today(),
+                                                  daily_pnl.c.live_start_equity.is_(None))
+                         .values(live_start_equity=start))
+    except Exception:
+        pass
+
+
+def day_start_equity(mode):
+    """Equity at the start of today, per mode. Paper: the starting paper
+    equity plus all paper P&L booked before today. Live: the account balance
+    stored by note_live_balance, None until the first live balance read today."""
+    if mode == "paper":
+        return float(get_config()["paper_starting_equity"]) + total_paper_pnl() - today_realized_pnl("paper")
+    with _begin() as conn:
+        v = conn.execute(select(daily_pnl.c.live_start_equity).where(daily_pnl.c.trade_date == _today())).scalar()
+    return float(v) if v is not None else None
+
+
+def is_daily_breaker_tripped(mode=None):
+    """(tripped, info) for one mode's daily loss limit: today's realized loss
+    in that mode against that mode's equity at the start of the day, so paper
+    losses never block live entries and live losses never block paper ones.
+    mode None: the site-wide (manual trades) mode. Live with no balance read
+    yet today: not tripped (every live entry path reads the balance first)."""
+    mode = mode or get_mode()
+    limit = get_config()["max_daily_loss_pct"]
+    realized = today_realized_pnl(mode)
+    start = day_start_equity(mode)
+    loss_pct = -realized / start * 100 if start and start > 0 else None
+    tripped = loss_pct is not None and loss_pct >= limit
     return tripped, {
-        "start_equity": row.start_equity,
-        "realized_pnl": row.realized_pnl,
-        "loss_pct": round(loss_pct, 2),
-        "limit_pct": cfg["max_daily_loss_pct"],
+        "mode": mode,
+        "start_equity": round(start, 2) if start is not None else None,
+        "realized_pnl": round(realized, 2),
+        "loss_pct": round(loss_pct, 2) if loss_pct is not None else None,
+        "limit_pct": limit,
     }
+
+
+def breaker_text(info):
+    """One line for a refused entry."""
+    return (f"Daily loss limit reached for {info['mode']} trades: {info['loss_pct']:g}% lost today "
+            f"(${-info['realized_pnl']:,.2f} of ${info['start_equity']:,.2f}, limit {info['limit_pct']:g}%) - "
+            f"new {info['mode']} entries are blocked until 00:00 UTC")
 
 
 # ---------------- Positions ----------------
@@ -475,10 +537,11 @@ def can_open_new_position(symbol, mode=None):
     """Returns (allowed: bool, reason: str). Centralizes every hard safety
     gate that must pass before the scheduler is allowed to open a new
     position - called unconditionally before every single entry attempt.
-    mode ('paper' / 'live', the scheduler: the strategy's own mode): the max
-    concurrent positions counts only that mode's positions, so paper trades
-    never take the live slots. One position per symbol and the daily loss
-    breaker still count both."""
+    mode ('paper' / 'live': the strategy's own mode, or the site-wide mode
+    for manual trades; None = the site-wide mode): the max concurrent
+    positions and the daily loss limit count only that mode, so paper trades
+    never take the live slots or trip the live limit. One position per symbol
+    counts both."""
     if get_open_position(symbol):
         return False, f"Already have an open position on {symbol}."
 
@@ -487,8 +550,8 @@ def can_open_new_position(symbol, mode=None):
         return False, (f"Max concurrent {mode + ' ' if mode else ''}positions reached "
                         f"({cfg['max_concurrent_positions']}).")
 
-    tripped, info = is_daily_breaker_tripped()
+    tripped, info = is_daily_breaker_tripped(mode)
     if tripped:
-        return False, f"Daily loss circuit breaker tripped: {info}"
+        return False, breaker_text(info) + "."
 
     return True, "OK"

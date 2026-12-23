@@ -14,7 +14,8 @@ trigger fires exactly once.
 
 SAFETY - a trigger goes through the SAME gates as the automated strategy:
   - risk_manager.can_open_new_position(): one position per symbol, the max
-    concurrent positions cap, and the daily loss circuit breaker.
+    concurrent positions cap, and the daily loss circuit breaker (both for
+    the trigger's own mode: paper losses never block live triggers).
   - Position size is risk-based (risk_per_trade_pct of current equity over
     the stop distance), exactly like the strategy - never an arbitrary size.
   - Live entries use DeltaBroker.place_multi_target_entry() (stop + three
@@ -317,7 +318,11 @@ def _execute(t, price):
         return "failed", (f"Not executed: trigger was created in {t['mode']} mode but the system is now in "
                           f"{mode} mode. Create a new trigger if you still want this trade.")
 
-    allowed, deny_reason = rm.can_open_new_position(symbol)
+    cfg = rm.get_config()
+    rm.ensure_today_row(cfg["paper_starting_equity"])
+    # Read first: in live mode it also gives the live daily loss limit its start equity.
+    equity, equity_source = ts._current_equity(mode)
+    allowed, deny_reason = rm.can_open_new_position(symbol, mode)
     if not allowed:
         return "failed", f"Not executed: {deny_reason}"
 
@@ -332,9 +337,6 @@ def _execute(t, price):
     targets_text = f"T1={tp:g} T2={tp2:g} T3={tp3:g}"
     sl_note = f" (targets moved out: T1 >= {MIN_T1_R:g}x the stop distance)" if targets_moved else ""
 
-    cfg = rm.get_config()
-    rm.ensure_today_row(cfg["paper_starting_equity"])
-    equity, equity_source = ts._current_equity()
     size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], price, sl)
     source = t.get("source") or SOURCE_TAG
     tags = {"source": source, "trigger_id": t["id"]}

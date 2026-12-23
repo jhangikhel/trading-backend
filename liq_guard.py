@@ -201,7 +201,9 @@ def usd_wallet(broker):
     rows = broker.get_balances() or []
     w = next((r for r in rows if r.get("asset_symbol") == "USD"), None) or {}
     used = sum(_num(w.get(k), 0) for k in ("position_margin", "order_margin"))
-    return {"balance": _num(w.get("balance"), 0), "available": _num(w.get("available_balance"), 0), "used": used}
+    balance = _num(w.get("balance"), 0)
+    rm.note_live_balance(balance)   # the first read of the day: the live daily loss limit's start equity
+    return {"balance": balance, "available": _num(w.get("available_balance"), 0), "used": used}
 
 
 def paper_used_margin():
@@ -755,6 +757,11 @@ def _live_pass(prices_for, s):
             app_logger.log_warning("liq_guard", "Live positions are open but no Delta credentials are saved - "
                                                 "the liquidation guard can't watch them.")
         return
+    if rm.day_start_equity("live") is None:
+        try:
+            usd_wallet(broker)   # stores today's live start equity soon after 00:00 UTC
+        except Exception:
+            pass
     try:
         on_delta = _open_on_delta(broker.get_positions())
     except DeltaBrokerError as e:

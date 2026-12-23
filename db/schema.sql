@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS daily_pnl (
 	start_equity FLOAT(53) NOT NULL, 
 	realized_pnl FLOAT(53) NOT NULL DEFAULT '0', 
 	breaker_tripped BOOL NOT NULL DEFAULT '0', 
+	live_start_equity FLOAT(53), 
 	PRIMARY KEY (trade_date)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

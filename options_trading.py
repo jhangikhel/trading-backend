@@ -109,7 +109,7 @@ def _plan(pos, action, contracts):
     return ("close" if contracts == pos.contracts else "reduce"), pos.side
 
 
-def _check_new_exposure(pos, effect, contracts):
+def _check_new_exposure(pos, effect, contracts, mode):
     if effect not in ("open", "add"):
         return
     limit = int(rm.get_config().get("max_option_contracts", 10))
@@ -117,9 +117,21 @@ def _check_new_exposure(pos, effect, contracts):
     if total > limit:
         raise OptionsError(f"Limit: at most {limit} open contracts per option position (this would be {total}). "
                            f"Change 'max_option_contracts' on the Risk Management page.")
-    tripped, info = rm.is_daily_breaker_tripped()
+    if mode == "live" and rm.day_start_equity("live") is None:
+        _read_live_balance()
+    tripped, info = rm.is_daily_breaker_tripped(mode)   # this mode's losses only
     if tripped:
-        raise OptionsError(f"Daily loss circuit breaker is tripped - no new exposure today: {info}")
+        raise OptionsError(rm.breaker_text(info) + ".")
+
+
+def _read_live_balance():
+    """Reads the Delta balance once before the first live entry of the day, so
+    the live daily loss limit has the day's start equity (risk_manager.note_live_balance)."""
+    try:
+        import liq_guard   # local: only needed here
+        liq_guard.usd_wallet(_broker())
+    except Exception:
+        pass
 
 
 def _check_confirmation(mode, effect, new_side, confirm, phrase):
@@ -171,7 +183,7 @@ def place_order(symbol, action, contracts, order_type="market", limit_price=None
         with db.begin() as conn:
             pos = _open_position(conn, mode, symbol)
         effect, new_side = _plan(pos, action, contracts)
-        _check_new_exposure(pos, effect, contracts)
+        _check_new_exposure(pos, effect, contracts, mode)
         if not skip_confirmation:
             _check_confirmation(mode, effect, new_side, confirm, phrase)
 
@@ -516,7 +528,7 @@ def create_trigger(symbol, condition, trigger_price, action, contracts, slippage
         raise OptionsError(f"A {mode} position in {symbol} is already open - close it first, so the automatic "
                            f"exits manage only this trade.")
     effect, new_side = _plan(pos, action, contracts)
-    _check_new_exposure(pos, effect, contracts)
+    _check_new_exposure(pos, effect, contracts, mode)
     _check_confirmation(mode, effect, new_side, confirm, phrase)
 
     with db.begin() as conn:

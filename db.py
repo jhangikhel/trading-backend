@@ -244,6 +244,9 @@ daily_pnl = Table(
     Column("start_equity", Money, nullable=False),
     Column("realized_pnl", Money, nullable=False, server_default="0"),
     Column("breaker_tripped", Boolean, nullable=False, server_default="0"),
+    # The live account balance at the start of the day (the first read of the
+    # day, less the live P&L booked before it) - the live daily loss limit.
+    Column("live_start_equity", Money, nullable=True),
 )
 
 scheduler_state = Table(

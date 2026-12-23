@@ -136,7 +136,9 @@ def _current_equity(mode):
         balances = broker.get_balances()
         usd_balance = next((b for b in balances if b.get("asset_symbol") in ("USD", "USDT")), None)
         if usd_balance:
-            return float(usd_balance.get("balance", cfg["paper_starting_equity"])), "live"
+            balance = float(usd_balance.get("balance", cfg["paper_starting_equity"]))
+            rm.note_live_balance(balance)   # the first read of the day: the live daily loss limit's start equity
+            return balance, "live"
         return cfg["paper_starting_equity"], "paper_fallback_no_usd_balance"
     except Exception:
         return cfg["paper_starting_equity"], "paper_fallback_broker_error"
@@ -321,6 +323,8 @@ def run_cycle():
                 mode = "paper" if strategy.name == "breakout" else rm.strategy_mode(strategy.name, cfg)
                 if mode == "off":
                     continue
+                if mode == "live":
+                    equity_for(mode)   # the balance first: it gives the live daily loss limit its start equity
                 allowed, deny_reason = rm.can_open_new_position(symbol, mode)
                 if not allowed:
                     rm.log_decision(symbol, "SKIP", f"[{strategy.label}] {bar_time}: signal, but {deny_reason}",

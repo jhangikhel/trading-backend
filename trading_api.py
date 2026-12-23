@@ -330,13 +330,16 @@ def run_once():
 # ---------------- Status / visibility ----------------
 @router.get("/status", summary="Combined dashboard snapshot: mode, scheduler, credentials, config, breaker, positions")
 def status():
-    tripped, breaker_info = rm.is_daily_breaker_tripped()
+    # Each mode has its own daily loss limit; "tripped" is true when either one is.
+    breaker = {m: dict(zip(("tripped", "info"), rm.is_daily_breaker_tripped(m))) for m in ("paper", "live")}
+    breaker = {m: {"tripped": b["tripped"], **b["info"]} for m, b in breaker.items()}
     return {
         "mode": rm.get_mode(),
         "scheduler": ts.get_schedule_status(),
         "credentials": cs.credentials_status(),
         "config": rm.get_config(),
-        "daily_breaker": {"tripped": tripped, **(breaker_info or {})},
+        "daily_breaker": {"tripped": breaker["paper"]["tripped"] or breaker["live"]["tripped"],
+                          "limit_pct": breaker["paper"]["limit_pct"], **breaker},
         "open_position_count": rm.count_open_positions(),
         "server_time_utc": datetime.now(timezone.utc).isoformat(),
     }
