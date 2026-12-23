@@ -245,6 +245,10 @@ def simulate(bk, s, te, em, atm, up=None):
     if credit <= 0 or width <= cash:
         return {"skip": "no usable credit"}
     risk, texp = width - cash, bk.d.texp
+    # the loss if the price ends beyond a wing, with Delta's fee at settlement: both options of that side then expire
+    # in the money and each pays the fee, at most FEE_RATE x the price (taken at the wing strike); risk (sizing, R)
+    # leaves it out, as the paper trade's max loss at entry does
+    risk_settled = risk + max(2 * bt.FEE_RATE * kl for _, _, kl in sides)
     tp, sl = float(s["tp"] or 0), float(s["sl"] or 0)
     keep = min(max(float(s.get("sl_keep") or 0), 0.0), 1.0) if sl else 0.0
     adjust = s["adjust"] == "close"
@@ -308,7 +312,8 @@ def simulate(bk, s, te, em, atm, up=None):
     day = datetime.fromtimestamp(texp, timezone.utc).strftime("%Y-%m-%d")
     return {"day": day, "underlying": bk.u, "structure": s["structure"],
             "entry_time": bt._iso(te), "exit_time": bt._iso(t_exit), "spot": bk.sp[te], "em": em,
-            "credit": credit, "fees": fees, "spread_cost": spr, "max_loss": risk, "pnl": cash, "r": cash / risk,
+            "credit": credit, "fees": fees, "spread_cost": spr, "max_loss": risk, "max_loss_settled": risk_settled,
+            "pnl": cash, "r": cash / risk,
             "reason": reason, "adjusted": adj_note, "fills": fills, "credit_ratio": credit / width,
             "settle_price": S if t_exit == texp else None, "settle_source": bk.S_src if t_exit == texp else None}
 
