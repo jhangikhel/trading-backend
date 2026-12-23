@@ -33,7 +33,7 @@ import delta_margin
 import db
 import risk_manager as rm
 from db import dp_trades, option_positions
-from listing import Col, GridParams, grid_params, query_table, time_range_bar
+from listing import Col, GridParams, grid_params, period_start, query_table, time_range_bar
 
 router = APIRouter(prefix="/daily-premium", tags=["daily premium"])
 MAX_BACKTEST_DAYS = 800
@@ -280,9 +280,6 @@ def _add_capital(items):
     return items
 
 
-PERIODS = {"today": 0, "7d": 7, "15d": 15, "1m": 30, "3m": 91, "6m": 182, "1y": 365}
-
-
 def _csv(v):
     return [x.strip() for x in (v or "").split(",") if x.strip()]
 
@@ -316,10 +313,7 @@ def _chip_conds(coins, results, modes, entry_hours, period, strategies=None):
     if res and res != {"win", "loss"}:
         conds.append(T.c.pnl_usd > 0 if "win" in res else T.c.pnl_usd < 0)
     if period:
-        if period not in PERIODS:
-            raise HTTPException(400, f"period must be one of {list(PERIODS)}")
-        start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=PERIODS[period])
-        conds.append(T.c.opened_at >= start)
+        conds.append(T.c.opened_at >= period_start(period))   # midnight IST; 7d = today and the 6 days before
     return conds
 
 

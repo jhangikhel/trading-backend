@@ -32,10 +32,9 @@ import app_logger
 import delta_margin
 import iron_condor_bt as icbt
 import iron_condor_paper as ic
-from listing import Col, GridParams, grid_params, query_table, time_range_bar
+from listing import Col, GridParams, grid_params, period_start, query_table, time_range_bar
 
 MAX_BACKTEST_DAYS = 800
-PERIODS = {"today": 0, "7d": 7, "15d": 15, "1m": 30, "3m": 91, "6m": 182, "1y": 365}
 CLOSED = ("take_profit", "stop_loss", "expired", "closed")   # closed with a result
 
 
@@ -142,10 +141,7 @@ def build_router(sec, prefix, tag, history_from, coin_example):
         if res and res != {"win", "loss"}:
             conds.append(T.c.pnl_usd > 0 if "win" in res else T.c.pnl_usd < 0)
         if period:
-            if period not in PERIODS:
-                raise HTTPException(400, f"period must be one of {list(PERIODS)}")
-            start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=PERIODS[period])
-            conds.append(T.c.opened_at >= start)
+            conds.append(T.c.opened_at >= period_start(period))   # midnight IST; 7d = today and the 6 days before
         return conds
 
     @router.get("/status", summary=f"{sec.title} settings, next entry, open trades and results so far")

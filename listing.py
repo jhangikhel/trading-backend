@@ -284,3 +284,15 @@ def ist_day_start(dt=None):
     """Midnight IST of the given (or current) instant, as an aware datetime."""
     now = (dt or datetime.now(timezone.utc)).astimezone(IST)
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+# The Live trades Period chips (Daily premium, Iron condor, Gold condor): India days before today's midnight IST.
+# today = since midnight IST; 7d = today and the 6 days before it (7 days, today included).
+PERIOD_DAYS = {"today": 0, "7d": 6, "15d": 15, "1m": 30, "3m": 91, "6m": 182, "1y": 365}
+
+
+def period_start(period, now=None):
+    """UTC start of a Period chip: midnight IST, PERIOD_DAYS[period] days before today. 400 for an unknown one."""
+    if period not in PERIOD_DAYS:
+        raise HTTPException(400, f"period must be one of {list(PERIOD_DAYS)}")
+    return (ist_day_start(now) - timedelta(days=PERIOD_DAYS[period])).astimezone(timezone.utc)
