@@ -63,14 +63,21 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
     with the same trades and win rate. The losing-streak pause works in R, so it
     is not changed by the size.
 
-Defaults (rules version 3, the 2025-2026 backtest with the Daily Premium rules):
+Defaults (rules version 4, the 2025-2026 backtest with the Daily Premium rules):
 21:30 IST iron butterfly, wings 1.5 x EM, held to expiry (no take profit, stop or
 adjustment), skip when options are cheap (below 0.9 x the recent move), 8-day
 losing-streak pause, risk 7.5% of the strategy capital per trade, half size on
 the IV days above. Version 3 only raised the risk from version 2's 5% (2025-2026
 backtest from $1,000: +$1,773 / 18.4% max drawdown at 5%, +$2,665 / 24.9% at 7.5%;
 none of the rule changes studied raised the profit); a saved version-2 setting
-keeps everything but risk_pct (RULE_CHANGES). Version 1 was
+keeps everything but risk_pct (RULE_CHANGES). Version 4 only moved the iron
+condor shape's short strikes from 0.8 to 0.25 x EM (k, which the butterfly does
+not read: its backtest is the same at both). At 16:00 UTC Delta's next-day chain
+often has no strike 0.8 + 1.5 x EM out, so the condor skipped two thirds of the
+days that passed the filters and earned little on the rest; 2024-01-01 to
+2026-12-22 from $1,000, condor shape: +$97 / 28.0% max drawdown (237 trades) at
+0.8, +$2,001 / 12.7% (410 trades) at 0.25, every year positive (2024 was not used
+to pick it). Older settings keep everything but k (and risk_pct). Version 1 was
 "study version B" of research/dp_condor_fly.py (iron condor, k 0.8, w 1.0, close
 the tested side at 0.25 x EM, take profit 70%), which lost money in 2025.
 
@@ -110,10 +117,10 @@ SETTLE_WAIT_MIN = 30     # Delta's settlement still not published this long afte
 INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD", "XAUT": ".DEXAUTUSD"}   # Delta's settlement index of each coin's options
 LAST_HOUR = 3600         # no adjustment this close to expiry
 CHECK_SECONDS = 15
-RULES_VERSION = 3        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
-RULE_CHANGES = {3: ("risk_pct",)}   # a version that changed only these defaults: older settings keep the rest
+RULES_VERSION = 4        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
+RULE_CHANGES = {3: ("risk_pct",), 4: ("k",)}   # a version that changed only these defaults: older settings keep the rest
 DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entry_hour_utc": 16,
-            "k": 0.8, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
+            "k": 0.25, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
             "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
             "min_quiet_range": None, "quiet_hours": 12,
             "iv_rank_below": 0.2, "iv_rv24_above": 1.4, "iv_size": 0.5,
