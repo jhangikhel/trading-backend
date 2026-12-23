@@ -425,7 +425,7 @@ def _insert_trade(u, day, mode, status, p, note=None, hour=None):
             expiry=datetime.fromisoformat(p["expiry"].replace("Z", "+00:00")) if p.get("expiry") else None,
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs"), credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
-            max_profit_usd=p.get("max_profit_usd"), note=note, opened_at=db.now_utc()))
+            max_profit_usd=p.get("max_profit_usd"), capital_usd=p.get("capital"), note=note, opened_at=db.now_utc()))
         return r.inserted_primary_key[0]
 
 

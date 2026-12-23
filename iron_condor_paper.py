@@ -684,7 +684,8 @@ class CondorSection:
             p["problems"].append("No usable credit at live prices.")
             return p
         loss1 = (width - credit + fee1) * cv
-        budget = strategy_capital(s) * float(s["risk_pct"]) / 100
+        capital = strategy_capital(s)
+        budget = capital * float(s["risk_pct"]) / 100
         if s["max_loss_usd"]:
             budget = min(budget, float(s["max_loss_usd"]))
         lots = int(max(0, min(self.lots_cap(s), int(budget / loss1))) * size)   # IV sizing after every cap
@@ -693,7 +694,8 @@ class CondorSection:
                                  + (f" at {size:g}x size." if size < 1 else "."))
         for l in legs:
             l["contracts"] = lots
-        p.update(lots=lots, credit=credit, width=width, entry_fees=fee1 * cv * lots, max_loss_usd=loss1 * lots,
+        p.update(lots=lots, capital=capital, credit=credit, width=width, entry_fees=fee1 * cv * lots,
+                 max_loss_usd=loss1 * lots,
                  max_profit_usd=(credit - fee1) * cv * lots,
                  take_profit_usd=float(s["tp"]) * credit * cv * lots if s["tp"] else None,
                  stop_loss_usd=float(s["sl"]) * credit * cv * lots if s["sl"] else None,
@@ -709,6 +711,7 @@ class CondorSection:
                 lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
                 legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
                 max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), adjustments=0, note=note,
+                capital_usd=p.get("capital"),
                 opened_at=db.now_utc(), closed_at=None if status == "open" else db.now_utc()))
             return r.inserted_primary_key[0]
 
@@ -762,7 +765,7 @@ class CondorSection:
                   + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else "")
                   + (f"; {p['size_note']}" if p.get("size_note") else ""),
                   {"trade_id": tid, "iv_rv": p.get("iv_rv"), "iv_atm": p.get("iv_atm"), "iv_rank": p.get("iv_rank"),
-                   "iv_rv24": p.get("iv_rv24"), "size": p.get("size")})
+                   "iv_rv24": p.get("iv_rv24"), "size": p.get("size"), "capital": p.get("capital")})
 
     # ------------------------------------------------------------ exit
     def _adjust(self, t, side, spot):

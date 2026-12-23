@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS dp_trades (
 	closed_at DATETIME(6), 
 	strategy VARCHAR(16), 
 	entry_minute INTEGER, 
+	capital_usd FLOAT(53), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -139,6 +140,7 @@ CREATE TABLE IF NOT EXISTS gc_trades (
 	note TEXT, 
 	opened_at DATETIME(6) NOT NULL, 
 	closed_at DATETIME(6), 
+	capital_usd FLOAT(53), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -174,6 +176,7 @@ CREATE TABLE IF NOT EXISTS ic_trades (
 	note TEXT, 
 	opened_at DATETIME(6) NOT NULL, 
 	closed_at DATETIME(6), 
+	capital_usd FLOAT(53), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

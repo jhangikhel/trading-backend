@@ -662,6 +662,7 @@ dp_trades = Table(
     Column("closed_at", UtcDateTime, nullable=True),
     Column("strategy", String(16), nullable=True),            # null = same-day strategy, "overnight" / "trend2130" = daily_premium_overnight.py / _trend21.py
     Column("entry_minute", Integer, nullable=True),           # minute of the entry time (null = 0)
+    Column("capital_usd", Money, nullable=True),              # strategy capital the trade was sized from, at entry (null: opened before 2026-12-23)
     Index("ix_dp_trades_day", "underlying", "trade_day", "mode"),
     Index("ix_dp_trades_status", "status"),
 )
@@ -698,6 +699,7 @@ ic_trades = Table(
     Column("note", Text, nullable=True),
     Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
     Column("closed_at", UtcDateTime, nullable=True),
+    Column("capital_usd", Money, nullable=True),              # strategy capital the trade was sized from, at entry (null: opened before 2026-12-23)
     Index("ix_ic_trades_day", "underlying", "trade_day"),
     Index("ix_ic_trades_status", "status"),
 )
@@ -735,6 +737,7 @@ gc_trades = Table(
     Column("note", Text, nullable=True),
     Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
     Column("closed_at", UtcDateTime, nullable=True),
+    Column("capital_usd", Money, nullable=True),              # strategy capital the trade was sized from, at entry (null: opened before 2026-12-23)
     Index("ix_gc_trades_day", "underlying", "trade_day"),
     Index("ix_gc_trades_status", "status"),
 )

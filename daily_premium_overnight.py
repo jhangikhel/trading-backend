@@ -279,7 +279,8 @@ def plan(now=None):
         return p
     fee1 = bt.fee(spot, bid) + bt.fee(spot, ask)
     loss1 = (width - credit + fee1) * cv
-    budget = _capital() * float(s["risk_pct"]) / 100
+    capital = p["capital"] = _capital()       # stored with the trade (capital_usd)
+    budget = capital * float(s["risk_pct"]) / 100
     if s["max_loss_usd"]:
         budget = min(budget, float(s["max_loss_usd"]))
     budget /= len(ENTRIES)               # the settings are for the whole night
@@ -304,7 +305,8 @@ def _insert(entry, day, status, p, note=None):
             expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
-            max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), note=note, opened_at=db.now_utc(),
+            max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), capital_usd=p.get("capital"),
+            note=note, opened_at=db.now_utc(),
             closed_at=None if status == "open" else db.now_utc()))
         return r.inserted_primary_key[0]
 
@@ -338,7 +340,7 @@ def _enter(now):
     rm.log_decision(U, "DAILY_PREMIUM_OPEN",
                     f"Overnight ETH call spread #{tid} (paper): sold {sh['strike']:g} @ {sh['price']}, bought "
                     f"{lo['strike']:g} @ {lo['price']}, {p['lots']} contracts, max loss {p['max_loss_usd']:.2f} USD",
-                    {"trade_id": tid}, strategy="daily_premium")
+                    {"trade_id": tid, "capital": p.get("capital")}, strategy="daily_premium")
 
 
 # ---------------------------------------------------------------- exit

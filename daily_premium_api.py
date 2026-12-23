@@ -253,6 +253,31 @@ def _add_exits(items):
     return items
 
 
+def _add_capital(items):
+    """capital_usd (the strategy capital the trade was sized from) of same-day trades opened before it was
+    stored with the trade (2026-12-23): the capital in the trade's DAILY_PREMIUM_OPENED log entry, whose plan
+    carries it. The overnight and 21:30 trend trades logged none: theirs stays null. One query per page."""
+    need = [d for d in items if d.get("capital_usd") is None and (d.get("lots") or 0) > 0
+            and not d.get("strategy") and d.get("opened_at")]
+    if not need:
+        return items
+    opened = [datetime.fromisoformat(d["opened_at"]) for d in need]
+    D = db.decisions
+    with db.begin() as conn:
+        rows = conn.execute(select(D.c.details).where(
+            D.c.action == "DAILY_PREMIUM_OPENED", D.c.ts >= min(opened) - timedelta(minutes=1),
+            D.c.ts <= max(opened) + timedelta(days=1))).all()
+    cap = {}
+    for r in rows:
+        d = r.details if isinstance(r.details, dict) else {}
+        c = (d.get("plan") or {}).get("capital")
+        if d.get("trade_id") is not None and c is not None:
+            cap[d["trade_id"]] = float(c)
+    for d in need:
+        d["capital_usd"] = cap.get(d["id"])
+    return items
+
+
 PERIODS = {"today": 0, "7d": 7, "15d": 15, "1m": 30, "3m": 91, "6m": 182, "1y": 365}
 
 
@@ -320,6 +345,7 @@ def trades_page(p: GridParams = Depends(grid_params),
     out = query_table(T, p, TRADE_COLUMNS, search=("underlying", "status", "note", "trade_day"), bar=bar,
                       default_sort="id", base_where=base, row=_page_row, sums=("pnl_usd", "fees_usd", "max_profit_usd"))
     _add_exits(out["items"])
+    _add_capital(out["items"])
     return out
 
 
