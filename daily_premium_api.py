@@ -19,6 +19,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -28,8 +29,9 @@ import daily_premium_bt as bt
 import daily_premium_overnight as ov
 import daily_premium_pdf
 import daily_premium_trend21 as t21
+import db
 import risk_manager as rm
-from db import dp_trades
+from db import dp_trades, option_positions
 from listing import Col, GridParams, grid_params, query_table, time_range_bar
 
 router = APIRouter(prefix="/daily-premium", tags=["daily premium"])
@@ -223,6 +225,29 @@ def _page_row(r):
     return d
 
 
+def _add_exits(items):
+    """Each closed leg's exit price on the page's rows: the price it was bought back / sold at, or Delta's
+    settlement value at expiry, per 1 coin - from the leg's option position, which the trade's P&L also comes
+    from. Sets short_exit / long_exit, and short_leg / long_leg then read "strike @ entry \u2192 exit". A leg
+    still open has none."""
+    ids = {l["position_id"] for d in items for l in (d.get("legs") or []) if l.get("position_id")}
+    if not ids:
+        return items
+    with db.begin() as conn:
+        px = {r.id: float(r.exit_price) for r in conn.execute(
+            select(option_positions.c.id, option_positions.c.status, option_positions.c.exit_price)
+            .where(option_positions.c.id.in_(ids))) if r.status != "open" and r.exit_price is not None}
+    for d in items:
+        legs = d.get("legs") or []
+        for key, action in (("short", "sell"), ("long", "buy")):
+            leg = next((l for l in legs if l.get("action") == action), None)
+            x = px.get(leg.get("position_id")) if leg else None
+            d[f"{key}_exit"] = x
+            if x is not None and leg.get("price") is not None and d.get(f"{key}_leg"):
+                d[f"{key}_leg"] = f"{d[f'{key}_leg']} \u2192 {round(x, 2):g}"
+    return items
+
+
 PERIODS = {"today": 0, "7d": 7, "15d": 15, "1m": 30, "3m": 91, "6m": 182, "1y": 365}
 
 
@@ -275,8 +300,10 @@ def trades_page(p: GridParams = Depends(grid_params),
         "result": lambda v: (T.c.pnl_usd > 0) if v == "win" else (T.c.pnl_usd < 0) if v == "loss" else None,
         **time_range_bar(T.c.opened_at),
     }
-    return query_table(T, p, TRADE_COLUMNS, search=("underlying", "status", "note", "trade_day"), bar=bar,
-                       default_sort="id", base_where=base, row=_page_row, sums=("pnl_usd", "fees_usd", "max_profit_usd"))
+    out = query_table(T, p, TRADE_COLUMNS, search=("underlying", "status", "note", "trade_day"), bar=bar,
+                      default_sort="id", base_where=base, row=_page_row, sums=("pnl_usd", "fees_usd", "max_profit_usd"))
+    _add_exits(out["items"])
+    return out
 
 
 @router.get("/trades/breakdown", summary="Daily Premium live trades: summary, by month, by coin, by entry time")
