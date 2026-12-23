@@ -19,7 +19,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -261,11 +261,21 @@ def _csv(v):
 
 
 CLOSED = ("take_profit", "stop_loss", "stop_hedge", "expired", "closed")   # closed with a result
+# the Strategy chip: main = the same-day strategy (strategy null, the one the backtest models), and the
+# paper-only overnight ETH trade and 21:30 IST trend spreads kept in the same table
+STRATEGIES = {"main": None, "overnight": ov.STRATEGY, "trend2130": t21.STRATEGY}
 
 
-def _chip_conds(coins, results, modes, entry_hours, period):
+def _chip_conds(coins, results, modes, entry_hours, period, strategies=None):
     """The Live trades chips (all but Status) as SQL conditions."""
     conds = []
+    picked = _csv(strategies)
+    if picked:
+        if set(picked) - set(STRATEGIES):
+            raise HTTPException(400, f"strategies must be among {list(STRATEGIES)}")
+        named = [STRATEGIES[x] for x in picked if STRATEGIES[x]]
+        parts = ([T.c.strategy.is_(None)] if "main" in picked else []) + ([T.c.strategy.in_(named)] if named else [])
+        conds.append(or_(*parts))
     if _csv(coins):
         conds.append(T.c.underlying.in_(_csv(coins)))
     if _csv(modes):
@@ -293,9 +303,11 @@ def trades_page(p: GridParams = Depends(grid_params),
                 results: Optional[str] = Query(None, description="win and/or loss"),
                 modes: Optional[str] = Query(None, description="paper and/or live"),
                 entry_hours: Optional[str] = Query(None, description="comma list of UTC entry hours"),
-                period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y")):
+                period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y"),
+                strategies: Optional[str] = Query(None, description="comma list: main (same day), overnight, "
+                                                                   "trend2130; empty = all")):
     from sqlalchemy import and_
-    conds = _chip_conds(coins, results, modes, entry_hours, period)
+    conds = _chip_conds(coins, results, modes, entry_hours, period, strategies)
     if _csv(statuses):
         conds.append(T.c.status.in_(_csv(statuses)))
     base = and_(*conds) if conds else None
@@ -317,12 +329,14 @@ def trades_breakdown(coins: Optional[str] = Query(None, description="comma list,
                      results: Optional[str] = Query(None, description="win and/or loss"),
                      modes: Optional[str] = Query(None, description="paper and/or live"),
                      entry_hours: Optional[str] = Query(None, description="comma list of UTC entry hours"),
-                     period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y")):
+                     period: Optional[str] = Query(None, description="today / 7d / 15d / 1m / 3m / 6m / 1y"),
+                     strategies: Optional[str] = Query(None, description="comma list: main (same day), "
+                                                                        "overnight, trend2130; empty = all")):
     """Closed trades with a result (take profit, stop-loss, stopped with the hedge
     held, expired, closed) that match the chips. Status chips that name no closed
     status (e.g. just Open) leave every closed status in."""
     import live_breakdown
-    return live_breakdown.breakdown(T, _chip_conds(coins, results, modes, entry_hours, period),
+    return live_breakdown.breakdown(T, _chip_conds(coins, results, modes, entry_hours, period, strategies),
                                     _csv(statuses), CLOSED, minute=True)
 
 
