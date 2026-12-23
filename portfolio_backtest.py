@@ -49,12 +49,15 @@ from strategy_pa import PriceAction
 
 def live_strategies():
     """The strategies the scheduler trades, in its order (trading_scheduler.STRATEGIES):
-    the Breakout strategy only when it is switched on."""
+    a strategy set to Off on the Strategies page is left out; the Breakout strategy
+    only when it is switched on."""
     out = [PriceAction(), SMC()]
     try:
         import risk_manager as rm
         from strategy_bo import Breakout
-        if rm.get_config().get("breakout_enabled"):
+        cfg = rm.get_config()
+        out = [s for s in out if rm.strategy_mode(s.name, cfg) != "off"]
+        if cfg.get("breakout_enabled"):
             out.append(Breakout.configured())
     except Exception:
         pass

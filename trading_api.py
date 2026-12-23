@@ -112,8 +112,8 @@ def _live_exposure():
     """Why the active exchange environment can't change right now, or None.
     A live position/order belongs to the exchange it was placed on; managing
     it with the other environment's key would fail (or hit the wrong account)."""
-    if rm.get_mode() == "live":
-        return "Live mode is on - switch to Paper first, then change the environment."
+    if rm.any_live():
+        return "Live mode is on (site-wide or a strategy on the Strategies page) - switch to Paper first, then change the environment."
     live = [p["symbol"] for p in rm.get_all_open_positions()
             if contracts.is_paper_position(p.get("order_ids"), default=False) is False]
     import db
@@ -168,8 +168,8 @@ def clear_credentials(environment: str | None = None):
     if environment is not None and environment not in cs.ENVIRONMENTS:
         raise HTTPException(400, "environment must be 'testnet' or 'production'")
     active = cs.credentials_status()["environment"]
-    if (environment is None or environment == active) and rm.get_mode() == "live":
-        raise HTTPException(409, "Live mode is on and uses this key - switch to Paper first.")
+    if (environment is None or environment == active) and rm.any_live():
+        raise HTTPException(409, "Live mode is on (site-wide or a strategy on the Strategies page) and uses this key - switch to Paper first.")
     cs.clear_credentials(environment)
     app_logger.log_info("credentials", f"Credentials cleared ({environment or 'all environments'})")
     return {"cleared": True, **cs.credentials_status()}
@@ -221,6 +221,59 @@ def set_mode(body: ModeIn):
     rm.log_decision("SYSTEM", "MODE_CHANGE", f"Mode switched to {body.mode}")
     app_logger.log_info("mode", f"Mode switched to {body.mode}")
     return {"mode": rm.get_mode()}
+
+
+# ---------------- Strategy modes (Strategies page) ----------------
+STRATEGY_LABELS = {"price_action": "Price Action", "smc": "SMC", "breakout": "Breakouts"}
+
+
+class StrategyModeIn(BaseModel):
+    mode: str = Field(..., description="'off', 'paper' or 'live' (Breakouts: off / paper)")
+    confirmation_phrase: str | None = Field(None, description="Required to switch to live")
+
+
+def _strategy_modes():
+    cfg = rm.get_config()
+    return {"strategies": {n: rm.strategy_mode(n, cfg) for n in STRATEGY_LABELS},
+            "manual": rm.get_mode(), "live_phrase": LIVE_CONFIRMATION_PHRASE}
+
+
+@router.get("/strategy-modes", summary="Each scheduler strategy's Off / Paper / Live, and the site-wide (manual trades) mode")
+def get_strategy_modes():
+    return _strategy_modes()
+
+
+@router.put("/strategy-modes/{name}", summary="Set one scheduler strategy to off, paper or live (new entries only)")
+def set_strategy_mode(name: str, body: StrategyModeIn):
+    if name not in STRATEGY_LABELS:
+        raise HTTPException(404, f"Unknown strategy: {name}")
+    mode = (body.mode or "").lower()
+    if mode not in rm.STRATEGY_MODES:
+        raise HTTPException(400, "mode must be 'off', 'paper' or 'live'")
+    if name == "breakout" and mode == "live":
+        raise HTTPException(400, "Breakouts trade paper only: Off or Paper.")
+    before = rm.strategy_mode(name)
+    if mode == "live" and before != "live":
+        if body.confirmation_phrase != LIVE_CONFIRMATION_PHRASE:
+            raise HTTPException(400, f"To trade {STRATEGY_LABELS[name]} LIVE (real money), type exactly: "
+                                     f'"{LIVE_CONFIRMATION_PHRASE}"')
+        creds = cs.load_credentials()
+        if not creds:
+            raise HTTPException(400, "Cannot trade live: no Delta credentials are saved (Exchange settings).")
+        try:
+            DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"]).test_connection()
+        except DeltaBrokerError as e:
+            raise HTTPException(502, f"Cannot trade live: the credential test failed: {e}") from e
+    try:
+        rm.set_strategy_mode(name, mode)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    ts.refresh_strategies()
+    if before != mode:
+        text = f"{STRATEGY_LABELS[name]}: {before} -> {mode} (new entries; open trades keep their mode)"
+        rm.log_decision("SYSTEM", "STRATEGY_MODE", text, strategy=name)
+        app_logger.log_info("mode", text)
+    return _strategy_modes()
 
 
 # ---------------- Config ----------------
@@ -343,12 +396,15 @@ def kill_switch():
         options_result = options_trading.kill_all()
     except Exception as e:
         options_result = {"option_errors": [{"error": str(e)}]}
-    mode = rm.get_mode()
+    site_paper = rm.get_mode() == "paper"
     closed = []
     errors = []
+    broker, cancelled_orders = None, False
 
     for pos in rm.get_all_open_positions():
         symbol = pos["symbol"]
+        # Each position's own mode: a strategy can trade live while the site-wide mode is paper.
+        mode = "paper" if contracts.is_paper_position(pos.get("order_ids"), default=site_paper) else "live"
         try:
             # Use the current mark price for accurate P&L bookkeeping rather
             # than the entry price (which would always record a zero P&L).
@@ -358,14 +414,18 @@ def kill_switch():
                 exit_price = pos["entry_price"]
 
             if mode == "live":
-                creds = cs.load_credentials()
-                if creds:
-                    broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
-                    for order in broker.get_open_orders():
-                        try:
-                            broker.cancel_order(order["product_id"], order["id"])
-                        except Exception:
-                            pass
+                if broker is None:
+                    creds = cs.load_credentials()
+                    if creds:
+                        broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+                if broker is not None:
+                    if not cancelled_orders:
+                        for order in broker.get_open_orders():
+                            try:
+                                broker.cancel_order(order["product_id"], order["id"])
+                            except Exception:
+                                pass
+                        cancelled_orders = True
                     product = broker.get_product(symbol)
                     opposite_side = "sell" if pos["side"] == "buy" else "buy"
                     broker.place_order(product_id=product["id"], size=pos["size"], side=opposite_side,

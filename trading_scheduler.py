@@ -13,10 +13,12 @@ order-block/FVG strategy (smc.py). On each tick, for every symbol:
      by the Risk Management risk %, with T1 at least 1.5x the stop distance.
   4. Every decision - trade or skip, and why - goes to the decision log.
 
-SAFETY: this module NEVER places a live order unless risk_manager.get_mode()
-== "live" AND valid credentials are configured AND the position passes
-every check in risk_manager.can_open_new_position(). There is no code path
-that places a real order in "paper" mode.
+SAFETY: this module NEVER places a live order unless the strategy's own mode
+(risk_manager.strategy_mode, set on the Strategies page) is "live" AND valid
+credentials are configured AND the position passes every check in
+risk_manager.can_open_new_position(). There is no code path that places a
+real order for a strategy in "paper" mode; a strategy set to "off" is not
+run at all, and Breakout is paper only.
 """
 import json
 import os
@@ -115,7 +117,7 @@ def _persist_status():
     })
 
 
-def _current_equity():
+def _current_equity(mode):
     """Paper mode: starting paper equity + all-time realized paper P&L.
     Live mode: queries the real account balance from Delta Exchange. Falls
     back to paper equity (and logs the error) if the live balance call
@@ -123,7 +125,6 @@ def _current_equity():
     the caller sees mode='live' but equity_source='paper_fallback' and can
     decide whether to trust the cycle's sizing."""
     cfg = rm.get_config()
-    mode = rm.get_mode()
     if mode == "paper":
         return cfg["paper_starting_equity"] + rm.total_paper_pnl(), "paper"
 
@@ -146,11 +147,17 @@ STRATEGIES = [PriceAction(), SMC()]   # checked in this order; the first signal 
 
 def refresh_strategies():
     """Rebuild the strategies in place (same list object, so importers see it):
-    PriceAction() re-reads the configured entry window; the Breakout strategy
-    is added only when switched on (Breakouts page)."""
-    strategies = [PriceAction(), SMC()]
+    PriceAction() re-reads the configured entry window; a strategy set to Off
+    on the Strategies page is left out (Breakout: when switched off). If the
+    settings can't be read, the list stays as it was."""
     try:
-        if rm.get_config().get("breakout_enabled"):
+        cfg = rm.get_config()
+        strategies = [s for s in (PriceAction(), SMC()) if rm.strategy_mode(s.name, cfg) != "off"]
+    except Exception as e:
+        app_logger.log_error("scheduler", f"Could not read the strategy settings, strategies unchanged: {e}")
+        return
+    try:
+        if cfg.get("breakout_enabled"):
             strategies.append(Breakout.configured())
     except Exception:
         pass
@@ -248,9 +255,13 @@ def run_cycle():
         _persist_status()
         return {"ok": False, "error": str(e), "results": []}
 
-    equity, equity_source = _current_equity()
-    mode = rm.get_mode()
     cfg = rm.get_config()
+    equities = {}   # mode -> (equity, source): each strategy sizes from its own mode's equity, read once a cycle
+
+    def equity_for(m):
+        if m not in equities:
+            equities[m] = _current_equity(m)
+        return equities[m]
 
     def _snapshot(symbol, action, reason, current_price=None, bias=None):
         prev = _symbol_snapshots.get(symbol) or {}
@@ -306,16 +317,11 @@ def run_cycle():
                     results.append({"symbol": symbol, "action": "no_signal", "strategy": strategy.name})
                     _snapshot(symbol, "NO_SIGNAL", f"[{strategy.label}] {why}", float(sig["bar"]["close"]), bias)
                     continue
-                if strategy.name == "breakout" and mode != "paper":
-                    # Paper only: in live mode a breakout is logged, never placed.
-                    s = sig["setup"]
-                    rm.log_decision(symbol, "SKIP",
-                                    f"[{strategy.label}] {bar_time}: {s['side']} signal ({s.get('line')}) @ "
-                                    f"{s['entry_price']:g} - paper only, the site is in LIVE mode: no order placed.",
-                                    {"strategy": strategy.name}, strategy=strategy.name, bar_time=bar_time)
-                    results.append({"symbol": symbol, "action": "skip", "strategy": strategy.name})
+                # The strategy's own mode (Strategies page); Breakout is paper only.
+                mode = "paper" if strategy.name == "breakout" else rm.strategy_mode(strategy.name, cfg)
+                if mode == "off":
                     continue
-                allowed, deny_reason = rm.can_open_new_position(symbol)
+                allowed, deny_reason = rm.can_open_new_position(symbol, mode)
                 if not allowed:
                     rm.log_decision(symbol, "SKIP", f"[{strategy.label}] {bar_time}: signal, but {deny_reason}",
                                     strategy=strategy.name, bar_time=bar_time)
@@ -324,6 +330,7 @@ def run_cycle():
                     decided = True
                     break
                 try:
+                    equity, equity_source = equity_for(mode)
                     action, text = _open_from_setup(symbol, strategy, sig["setup"], mode, equity, equity_source, cfg,
                                                     bar_time=bar_time)
                 except DeltaBrokerError as e:

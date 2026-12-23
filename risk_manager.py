@@ -80,7 +80,18 @@ DEFAULT_CONFIG = {
     "min_stop_pct": 0.5,
     # Marker for the one-time "switch Breakout on, signals only" (init_db).
     "breakout_rollout_done": True,
+    # Each scheduler strategy's own Off / Paper / Live (Strategies page, user request 2026-12-23).
+    # Manual trades (Zones, options, price triggers) keep the site-wide mode (trading_mode).
+    # On an existing database they start once at the site-wide mode (init_db), so nothing changes
+    # until they are set on the Strategies page.
+    "price_action_mode": "paper",
+    "smc_mode": "paper",
 }
+
+# Scheduler strategy name -> its Off / Paper / Live config key. Breakout is paper only: its
+# On/Off is breakout_enabled (strategy_mode / set_strategy_mode).
+STRATEGY_MODE_KEYS = {"price_action": "price_action_mode", "smc": "smc_mode"}
+STRATEGY_MODES = ("off", "paper", "live")
 
 MAX_LEVERAGE = 100
 
@@ -109,8 +120,14 @@ def init_db():
             return
         with db.begin() as conn:
             existing = set(conn.execute(select(risk_config.c.config_key)).scalars())
+            site_mode = None
             for k, v in DEFAULT_CONFIG.items():
                 if k not in existing:
+                    if existing and k in STRATEGY_MODE_KEYS.values():
+                        # One-time: a strategy's own mode starts at the site-wide mode it traded in so far.
+                        site_mode = site_mode or conn.execute(
+                            select(trading_mode.c.mode).where(trading_mode.c.id == 1)).scalar() or "paper"
+                        v = site_mode
                     conn.execute(risk_config.insert().values(config_key=k, config_value=v))
             # One-time (user request 2026-12-15): with 14 symbols, raise the old
             # default of 3 concurrent positions to 6 - runs only on the first
@@ -201,6 +218,40 @@ def set_mode(mode):
     with _begin() as conn:
         conn.execute(trading_mode.update().where(trading_mode.c.id == 1)
                      .values(mode=mode, updated_at=db.now_utc()))
+
+
+def strategy_mode(name, cfg=None):
+    """'off', 'paper' or 'live' for a scheduler strategy (price_action, smc, breakout). The site-wide
+    mode above is for manual trades only. Breakout is paper only (On = paper)."""
+    cfg = cfg or get_config()
+    if name == "breakout":
+        return "paper" if cfg.get("breakout_enabled") else "off"
+    key = STRATEGY_MODE_KEYS.get(name)
+    if key is None:
+        raise ValueError(f"Unknown strategy: {name}")
+    m = cfg.get(key)
+    return m if m in STRATEGY_MODES else "paper"
+
+
+def set_strategy_mode(name, mode):
+    if name == "breakout":
+        if mode not in ("off", "paper"):
+            raise ValueError("Breakouts trade paper only: Off or Paper.")
+        set_config({"breakout_enabled": mode == "paper"})
+        return
+    if name not in STRATEGY_MODE_KEYS:
+        raise ValueError(f"Unknown strategy: {name}")
+    if mode not in STRATEGY_MODES:
+        raise ValueError("mode must be off, paper or live")
+    set_config({STRATEGY_MODE_KEYS[name]: mode})
+
+
+def any_live():
+    """True when real futures orders may be placed: the site-wide mode or a strategy is Live."""
+    if get_mode() == "live":
+        return True
+    cfg = get_config()
+    return any(strategy_mode(n, cfg) == "live" for n in STRATEGY_MODE_KEYS)
 
 
 # ---------------- Daily P&L / circuit breaker ----------------
@@ -349,9 +400,16 @@ def close_position(symbol, exit_price, exit_reason, is_paper):
     return pnl
 
 
-def count_open_positions():
+def count_open_positions(mode=None):
+    """Open futures positions; with mode ('paper' / 'live') only the positions of that mode."""
+    if mode is None:
+        with _begin() as conn:
+            return conn.execute(select(func.count()).select_from(positions)).scalar_one()
+    paper = mode == "paper"
     with _begin() as conn:
-        return conn.execute(select(func.count()).select_from(positions)).scalar_one()
+        ids = conn.execute(select(positions.c.order_ids)).scalars().all()
+    site_paper = get_mode() == "paper"
+    return sum(1 for o in ids if contracts.is_paper_position(o, default=site_paper) == paper)
 
 
 def total_paper_pnl():
@@ -413,16 +471,20 @@ def compute_position_size(equity, risk_pct, entry_price, stop_loss_price):
     return size, risk_amount
 
 
-def can_open_new_position(symbol):
+def can_open_new_position(symbol, mode=None):
     """Returns (allowed: bool, reason: str). Centralizes every hard safety
     gate that must pass before the scheduler is allowed to open a new
-    position - called unconditionally before every single entry attempt."""
+    position - called unconditionally before every single entry attempt.
+    mode ('paper' / 'live', the scheduler: the strategy's own mode): the max
+    concurrent positions counts only that mode's positions, so paper trades
+    never take the live slots. One position per symbol and the daily loss
+    breaker still count both."""
     if get_open_position(symbol):
         return False, f"Already have an open position on {symbol}."
 
     cfg = get_config()
-    if count_open_positions() >= cfg["max_concurrent_positions"]:
-        return False, (f"Max concurrent positions reached "
+    if count_open_positions(mode) >= cfg["max_concurrent_positions"]:
+        return False, (f"Max concurrent {mode + ' ' if mode else ''}positions reached "
                         f"({cfg['max_concurrent_positions']}).")
 
     tripped, info = is_daily_breaker_tripped()

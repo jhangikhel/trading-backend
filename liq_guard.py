@@ -747,7 +747,7 @@ def monitor_pass(prices_for):
 def _live_pass(prices_for, s):
     live_futs = [p for p in rm.get_all_open_positions() if not exit_manager._paper(p)]
     live_opts = _live_short_options()
-    if not (live_futs or live_opts or rm.get_mode() == "live"):
+    if not (live_futs or live_opts or rm.any_live()):
         return
     broker = _broker()
     if broker is None:
@@ -795,7 +795,8 @@ def status():
     distance to liquidation (GET /trading/liquidation-guard)."""
     cfg = rm.get_config()
     s = settings(cfg)
-    mode = rm.get_mode()
+    # "live" when real futures orders may be placed: the site-wide mode or a strategy is Live.
+    mode = "live" if rm.any_live() else "paper"
     with _events_lock:
         recent = list(reversed(_events[-20:]))
     out = {"mode": mode, "settings": s, "allowance_pct": ALLOWANCE * 100, "failed_stop_x": FAILED_STOP_X,
