@@ -8,6 +8,8 @@ Trade controls, AI settings and loss e-mail endpoints (trade_controls.py)
   PUT  /trade-controls/{kind}/{id}/leg-levels  set them (live Daily Premium legs: reduce-only orders on Delta)
   POST /trade-controls/{kind}/{id}/ai-suggest ask the AI for levels from a timeframe's candles (nothing applied)
   GET  /trade-controls/{kind}/{id}/ai-prompt?timeframe=  the prompt Ask AI would send (no AI call)
+  GET  /trade-controls/{kind}/{id}/chain-levels  coin-price stop-loss / target from the option chain of the
+                                              trade's expiry: OI walls, expected move, max pain (nothing applied)
   GET  /ai/settings                           provider, models, keys (masked)          - admin
   PUT  /ai/settings                           change them (blank key = keep)
   GET  /ai/models?provider=                   model ids for the picker                  - admin
@@ -23,6 +25,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 import app_logger
+import option_chain_levels as ocl
 import trade_controls as tc
 
 router = APIRouter(tags=["trade controls"])
@@ -132,6 +135,11 @@ def ai_suggest(kind: Kind, trade_id: int, body: SuggestIn):
 def ai_prompt(kind: Kind, trade_id: int, timeframe: Literal["15m", "1h", "4h", "1d"] = "1h",
               provider: Optional[Literal["anthropic", "openai"]] = None, model: Optional[str] = None):
     return _run(tc.levels_prompt, kind, trade_id, timeframe, provider, model)
+
+
+@router.get("/trade-controls/{kind}/{trade_id}/chain-levels")
+def chain_levels(kind: Kind, trade_id: int):
+    return _run(ocl.chain_levels, kind, trade_id)
 
 
 @router.get("/ai/settings")
