@@ -34,7 +34,7 @@ OPEN_KINDS = {
     "expiry": "time", "side": "text", "mode": "text", "source": "text", "contracts": "number",
     "entry_price": "number", "mark": "number", "bid": "number", "ask": "number", "premium_value": "number",
     "unrealized_pnl": "number", "close_now_pnl": "number", "realized_pnl": "number", "fees": "number",
-    "opened_at": "time",
+    "margin_usd": "number", "opened_at": "time",
 }
 
 
@@ -70,6 +70,7 @@ CLOSED_COLUMNS = {
     "exit_price": Col(option_positions.c.exit_price, "number"),
     "realized_pnl": Col(option_positions.c.realized_pnl, "number"),
     "fees": Col(option_positions.c.fees, "number"),
+    "margin_usd": Col(option_positions.c.margin_usd, "number"),
     "opened_at": Col(option_positions.c.opened_at, "time"),
     "closed_at": Col(option_positions.c.closed_at, "time"),
 }

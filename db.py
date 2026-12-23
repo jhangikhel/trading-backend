@@ -196,6 +196,9 @@ positions = Table(
     # initial risk once the trade has been lock_trigger_r in profit (before T1).
     Column("lock_trigger_r", Money, nullable=True),
     Column("lock_r", Money, nullable=True),
+    # Live positions: the margin Delta Exchange blocks for it, read every minute (delta_margin.py).
+    Column("margin_usd", Money, nullable=True),
+    Column("margin_at", UtcDateTime, nullable=True),
 )
 
 trades = Table(
@@ -217,6 +220,10 @@ trades = Table(
     # Estimated exchange fees of this exit (its share of the entry fee + the exit
     # fee, trade_rules.part_fees); pnl is AFTER these fees. Null on older rows.
     Column("fees", Money, nullable=True),
+    # Capital used: the position's margin when this part closed (live: Delta's last read; paper: entry
+    # value / leverage, Delta's isolated margin). Null on rows booked before 2026-12-23.
+    Column("margin_usd", Money, nullable=True),
+    Column("margin_src", String(8), nullable=True),
     # paper equity = start + SUM(pnl) WHERE is_paper (index-only scan)
     Index("ix_trades_paper_pnl", "is_paper", "pnl"),
 )
@@ -329,6 +336,11 @@ option_positions = Table(
     Column("closed_at", UtcDateTime, nullable=True),
     Column("source", String(20), nullable=False, server_default="manual"),  # manual / option_trigger
     Column("note", String(200), nullable=True),
+    # Capital used (delta_margin.py): live = Delta's margin for the position, read every minute while open;
+    # paper = estimated from Delta's rates at each fill. Kept after the position closes.
+    Column("margin_usd", Money, nullable=True),
+    Column("margin_src", String(8), nullable=True),           # delta / estimate
+    Column("margin_at", UtcDateTime, nullable=True),
     CheckConstraint("option_type IN ('call', 'put')", name="ck_option_positions_type"),
     CheckConstraint("side IN ('long', 'short')", name="ck_option_positions_side"),
     CheckConstraint("status IN ('open', 'closed', 'expired')", name="ck_option_positions_status"),
@@ -666,6 +678,11 @@ dp_trades = Table(
     Column("strategy", String(16), nullable=True),            # null = same-day strategy, "overnight" / "trend2130" = daily_premium_overnight.py / _trend21.py
     Column("entry_minute", Integer, nullable=True),           # minute of the entry time (null = 0)
     Column("capital_usd", Money, nullable=True),              # strategy capital the trade was sized from, at entry (null: opened before 2026-12-23)
+    # Capital used (delta_margin.py): the margin Delta Exchange blocks for the trade's legs. Live: read from
+    # Delta every minute while open, the last read kept; paper: estimated from Delta's margin rates.
+    Column("margin_usd", Money, nullable=True),
+    Column("margin_src", String(8), nullable=True),           # delta (read from Delta) / estimate (Delta's rates)
+    Column("margin_at", UtcDateTime, nullable=True),          # when it was read / worked out
     Index("ix_dp_trades_day", "underlying", "trade_day", "mode"),
     Index("ix_dp_trades_status", "status"),
 )
@@ -703,6 +720,11 @@ ic_trades = Table(
     Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
     Column("closed_at", UtcDateTime, nullable=True),
     Column("capital_usd", Money, nullable=True),              # strategy capital the trade was sized from, at entry (null: opened before 2026-12-23)
+    # Capital used (delta_margin.py): the margin Delta Exchange blocks for the trade's legs. Live: read from
+    # Delta every minute while open, the last read kept; paper: estimated from Delta's margin rates.
+    Column("margin_usd", Money, nullable=True),
+    Column("margin_src", String(8), nullable=True),           # delta (read from Delta) / estimate (Delta's rates)
+    Column("margin_at", UtcDateTime, nullable=True),          # when it was read / worked out
     Index("ix_ic_trades_day", "underlying", "trade_day"),
     Index("ix_ic_trades_status", "status"),
 )
@@ -741,6 +763,11 @@ gc_trades = Table(
     Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
     Column("closed_at", UtcDateTime, nullable=True),
     Column("capital_usd", Money, nullable=True),              # strategy capital the trade was sized from, at entry (null: opened before 2026-12-23)
+    # Capital used (delta_margin.py): the margin Delta Exchange blocks for the trade's legs. Live: read from
+    # Delta every minute while open, the last read kept; paper: estimated from Delta's margin rates.
+    Column("margin_usd", Money, nullable=True),
+    Column("margin_src", String(8), nullable=True),           # delta (read from Delta) / estimate (Delta's rates)
+    Column("margin_at", UtcDateTime, nullable=True),          # when it was read / worked out
     Index("ix_gc_trades_day", "underlying", "trade_day"),
     Index("ix_gc_trades_status", "status"),
 )

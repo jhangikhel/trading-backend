@@ -66,6 +66,7 @@ TRADE_COLUMNS = {
     "size": Col(trades.c.size, "number"),
     "exit_reason": Col(trades.c.exit_reason),
     "pnl": Col(trades.c.pnl, "number"),
+    "margin_usd": Col(trades.c.margin_usd, "number"),
     "opened_at": Col(trades.c.opened_at, "time"),
     "closed_at": Col(trades.c.closed_at, "time"),
     "is_paper": Col(trades.c.is_paper, "bool"),
@@ -179,6 +180,11 @@ def open_positions_with_pnl():
         # Leverage stored at entry (older positions: the current setting).
         leverage = p.get("leverage") or rm.get_leverage(cfg)
         margin = units * entry / leverage if units is not None and entry else None
+        # Capital used: a live position's margin read from Delta (delta_margin.py, every minute),
+        # otherwise entry value / leverage - Delta's isolated margin, an estimate.
+        from_delta = not paper and p.get("margin_usd") is not None
+        if from_delta:
+            margin = p["margin_usd"]
         out.append({
             "symbol": symbol, "side": p["side"], "mode": "paper" if paper else "live", "is_paper": paper,
             "entry_price": entry, "mark_price": mark, "stop_loss": p["stop_loss"], "take_profit": p["take_profit"],
@@ -191,8 +197,9 @@ def open_positions_with_pnl():
             "notional": units * mark if units is not None and mark is not None else None,
             "entry_value": units * entry if units is not None and entry else None,
             "leverage": leverage, "leverage_assumed": p.get("leverage") is None,
-            # Capital invested = margin locked: entry value / leverage.
-            "margin": margin,
+            # Capital invested = margin locked (live: Delta's figure; otherwise entry value / leverage).
+            "margin": margin, "margin_src": "delta" if from_delta else "estimate",
+            "margin_at": p.get("margin_at") if from_delta else None,
             "roe_pct": pnl / margin * 100 if pnl is not None and margin else None,
             "pnl": pnl,
             "pnl_pct": (mark - entry) / entry * 100 * direction if mark is not None and entry else None,

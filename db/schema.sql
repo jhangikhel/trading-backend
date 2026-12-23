@@ -106,6 +106,9 @@ CREATE TABLE IF NOT EXISTS dp_trades (
 	strategy VARCHAR(16), 
 	entry_minute INTEGER, 
 	capital_usd FLOAT(53), 
+	margin_usd FLOAT(53), 
+	margin_src VARCHAR(8), 
+	margin_at DATETIME(6), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -142,6 +145,9 @@ CREATE TABLE IF NOT EXISTS gc_trades (
 	opened_at DATETIME(6) NOT NULL, 
 	closed_at DATETIME(6), 
 	capital_usd FLOAT(53), 
+	margin_usd FLOAT(53), 
+	margin_src VARCHAR(8), 
+	margin_at DATETIME(6), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -178,6 +184,9 @@ CREATE TABLE IF NOT EXISTS ic_trades (
 	opened_at DATETIME(6) NOT NULL, 
 	closed_at DATETIME(6), 
 	capital_usd FLOAT(53), 
+	margin_usd FLOAT(53), 
+	margin_src VARCHAR(8), 
+	margin_at DATETIME(6), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -363,6 +372,9 @@ CREATE TABLE IF NOT EXISTS option_positions (
 	closed_at DATETIME(6), 
 	source VARCHAR(20) NOT NULL DEFAULT 'manual', 
 	note VARCHAR(200), 
+	margin_usd FLOAT(53), 
+	margin_src VARCHAR(8), 
+	margin_at DATETIME(6), 
 	PRIMARY KEY (id), 
 	CONSTRAINT ck_option_positions_type CHECK (option_type IN ('call', 'put')), 
 	CONSTRAINT ck_option_positions_side CHECK (side IN ('long', 'short')), 
@@ -450,6 +462,8 @@ CREATE TABLE IF NOT EXISTS positions (
 	leverage FLOAT(53), 
 	lock_trigger_r FLOAT(53), 
 	lock_r FLOAT(53), 
+	margin_usd FLOAT(53), 
+	margin_at DATETIME(6), 
 	PRIMARY KEY (symbol)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -557,6 +571,8 @@ CREATE TABLE IF NOT EXISTS trades (
 	is_paper BOOL NOT NULL, 
 	strategy VARCHAR(20), 
 	fees FLOAT(53), 
+	margin_usd FLOAT(53), 
+	margin_src VARCHAR(8), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

@@ -768,8 +768,8 @@ def recover_interrupted():
 # ---------------------------------------------------------------- views
 def _trade_view(r):
     d = dict(r._mapping)
-    for k in ("expiry", "opened_at", "closed_at"):
-        d[k] = db.iso(d[k])
+    for k in ("expiry", "opened_at", "closed_at", "margin_at"):
+        d[k] = db.iso(d.get(k))
     return d
 
 

@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_
 
 import app_logger
+import delta_margin
 import iron_condor_bt as icbt
 import iron_condor_paper as ic
 from listing import Col, GridParams, grid_params, query_table, time_range_bar
@@ -121,6 +122,7 @@ def build_router(sec, prefix, tag, history_from, coin_example):
         "credit": Col(T.c.credit, "number"),
         "max_profit_usd": Col(T.c.max_profit_usd, "number"),
         "max_loss_usd": Col(T.c.max_loss_usd, "number"),
+        "margin_usd": Col(T.c.margin_usd, "number"),
         "fees_usd": Col(T.c.fees_usd, "number"),
         "pnl_usd": Col(T.c.pnl_usd, "number"),
         "adjustments": Col(T.c.adjustments, "number"),
@@ -182,9 +184,11 @@ def build_router(sec, prefix, tag, history_from, coin_example):
             conds.append(T.c.status.in_(_csv(statuses)))
         bar = {"underlying": lambda v: T.c.underlying == v, "status": lambda v: T.c.status == v,
                "structure": lambda v: T.c.structure == v, **time_range_bar(T.c.opened_at)}
-        return query_table(T, p, columns, search=("underlying", "status", "note", "trade_day"), bar=bar,
-                           default_sort="id", base_where=and_(*conds) if conds else None, row=_page_row,
-                           sums=("pnl_usd", "fees_usd", "max_profit_usd"))
+        out = query_table(T, p, columns, search=("underlying", "status", "note", "trade_day"), bar=bar,
+                          default_sort="id", base_where=and_(*conds) if conds else None, row=_page_row,
+                          sums=("pnl_usd", "fees_usd", "max_profit_usd"))
+        delta_margin.fill_trades(T, out["items"])   # Capital used of trades opened before it was recorded
+        return out
 
     @router.get("/trades/breakdown", summary=f"{sec.title} paper trades: summary, by month, by coin, by entry time")
     def trades_breakdown(coins: Optional[str] = Query(None, description=f"comma list, e.g. {coin_example}"),

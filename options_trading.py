@@ -47,6 +47,7 @@ from sqlalchemy import select
 import app_logger
 import credential_store as cs
 import db
+import delta_margin
 import options_market as om
 import risk_manager as rm
 import trade_rules
@@ -85,8 +86,8 @@ def estimate_fee(p, price, contracts, spot):
 
 def _pos_view(r):
     d = dict(r._mapping)
-    for k in ("expiry", "opened_at", "closed_at"):
-        d[k] = db.iso(d[k])
+    for k in ("expiry", "opened_at", "closed_at", "margin_at"):
+        d[k] = db.iso(d.get(k))
     return d
 
 
@@ -229,7 +230,7 @@ def place_order(symbol, action, contracts, order_type="market", limit_price=None
                 app_logger.log_warning("options", msg)
                 return {"position": _pos_view(pos) if pos else None, "fill": None, "message": msg}
 
-        result = _record_fill(mode, p, action, filled, fill_price, fee, order_json, source, note)
+        result = _record_fill(mode, p, action, filled, fill_price, fee, order_json, source, note, spot=spot)
     text = (f"{mode.upper()} {action.upper()} {filled}x {symbol} @ {fill_price:g}"
             f"{'' if filled == contracts else f' (of {contracts} requested)'} fee {fee:.4f}")
     rm.log_decision(p["underlying"], f"OPTION_{action.upper()}", text,
@@ -238,10 +239,13 @@ def place_order(symbol, action, contracts, order_type="market", limit_price=None
     return {**result, "message": text}
 
 
-def _record_fill(mode, p, action, contracts, price, fee, order_json, source, note):
-    """Applies a fill to the position (one transaction) and books P&L."""
+def _record_fill(mode, p, action, contracts, price, fee, order_json, source, note, spot=None):
+    """Applies a fill to the position (one transaction) and books P&L. Capital used: an open / add
+    stores the margin estimated from Delta's rates (delta_margin.py; a live one is replaced by
+    Delta's own figure within a minute), a reduce scales it down, a close keeps it."""
     now = db.now_utc()
     cv = p["contract_value"]
+    grew = False
     with db.begin() as conn:
         pos = _open_position(conn, mode, p["symbol"], lock=True)
         realized = 0.0
@@ -252,6 +256,7 @@ def _record_fill(mode, p, action, contracts, price, fee, order_json, source, not
                 expiry=_expiry_dt(p), side="long" if action == "buy" else "short", contracts=contracts,
                 contract_value=cv, entry_price=price, realized_pnl=0, fees=fee, opened_at=now,
                 source=source, note=(note or "")[:200] or None)).inserted_primary_key[0]
+            grew = True
         else:
             pos_id = pos.id
             same = (pos.side == "long") == (action == "buy")
@@ -260,6 +265,7 @@ def _record_fill(mode, p, action, contracts, price, fee, order_json, source, not
                 avg = (pos.entry_price * pos.contracts + price * contracts) / n
                 conn.execute(option_positions.update().where(option_positions.c.id == pos.id).values(
                     contracts=n, entry_price=avg, fees=pos.fees + fee))
+                grew = True
             else:
                 direction = 1 if pos.side == "long" else -1
                 realized = (price - pos.entry_price) * contracts * cv * direction
@@ -268,14 +274,46 @@ def _record_fill(mode, p, action, contracts, price, fee, order_json, source, not
                           "fees": pos.fees + fee, "exit_price": price}
                 if left == 0:
                     values.update(status="closed", closed_at=now)
+                elif pos.margin_usd is not None and pos.contracts:
+                    values["margin_usd"] = round(pos.margin_usd * left / pos.contracts, 4)
                 conn.execute(option_positions.update().where(option_positions.c.id == pos.id).values(**values))
         fill_id = conn.execute(option_fills.insert().values(
             position_id=pos_id, ts=now, action=action, contracts=contracts, price=price,
             realized_pnl=realized, fee=fee, mode=mode, order_json=order_json)).inserted_primary_key[0]
         row = conn.execute(select(option_positions).where(option_positions.c.id == pos_id)).first()
     _book_pnl(realized - fee)
-    return {"position": _pos_view(row), "fill": {"id": fill_id, "action": action, "contracts": contracts,
+    view = _pos_view(row)
+    if grew:
+        if spot is not None and delta_margin.cached(row.product_symbol):
+            view.update(_store_margin(row.id, spot))
+        else:   # Delta must be asked: not while the order lock is held (the next leg waits)
+            threading.Thread(target=_store_margin, args=(row.id, spot), daemon=True).start()
+    return {"position": view, "fill": {"id": fill_id, "action": action, "contracts": contracts,
                                                   "price": price, "fee": fee, "realized_pnl": realized}}
+
+
+def _store_margin(position_id, spot):
+    """Capital used of an option position just opened / added to: estimated from Delta's rates at
+    the coin price `spot` (read now when not given). {} when it can't be worked out."""
+    try:
+        with db.begin() as conn:
+            row = conn.execute(select(option_positions).where(option_positions.c.id == position_id)).first()
+        if row is None or row.status != "open":
+            return {}
+        if spot is None:
+            spot = om.quote(row.product_symbol).get("spot")
+        m = delta_margin.option_estimate(row.product_symbol, row.side, row.contracts, row.entry_price, spot)
+        if m is None:
+            return {}
+        now = db.now_utc()
+        with db.begin() as conn:
+            conn.execute(option_positions.update().where(option_positions.c.id == row.id).values(
+                margin_usd=round(m, 4), margin_src="estimate", margin_at=now))
+        return {"margin_usd": round(m, 4), "margin_src": "estimate", "margin_at": db.iso(now)}
+    except Exception as e:
+        app_logger.log_warning("options", f"Capital used of option position #{position_id}: "
+                                          f"couldn't estimate the margin: {e}")
+        return {}
 
 
 def _book_pnl(amount):
@@ -338,6 +376,7 @@ def positions(include_closed=50):
                  unrealized_pnl=((mark - r.entry_price) * scale * direction) if mark is not None else None,
                  close_now_pnl=((exit_quote - r.entry_price) * scale * direction) if exit_quote else None)
         items.append(v)
+    delta_margin.fill_option_positions(items)   # open positions from before Capital used was recorded
     summary = {
         "open_count": len(items),
         "unrealized_pnl": round(sum(i["unrealized_pnl"] or 0 for i in items), 6),

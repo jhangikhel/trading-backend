@@ -164,6 +164,7 @@ def _begin():
 def _position_dict(row):
     d = dict(row._mapping)
     d["opened_at"] = db.iso(d["opened_at"])
+    d["margin_at"] = db.iso(d.get("margin_at"))
     d["order_ids"] = db.dumps(d["order_ids"]) if d["order_ids"] is not None else None
     # Three-target view: all targets, which are done, the next one, and the
     # stop (stop_loss = current/trailing, initial_stop_loss = original).
@@ -379,6 +380,19 @@ def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order
             lock_trigger_r=(profit_lock or {}).get("trigger_r"), lock_r=(profit_lock or {}).get("lock_r")))
 
 
+def _part_margin(pos, paper, contract_value, leverage_now):
+    """Capital used, booked on each closing part: the position's margin before this part closed -
+    a live one Delta's last read (delta_margin.py), otherwise entry value / leverage (Delta's
+    isolated margin; the leverage stored at entry, older positions the current setting)."""
+    if not paper and pos.margin_usd is not None:
+        return {"margin_usd": pos.margin_usd, "margin_src": "delta"}
+    lev = pos.leverage or leverage_now
+    units = pos.size if paper else pos.size * contract_value
+    if not lev or not pos.entry_price:
+        return {}
+    return {"margin_usd": round(abs(units) * pos.entry_price / lev, 4), "margin_src": "estimate"}
+
+
 def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expected_targets_hit,
                   new_stop_loss=None, order_ids=None):
     """Closes `close_size` of an open position at `exit_price` (one transaction):
@@ -390,6 +404,7 @@ def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expecte
     scheduler and the price monitor can never double-book an exit. Closing
     the whole remaining size deletes the position."""
     contract_value = contracts.contract_value(symbol)
+    leverage_now = get_leverage()
     with _begin() as conn:
         pos = conn.execute(select(positions).where(positions.c.symbol == symbol).with_for_update()).first()
         if not pos or (pos.targets_hit or 0) != expected_targets_hit:
@@ -406,7 +421,7 @@ def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expecte
             symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
             take_profit=exit_price, size=close_size, exit_price=exit_price, exit_reason=exit_reason,
             pnl=pnl, fees=fees, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper,
-            strategy=pos.strategy))
+            strategy=pos.strategy, **_part_margin(pos, paper, contract_value, leverage_now)))
         remaining = pos.size - close_size
         if remaining <= max(1e-12, abs(pos.size) * 1e-9):
             conn.execute(positions.delete().where(positions.c.symbol == symbol))
@@ -442,6 +457,7 @@ def close_position(symbol, exit_price, exit_reason, is_paper):
     # network (cached afterwards, with built-in fallbacks) and must not run
     # while the position row is locked.
     contract_value = contracts.contract_value(symbol)
+    leverage_now = get_leverage()
     with _begin() as conn:
         pos = conn.execute(select(positions).where(positions.c.symbol == symbol).with_for_update()).first()
         if not pos:
@@ -455,7 +471,7 @@ def close_position(symbol, exit_price, exit_reason, is_paper):
             symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
             take_profit=pos.take_profit, size=pos.size, exit_price=exit_price, exit_reason=exit_reason,
             pnl=pnl, fees=fees, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper,
-            strategy=pos.strategy))
+            strategy=pos.strategy, **_part_margin(pos, paper, contract_value, leverage_now)))
         conn.execute(positions.delete().where(positions.c.symbol == symbol))
         conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
                      .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))

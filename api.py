@@ -29,6 +29,7 @@ import breakout_api
 import portfolio_api
 import combo_api
 import daily_premium
+import delta_margin
 import daily_premium_api
 import gold_condor_api
 import gold_condor_paper
@@ -401,6 +402,9 @@ def _resume_trading_scheduler():
     if liq_guard.monitor_pass not in price_triggers.EXTRA_PASSES:
         price_triggers.EXTRA_PASSES.append(liq_guard.monitor_pass)
     price_triggers.ensure_monitor_running()
+    # Capital used of Daily premium / condor trades from before it was recorded (delta_margin.py),
+    # worked out in the background from Delta's margin rates.
+    delta_margin.start_backfill()
 
 
 @app.get("/", include_in_schema=False)

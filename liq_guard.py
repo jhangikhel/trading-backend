@@ -746,10 +746,27 @@ def monitor_pass(prices_for):
     _live_pass(prices_for, s)
 
 
+def _margin_due():
+    try:
+        import delta_margin   # local: it is only needed here
+        return delta_margin.live_due()
+    except Exception:
+        return False
+
+
+def _refresh_margin(on_delta, live_futs):
+    """Capital used: Delta's margin of the live positions, stored once a minute (delta_margin.py)."""
+    try:
+        import delta_margin
+        delta_margin.refresh_live(on_delta, live_futs)
+    except Exception as e:
+        app_logger.log_warning("liq_guard", f"Could not store Delta's margin: {e}")
+
+
 def _live_pass(prices_for, s):
     live_futs = [p for p in rm.get_all_open_positions() if not exit_manager._paper(p)]
     live_opts = _live_short_options()
-    if not (live_futs or live_opts or rm.any_live()):
+    if not (live_futs or live_opts or rm.any_live() or _margin_due()):
         return
     broker = _broker()
     if broker is None:
@@ -769,6 +786,7 @@ def _live_pass(prices_for, s):
             _alerts["positions-error"] = time.time()
             app_logger.log_warning("liq_guard", f"Could not read positions from Delta: {e}")
         return
+    _refresh_margin(on_delta, live_futs)
     prices = prices_for([p["symbol"] for p in live_futs]) if live_futs else {}
     known = set()
     for pos in live_futs:

@@ -29,6 +29,7 @@ import daily_premium_bt as bt
 import daily_premium_overnight as ov
 import daily_premium_pdf
 import daily_premium_trend21 as t21
+import delta_margin
 import db
 import risk_manager as rm
 from db import dp_trades, option_positions
@@ -199,6 +200,7 @@ TRADE_COLUMNS = {
     "credit": Col(T.c.credit, "number"),
     "max_profit_usd": Col(T.c.max_profit_usd, "number"),
     "max_loss_usd": Col(T.c.max_loss_usd, "number"),
+    "margin_usd": Col(T.c.margin_usd, "number"),
     "fees_usd": Col(T.c.fees_usd, "number"),
     "pnl_usd": Col(T.c.pnl_usd, "number"),
     "opened_at": Col(T.c.opened_at, "time"),
@@ -346,6 +348,7 @@ def trades_page(p: GridParams = Depends(grid_params),
                       default_sort="id", base_where=base, row=_page_row, sums=("pnl_usd", "fees_usd", "max_profit_usd"))
     _add_exits(out["items"])
     _add_capital(out["items"])
+    delta_margin.fill_trades(T, out["items"])   # Capital used of trades opened before it was recorded
     return out
 
 

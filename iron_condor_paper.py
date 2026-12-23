@@ -461,8 +461,8 @@ _data_lock = threading.Lock()      # the pause and the IV history read the same 
 
 def trade_view(r):
     d = dict(r._mapping)
-    for k in ("expiry", "opened_at", "closed_at"):
-        d[k] = db.iso(d[k])
+    for k in ("expiry", "opened_at", "closed_at", "margin_at"):
+        d[k] = db.iso(d.get(k))
     return d
 
 
@@ -1031,6 +1031,8 @@ class CondorSection:
                      adjust_at=_adjust_levels({**s, "structure": r.structure or "ic"}, r.legs, r.expected_move)
                      if r.adjustments == 0 else None)
             opens.append(d)
+        import delta_margin   # Capital used of trades opened before it was recorded
+        delta_margin.fill_trades(T, opens)
         nxt = self.next_entry(s)
         return {"settings": s, "defaults": self.defaults, "mode": "paper", "coins": list(self.coins),
                 "expiry_hour_utc": self.expiry_hour, "entry_hours_utc": list(self.entry_hours),
