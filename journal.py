@@ -667,7 +667,8 @@ def _ai_answer(prompt, schema, provider, model):
         d["score"] = max(0, min(10, int(d.get("score") or 0)))
     except (TypeError, ValueError):
         d["score"] = None
-    return {**d, "provider": provider, "model": used, "at": db.now_utc().isoformat()}
+    return {**d, "provider": provider, "provider_name": tc.provider_name(provider), "model": used,
+            "at": db.now_utc().isoformat()}
 
 
 def analyse_day(user_id, section, day, provider=None, model=None):

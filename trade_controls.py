@@ -5,7 +5,8 @@ Trade controls for Daily Premium (dp_trades), Iron Condor (ic_trades) and Gold c
     stays open with the other legs; its P&L counts what was closed plus what is still open.
   - Levels on the coin price (perp mark): stop-loss / target above or below, and a trailing stop that follows
     the price by a $ distance. Checked every few seconds; the whole trade is closed when one is hit.
-  - AI suggestion of those levels from the candles of a timeframe (Claude or OpenAI, picked on the AI page).
+  - AI suggestion of those levels from the candles of a timeframe (Claude, OpenAI or a custom OpenAI-compatible
+    API set up from a pasted curl command, picked on the AI page).
     The AI only suggests: the levels are used once the user applies them.
   - One e-mail per trade the first time its open loss reaches the threshold (Gmail SMTP, app password).
 
@@ -13,12 +14,15 @@ Secrets (AI keys, the Gmail app password) are Fernet-encrypted with the credenti
 returned: the API shows them masked (first 4 + last 4 characters).
 """
 import json
+import re
+import shlex
 import smtplib
 import threading
 import time
 import traceback
 from datetime import datetime, timezone
 from email.message import EmailMessage
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from sqlalchemy import insert, select, update
@@ -48,8 +52,8 @@ RULES_SECONDS = 5                            # how often the levels are checked
 LOSS_SECONDS = 30                            # how often the open loss is checked for the e-mail
 EMAIL_RETRY_SECONDS = 600                    # after a failed e-mail, try that trade again this much later
 
-PROVIDERS = ("anthropic", "openai")
-DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "openai": ""}
+PROVIDERS = ("anthropic", "openai", "custom")
+DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "openai": "", "custom": ""}
 # Every Claude model the API serves, newest first in each family. The picker always shows all of them (a model
 # the key may not use answers the test with an error); models the account lists that are not here are added.
 # Mythos models are open to verified organizations only; claude-opus-4-5 retires on 2027-01-22.
@@ -106,18 +110,33 @@ def _mask(secret):
 def ai_settings(with_keys=False):
     v, sec = _load_setting("ai")
     models = {**DEFAULT_MODELS, **(v.get("models") or {})}
+    cfg = v.get("custom")
     out = {"provider": v.get("provider") if v.get("provider") in PROVIDERS else "anthropic", "models": models,
-           "keys": {p: _mask(sec.get(p)) for p in PROVIDERS}}
+           "keys": {p: _mask(sec.get(p)) for p in PROVIDERS},
+           # The custom provider read from the pasted curl (its extra header values stay with the secrets).
+           "custom": {**cfg, "headers": sorted((sec.get("custom_headers") or {}).keys())} if cfg else None}
     if with_keys:
         out["_secrets"] = sec
     return out
 
 
-def save_ai_settings(provider=None, models=None, keys=None, clear=None):
+def save_ai_settings(provider=None, models=None, keys=None, clear=None, curl=None):
     v, sec = _load_setting("ai")
+    if (curl or "").strip():
+        # A new curl replaces the custom provider: endpoint, headers, extra body fields; its model and a key
+        # written in it are taken too, unless a key is typed in the key box of the same request.
+        cfg, ckey = parse_curl(curl)
+        sec["custom_headers"] = cfg.pop("headers")
+        v["custom"] = cfg
+        if ckey and not ((keys or {}).get("custom") or "").strip():
+            sec["custom"] = ckey
+        if cfg["model"]:
+            models = {**(models or {}), "custom": cfg["model"]}
     if provider is not None:
         if provider not in PROVIDERS:
             raise ControlError(f"provider must be one of {list(PROVIDERS)}")
+        if provider == "custom" and not v.get("custom"):
+            raise ControlError("Paste the custom provider's curl command first.")
         v["provider"] = provider
     if models:
         cur = {**DEFAULT_MODELS, **(v.get("models") or {})}
@@ -131,7 +150,7 @@ def save_ai_settings(provider=None, models=None, keys=None, clear=None):
             raise ControlError(f"Unknown provider '{p}'")
         k = (k or "").strip()
         if k:
-            if len(k) < 20 or any(c.isspace() for c in k):
+            if len(k) < (8 if p == "custom" else 20) or any(c.isspace() for c in k):
                 raise ControlError(f"That does not look like a {p} API key.")
             sec[p] = k
     for p in clear or []:
@@ -170,6 +189,8 @@ def list_models(provider):
             # The full list still shows, so a model can be picked and tested; the error says why the account list failed.
             return {"models": ANTHROPIC_MODELS, "live": False, "account": [], "error": _anthropic_error(e)}
         return {"models": ANTHROPIC_MODELS + [m for m in ids if m not in ANTHROPIC_MODELS], "live": True, "account": ids}
+    if provider == "custom":
+        return _custom_models(key)
     if not key:
         return {"models": [], "live": False}
     r = requests.get("https://api.openai.com/v1/models", headers={"Authorization": f"Bearer {key}"}, timeout=30)
@@ -180,6 +201,193 @@ def list_models(provider):
                   and not any(x in m["id"] for x in ("audio", "realtime", "transcribe", "tts", "image", "search"))),
                  reverse=True)
     return {"models": ids, "live": True}
+
+
+# ---------------------------------------------------------------- custom provider (pasted curl)
+# Any OpenAI-compatible chat-completions API (FreeModel, OpenRouter, Groq, a self-hosted server...): the admin
+# pastes the curl the provider documents and the endpoint, model, auth header and extra headers are read from it.
+# A key written in the curl is taken out and stored encrypted with the other keys; a placeholder such as
+# $FREEMODEL_API_KEY means the key comes from the key box.
+_CURL_VALUE_FLAGS = {
+    "-H", "--header", "-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--json", "-X", "--request",
+    "--url", "-u", "--user", "-o", "--output", "-m", "--max-time", "--connect-timeout", "-A", "--user-agent",
+    "-e", "--referer", "-x", "--proxy", "-b", "--cookie", "-w", "--write-out", "--retry",
+}
+_CURL_BODY_FLAGS = {"-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--json"}
+_AUTH_HEADERS = {"authorization", "x-api-key", "api-key"}
+_SKIP_HEADERS = {"content-type", "accept", "content-length", "host", "user-agent"}
+# Body fields of the pasted curl that each call sets itself; other plain values (temperature, max_tokens...) are kept.
+_SKIP_BODY = {"model", "messages", "stream", "stream_options", "response_format", "tools", "tool_choice", "n"}
+_BLOCKED_HOSTS = {"169.254.169.254", "metadata.google.internal", "metadata"}   # cloud instance metadata
+
+
+def _placeholder(v):
+    """True for '$FREEMODEL_API_KEY', '<your key>', 'YOUR_API_KEY', 'sk-...': not a real value."""
+    v = v.strip()
+    return (not v or v[0] in "$%<{[" or v.endswith((">", "}")) or "..." in v or "…" in v
+            or re.search(r"api[_-]?key|your[_ -]|^x+$|^\*+$", v, re.I) is not None)
+
+
+def parse_curl(text):
+    """(config, key or None) from a pasted curl command. Config: url (the chat-completions endpoint), host,
+    model, auth_header, auth_prefix, headers (extra headers), body (extra body fields)."""
+    text = (text or "").strip()
+    if not text:
+        raise ControlError("Paste the curl command.")
+    if len(text) > 20000:
+        raise ControlError("That curl command is too long.")
+    text = re.sub(r"[\\`^]\r?\n", " ", text)        # line continuations: bash \, PowerShell `, cmd ^
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError as e:
+        raise ControlError(f"Could not read the curl command ({e}) - check its quotes.")
+    if not tokens or tokens[0].lower() not in ("curl", "curl.exe"):
+        raise ControlError("That is not a curl command: it should start with curl.")
+    url, headers, body, i = None, [], None, 1
+    while i < len(tokens):
+        t, val = tokens[i], None
+        if t.startswith("--") and "=" in t:          # --header=..., --data=...
+            t, val = t.split("=", 1)
+        if t in _CURL_VALUE_FLAGS:
+            if val is None:
+                i += 1
+                if i >= len(tokens):
+                    raise ControlError(f"{t} has no value in the curl command.")
+                val = tokens[i]
+            if t in ("-H", "--header"):
+                headers.append(val)
+            elif t in _CURL_BODY_FLAGS:
+                body = val
+            elif t == "--url":
+                url = val
+        elif not t.startswith("-") and url is None:
+            url = t
+        i += 1
+
+    if not url:
+        raise ControlError("No URL found in the curl command.")
+    p = urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise ControlError("The curl URL must start with https:// (or http://).")
+    if p.username or p.password or p.hostname.lower() in _BLOCKED_HOSTS:
+        raise ControlError("That URL cannot be used.")
+    path = p.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        if path and not re.search(r"/(v\d+[a-z]*|openai|api)$", path):
+            raise ControlError("This works with OpenAI-compatible APIs: paste the provider's chat-completions curl "
+                               "(its URL ends in /chat/completions).")
+        path += "/chat/completions"
+
+    auth, key, extra = None, None, {}
+    for h in headers:
+        name, _, v = h.partition(":")
+        name, v, low = name.strip(), v.strip(), name.strip().lower()
+        if not name or low in _SKIP_HEADERS:
+            continue
+        if low in _AUTH_HEADERS:
+            prefix = ""
+            if low == "authorization" and " " in v:
+                scheme, v = v.split(None, 1)
+                prefix = scheme + " "
+            auth = {"header": name, "prefix": prefix}
+            if not _placeholder(v):
+                key = v
+        elif not _placeholder(v):
+            extra[name] = v[:500]
+    if len(extra) > 10:
+        raise ControlError("The curl command has too many headers.")
+    auth = auth or {"header": "Authorization", "prefix": "Bearer "}
+
+    model, extra_body = "", {}
+    if body:
+        if body.startswith("@"):
+            raise ControlError("This curl reads its body from a file (-d @file): paste one with the JSON written out.")
+        try:
+            b = json.loads(body)
+        except ValueError:
+            raise ControlError("The curl's JSON body (-d) cannot be read - check its quotes.")
+        if not isinstance(b, dict):
+            raise ControlError("The curl's JSON body (-d) should be an object {...}.")
+        model = str(b.get("model") or "").strip()[:80]
+        extra_body = {k: v for k, v in b.items()
+                      if k not in _SKIP_BODY and isinstance(v, (int, float, str, bool))}
+    cfg = {"url": urlunsplit((p.scheme, p.netloc, path, p.query, "")), "host": p.hostname, "model": model,
+           "auth_header": auth["header"], "auth_prefix": auth["prefix"], "headers": extra, "body": extra_body}
+    return cfg, key
+
+
+def curl_preview(curl):
+    """What saving this curl would set up (nothing saved): endpoint, model, header names, key found or not."""
+    cfg, key = parse_curl(curl)
+    return {**cfg, "headers": sorted(cfg["headers"]), "key_in_curl": bool(key),
+            "key_preview": cs._preview(key) if key else None}
+
+
+def _custom_config():
+    """The saved custom provider, with its extra headers."""
+    v, sec = _load_setting("ai")
+    cfg = v.get("custom")
+    if not cfg:
+        raise ControlError("No custom provider yet: paste its curl command on the AI settings page.")
+    return {**cfg, "headers": sec.get("custom_headers") or {}}
+
+
+def _custom_headers(cfg, key):
+    h = dict(cfg.get("headers") or {})
+    if key:
+        h[cfg["auth_header"]] = cfg["auth_prefix"] + key
+    return h
+
+
+def _custom_error(r, host):
+    try:
+        e = r.json().get("error")
+        msg = e.get("message") if isinstance(e, dict) else e
+    except Exception:
+        msg = r.text
+    msg = " ".join(str(msg or "").split())[:300]
+    if r.status_code == 401:
+        return f"{host} rejected the API key{': ' + msg if msg else ''}"
+    if r.status_code == 404:
+        return f"{host}: {msg or 'not found - check the URL and the model id'}"
+    if r.status_code == 429:
+        return f"{host} rate limit or quota reached{': ' + msg if msg else ''}"
+    return f"{host} API error {r.status_code}{': ' + msg if msg else ''}"
+
+
+def _custom_models(key):
+    """Chat models from the provider's /models list (next to /chat/completions), in its own order."""
+    v, sec = _load_setting("ai")
+    cfg = v.get("custom")
+    if not cfg:
+        return {"models": [], "live": False}
+    cfg = {**cfg, "headers": sec.get("custom_headers") or {}}
+    url = cfg["url"].rsplit("/chat/completions", 1)[0] + "/models"
+    try:
+        r = requests.get(url, headers=_custom_headers(cfg, key), timeout=30)
+        if r.status_code != 200:
+            return {"models": [], "live": False, "error": _custom_error(r, cfg["host"])}
+        data = r.json().get("data") or []
+    except (requests.RequestException, ValueError, AttributeError) as e:
+        return {"models": [], "live": False, "error": f"Could not read the model list of {cfg['host']}: {e}"}
+    ids, names = [], {}
+    for m in data:
+        mid = isinstance(m, dict) and m.get("id")
+        if not mid or "embedding" in mid or str(m.get("type") or "chat").lower() in (
+                "embedding", "embeddings", "image", "audio", "tts", "moderation", "rerank"):
+            continue
+        ids.append(mid)
+        nm = m.get("display_name") or m.get("name")
+        if nm and nm != mid:
+            names[mid] = nm
+    return {"models": ids, "names": names, "live": True}
+
+
+def provider_name(provider):
+    """'Claude', 'OpenAI' or the custom provider's host (freemodel.in...) - shown next to AI answers."""
+    if provider == "custom":
+        return (_load_setting("ai")[0].get("custom") or {}).get("host") or "Custom AI"
+    return {"anthropic": "Claude", "openai": "OpenAI"}.get(provider, provider)
 
 
 # ---------------------------------------------------------------- AI calls
@@ -256,20 +464,76 @@ def _ask_openai(key, model, system, prompt, schema=None):
     return msg.get("content") or "", d.get("model") or model
 
 
-def ask(provider, key, model, system, prompt, schema=None):
+def _ask_custom(cfg, key, model, system, prompt, schema=None):
+    """An OpenAI-compatible chat-completions call. With a schema, tries strict JSON schema output, then JSON
+    mode, then plain text with the schema in the instructions: providers and models support different ones,
+    and a 400 / 422 moves on to the next."""
+    host = cfg["host"]
+    modes = ["json_schema", "json_object", "text"] if schema else ["text"]
+    for i, mode in enumerate(modes):
+        sys_text = system
+        if schema and mode != "json_schema":
+            sys_text += ("\n\nAnswer with a single JSON object and nothing else (no code fences), matching this "
+                         f"JSON schema:\n{json.dumps(schema)}")
+        body = {**(cfg.get("body") or {}), "model": model,
+                "messages": [{"role": "system", "content": sys_text}, {"role": "user", "content": prompt}]}
+        if mode == "json_schema":
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": schema}}
+        elif mode == "json_object":
+            body["response_format"] = {"type": "json_object"}
+        try:
+            r = requests.post(cfg["url"], json=body, headers=_custom_headers(cfg, key), timeout=180)
+        except requests.RequestException as e:
+            raise ControlError(f"Could not reach {host}: {e}")
+        if r.status_code in (400, 422) and i < len(modes) - 1:
+            continue
+        if r.status_code != 200:
+            raise ControlError(_custom_error(r, host))
+        break
+    try:
+        d = r.json()
+        ch = (d.get("choices") or [None])[0]
+    except (ValueError, AttributeError):
+        raise ControlError(f"{host} did not answer with JSON: {' '.join(r.text.split())[:200]}")
+    if not isinstance(ch, dict):
+        err = d.get("error")
+        raise ControlError(f"{host} sent no answer{': ' + str(err.get('message') if isinstance(err, dict) else err) if err else ''}")
+    msg = ch.get("message") or {}
+    if msg.get("refusal"):
+        raise ControlError(f"{host} declined: {msg['refusal']}")
+    content = msg.get("content") or ""
+    if isinstance(content, list):                    # content parts
+        content = "".join(c.get("text", "") for c in content if isinstance(c, dict))
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()   # reasoning models' thinking
+    if not content and ch.get("finish_reason") == "length":
+        raise ControlError(f"The answer from {host} was cut off (max tokens).")
+    return content, d.get("model") or model
+
+
+def ask(provider, key, model, system, prompt, schema=None, custom=None):
+    """(text, model used). custom: the custom provider's config, else the saved one."""
     if provider == "anthropic":
         return _ask_anthropic(key, model, system, prompt, schema)
+    if provider == "custom":
+        return _ask_custom(custom or _custom_config(), key, model, system, prompt, schema)
     return _ask_openai(key, model, system, prompt, schema)
 
 
-def test_ai(provider=None, model=None, key=None):
-    """Short test message. With key, tests that key (not saved) instead of the saved one."""
+def test_ai(provider=None, model=None, key=None, curl=None):
+    """Short test message. With key, tests that key (not saved) instead of the saved one; with curl, tests the
+    custom provider that curl sets up (not saved), with the key given, else one written in the curl, else the
+    saved custom key."""
+    cfg = None
+    if (curl or "").strip():
+        cfg, ckey = parse_curl(curl)
+        provider, key = "custom", (key or "").strip() or ckey
+        model = (model or "").strip() or cfg["model"]
     provider, key, model = _key_and_model(provider, model, key)
     t0 = time.time()
     text, used = ask(provider, key, model, "You are a connection test. Answer in one short sentence.",
-                     "Reply with the word OK and the name of your model.")
-    return {"ok": True, "provider": provider, "model": used, "reply": text.strip()[:300],
-            "seconds": round(time.time() - t0, 2)}
+                     "Reply with the word OK and the name of your model.", custom=cfg)
+    return {"ok": True, "provider": provider, "provider_name": cfg["host"] if cfg else provider_name(provider),
+            "model": used, "reply": text.strip()[:300], "seconds": round(time.time() - t0, 2)}
 
 
 _NUM = {"type": ["number", "null"]}
@@ -359,7 +623,8 @@ def levels_prompt(kind, tid, timeframe, provider=None, model=None):
     spot, atr, prompt = _levels_prompt(kind, tid, timeframe)
     s = ai_settings()
     provider = provider or s["provider"]
-    return {"provider": provider, "model": (model or s["models"].get(provider) or "").strip(), "timeframe": timeframe,
+    return {"provider": provider, "provider_name": provider_name(provider),
+            "model": (model or s["models"].get(provider) or "").strip(), "timeframe": timeframe,
             "spot": spot, "atr": atr, "system": AI_SYSTEM, "prompt": prompt, "schema": LEVELS_SCHEMA,
             "key_set": bool(s["keys"].get(provider, {}).get("set"))}
 
@@ -384,7 +649,7 @@ def suggest_levels(kind, tid, timeframe, provider=None, model=None):
             dropped.append(k)
     if d.get("trail_dir") in ("above", "below") and d.get("trail_usd") and float(d["trail_usd"]) > 0:
         levels["trail_usd"], levels["trail_dir"] = round(float(d["trail_usd"]), 2), d["trail_dir"]
-    out = {"provider": provider, "model": used, "timeframe": timeframe, "spot": spot, "atr": atr, "levels": levels,
+    out = {"provider": provider, "provider_name": provider_name(provider), "model": used, "timeframe": timeframe, "spot": spot, "atr": atr, "levels": levels,
            "reason": (d.get("reason") or "").strip(), "dropped": dropped, "at": _now().isoformat()}
     _upsert(kind, tid, ai=out)
     return out

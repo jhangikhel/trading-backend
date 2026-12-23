@@ -23,7 +23,7 @@ import trade_controls as tc
 
 router = APIRouter(prefix="/journal", tags=["journal"])
 Section = Literal["dp", "ic", "gc", "zones", "all"]
-Provider = Optional[Literal["anthropic", "openai"]]
+Provider = Optional[Literal["anthropic", "openai", "custom"]]
 
 
 def _user(request: Request):

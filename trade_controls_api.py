@@ -13,7 +13,8 @@ Trade controls, AI settings and loss e-mail endpoints (trade_controls.py)
   GET  /ai/settings                           provider, models, keys (masked)          - admin
   PUT  /ai/settings                           change them (blank key = keep)
   GET  /ai/models?provider=                   model ids for the picker                  - admin
-  POST /ai/test                               send a short test message to a model (optional key: test it unsaved)
+  POST /ai/test                               send a short test message to a model (optional key / curl: test unsaved)
+  POST /ai/curl                               read a pasted curl command: what the custom provider would use (no save)
   GET  /alerts/email                          loss e-mail settings (password masked)    - admin
   PUT  /alerts/email                          change them
   POST /alerts/email/test                     send a test e-mail
@@ -30,6 +31,7 @@ import trade_controls as tc
 
 router = APIRouter(tags=["trade controls"])
 Kind = Literal["dp", "ic", "gc"]
+Provider = Literal["anthropic", "openai", "custom"]     # custom: an OpenAI-compatible API set up from a pasted curl
 
 
 def _run(fn, *args, **kw):
@@ -73,21 +75,27 @@ class LegLevelsIn(BaseModel):
 
 class SuggestIn(BaseModel):
     timeframe: Literal["15m", "1h", "4h", "1d"] = "1h"
-    provider: Optional[Literal["anthropic", "openai"]] = None
+    provider: Optional[Provider] = None
     model: Optional[str] = None
 
 
 class AiSettingsIn(BaseModel):
-    provider: Optional[Literal["anthropic", "openai"]] = None
+    provider: Optional[Provider] = None
     models: Optional[Dict[str, str]] = None
     keys: Optional[Dict[str, str]] = None           # new keys; blank = keep the saved one
-    clear: Optional[List[Literal["anthropic", "openai"]]] = None
+    clear: Optional[List[Provider]] = None
+    curl: Optional[str] = Field(None, max_length=20000)   # sets up the custom provider; blank = keep it
 
 
 class AiTestIn(BaseModel):
-    provider: Optional[Literal["anthropic", "openai"]] = None
+    provider: Optional[Provider] = None
     model: Optional[str] = None
     key: Optional[str] = Field(None, max_length=400)   # test this key without saving it; blank = the saved key
+    curl: Optional[str] = Field(None, max_length=20000)   # test the custom provider of this curl without saving it
+
+
+class CurlIn(BaseModel):
+    curl: str = Field(..., max_length=20000)
 
 
 class EmailIn(BaseModel):
@@ -133,7 +141,7 @@ def ai_suggest(kind: Kind, trade_id: int, body: SuggestIn):
 
 @router.get("/trade-controls/{kind}/{trade_id}/ai-prompt")
 def ai_prompt(kind: Kind, trade_id: int, timeframe: Literal["15m", "1h", "4h", "1d"] = "1h",
-              provider: Optional[Literal["anthropic", "openai"]] = None, model: Optional[str] = None):
+              provider: Optional[Provider] = None, model: Optional[str] = None):
     return _run(tc.levels_prompt, kind, trade_id, timeframe, provider, model)
 
 
@@ -149,17 +157,22 @@ def get_ai_settings():
 
 @router.put("/ai/settings")
 def put_ai_settings(body: AiSettingsIn):
-    return _run(tc.save_ai_settings, body.provider, body.models, body.keys, body.clear)
+    return _run(tc.save_ai_settings, body.provider, body.models, body.keys, body.clear, body.curl)
 
 
 @router.get("/ai/models")
-def ai_models(provider: Literal["anthropic", "openai"]):
+def ai_models(provider: Provider):
     return _run(tc.list_models, provider)
 
 
 @router.post("/ai/test")
 def ai_test(body: AiTestIn):
-    return _run(tc.test_ai, body.provider, body.model, body.key)
+    return _run(tc.test_ai, body.provider, body.model, body.key, body.curl)
+
+
+@router.post("/ai/curl")
+def ai_curl(body: CurlIn):
+    return _run(tc.curl_preview, body.curl)
 
 
 @router.get("/alerts/email")
