@@ -63,11 +63,14 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
     with the same trades and win rate. The losing-streak pause works in R, so it
     is not changed by the size.
 
-Defaults (rules version 2, the 2025-2026 backtest with the Daily Premium rules):
+Defaults (rules version 3, the 2025-2026 backtest with the Daily Premium rules):
 21:30 IST iron butterfly, wings 1.5 x EM, held to expiry (no take profit, stop or
 adjustment), skip when options are cheap (below 0.9 x the recent move), 8-day
-losing-streak pause, risk 5% of the strategy capital per trade, half size on
-the IV days above. Version 1 was
+losing-streak pause, risk 7.5% of the strategy capital per trade, half size on
+the IV days above. Version 3 only raised the risk from version 2's 5% (2025-2026
+backtest from $1,000: +$1,773 / 18.4% max drawdown at 5%, +$2,665 / 24.9% at 7.5%;
+none of the rule changes studied raised the profit); a saved version-2 setting
+keeps everything but risk_pct (RULE_CHANGES). Version 1 was
 "study version B" of research/dp_condor_fly.py (iron condor, k 0.8, w 1.0, close
 the tested side at 0.25 x EM, take profit 70%), which lost money in 2025.
 
@@ -107,13 +110,14 @@ SETTLE_WAIT_MIN = 30     # Delta's settlement still not published this long afte
 INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD", "XAUT": ".DEXAUTUSD"}   # Delta's settlement index of each coin's options
 LAST_HOUR = 3600         # no adjustment this close to expiry
 CHECK_SECONDS = 15
-RULES_VERSION = 2        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
+RULES_VERSION = 3        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
+RULE_CHANGES = {3: ("risk_pct",)}   # a version that changed only these defaults: older settings keep the rest
 DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entry_hour_utc": 16,
             "k": 0.8, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
             "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
             "min_quiet_range": None, "quiet_hours": 12,
             "iv_rank_below": 0.2, "iv_rv24_above": 1.4, "iv_size": 0.5,
-            "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "account_usd": 1000.0, "max_lots": 1000,
+            "risk_pct": 7.5, "max_loss_usd": 400.0, "capital_pct": 20.0, "account_usd": 1000.0, "max_lots": 1000,
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "account_usd", "max_lots")
 LIMITS = {"k": (0.2, 3.0), "w": (0.25, 4.0), "trigger": (0.0, 3.0), "tp": (0.1, 0.95), "sl": (0.25, 10.0),
@@ -143,9 +147,10 @@ class NotReady(Exception):
 # ---------------------------------------------------------------- the rules
 def pick(u, s, spot, calls, puts):
     """({structure, em, atm, sides: [(typ, short, long)]}, None) from {strike: mark} of calls and puts, or (None, reason).
-    typ is "call" / "put"; strikes are the first listed at or beyond each target, as in the backtest."""
+    typ is "call" / "put"; strikes are the first listed at or beyond each target, as in the backtest.
+    A price exactly halfway between two strikes takes the lower one as ATM, as the backtest's Book.atm does."""
     both = set(calls) & set(puts)
-    atm = min(both, key=lambda k: abs(k - spot)) if both else None
+    atm = min(sorted(both), key=lambda k: abs(k - spot)) if both else None
     if atm is None or abs(atm - spot) > 0.02 * spot:
         return None, "No at-the-money options have a price."
     em = (calls[atm] + puts[atm]) / 0.8
@@ -485,7 +490,7 @@ class CondorSection:
     tables and running state. The rules are the functions above, shared by every section."""
 
     def __init__(self, key, title, coins, expiry_hour, entry_hours, defaults, limits, keep_on_upgrade,
-                 settings_table, trades_table, own_lots_cap=False):
+                 settings_table, trades_table, own_lots_cap=False, rule_changes=None):
         self.key = key                          # strategy name in the decision log, app-log source
         self.act = key.upper()                  # decision actions: <KEY>_OPEN, _SKIP, _DONE, ...
         self.title = title                      # "Iron condor" - in messages
@@ -498,6 +503,7 @@ class CondorSection:
         self.rules_version = int(self.defaults["rules_version"])
         self.limits = dict(limits)
         self.keep_on_upgrade = tuple(keep_on_upgrade)
+        self.rule_changes = dict(rule_changes or {})   # {rules version: the only defaults it changed}
         self.settings_t, self.trades_t = settings_table, trades_table
         self.own_lots_cap = bool(own_lots_cap)  # True: only max_lots caps the contracts (see lots_cap)
         self._checked = {}            # {trade id: 5-minute candle of the last check}
@@ -521,8 +527,13 @@ class CondorSection:
         with db.begin() as conn:
             row = conn.execute(select(st.c.settings).where(st.c.id == 1)).first()
         d = row.settings if row and isinstance(row.settings, dict) else {}
-        if row is not None and int(d.get("rules_version") or 1) < self.rules_version:
-            d = {k: d[k] for k in self.keep_on_upgrade if k in d}   # older rules: the new tested defaults apply
+        old = int(d.get("rules_version") or 1)
+        if row is not None and old < self.rules_version:
+            changes = [self.rule_changes.get(v) for v in range(old + 1, self.rules_version + 1)]
+            if all(changes):    # every newer version changed only some defaults: just those take the new values
+                d = {k: x for k, x in d.items() if k != "rules_version" and not any(k in c for c in changes)}
+            else:               # older rules: the new tested defaults apply
+                d = {k: d[k] for k in self.keep_on_upgrade if k in d}
         return {k: d.get(k, v) for k, v in self.defaults.items()}, row is not None
 
     def get_settings(self):
@@ -1007,5 +1018,5 @@ class CondorSection:
 
 # The BTC/ETH Iron Condor section.
 SECTION = CondorSection("iron_condor", "Iron condor", COINS, EXPIRY_HOUR, ENTRY_HOURS, DEFAULTS, LIMITS,
-                        KEEP_ON_UPGRADE, ic_settings, ic_trades)
+                        KEEP_ON_UPGRADE, ic_settings, ic_trades, rule_changes=RULE_CHANGES)
 monitor_pass = SECTION.monitor_pass        # api.py adds it to the price-monitor loop
