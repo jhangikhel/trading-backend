@@ -133,7 +133,8 @@ IV_KEYS = ("iv_rank_below", "iv_rv24_above", "iv_size")   # size only: the backt
 IV_RANK_DAYS = 30        # entry IVs behind the IV rank
 IV_RANK_MIN = 15         # ... at least this many of them
 RV_HOURS = 24            # realized volatility window of iv_rv24
-PAUSE_LOOKBACK_DAYS = 40   # days of backtested trades behind the losing-streak pause
+PAUSE_LOOKBACK_DAYS = 40   # days of backtested trades behind the losing-streak pause, 40 more at a time when they
+PAUSE_LOOKBACK_MAX_DAYS = 400   # hold fewer settled days than pause_days, up to this (iron_condor_bt.pause_history)
 DONE = ("expired", "take_profit", "stop_loss", "closed")
 STRUCTURES = {"ic": "Iron condor", "fly": "Iron butterfly"}
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -864,12 +865,11 @@ class CondorSection:
         import iron_condor_bt as ib
         try:
             n = int(s["pause_days"])
-            d = datetime.strptime(day, "%Y-%m-%d")
-            frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-            # the trades the backtest's pause measures (also its 40-day warm-up), up to expiry day `to`
-            # (pause_window); every day counts, also the no-trade weekdays (as Daily Premium's pause)
+            # the trades the backtest's pause measures, up to expiry day `to` (pause_window), from far enough back
+            # to hold the pause's settled days (pause_history, as the backtest's warm-up); every day counts, also
+            # the no-trade weekdays (as Daily Premium's pause)
             with _data_lock:
-                trades = ib.collect_trades(frm, to, {**s, "pause_days": None, "iv_rank_below": None}, section=self)
+                trades = ib.pause_history(to, day, n, {**s, "pause_days": None, "iv_rank_below": None}, section=self)
             paused, gap = bt.pause_check(trades, n, day)
             if gap is None:
                 msg = f"Not enough settled days yet for the {n}-day pause - trading."

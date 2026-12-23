@@ -47,7 +47,7 @@ from datetime import datetime, timedelta, timezone
 import daily_premium_bt as bt
 import iron_condor_paper as icp
 from iron_condor_paper import IV_RANK_DAYS, LAST_HOUR, RV_HOURS, atm_iv, iv_rank, iv_size_rule, market_filters, quiet_range
-from iron_condor_paper import PAUSE_LOOKBACK_DAYS, delta_settlement, index_settlement, price_from_settled
+from iron_condor_paper import PAUSE_LOOKBACK_DAYS, PAUSE_LOOKBACK_MAX_DAYS, delta_settlement, index_settlement, price_from_settled
 
 BAR = bt.BAR
 ATM_LIMIT = 0.02     # the at-the-money strike is at most this share of the price away (iron_condor_paper.pick)
@@ -460,6 +460,34 @@ def collect_trades(from_date, to_date, settings=None, section=None):
         return [r for r in ex.map(one, jobs) if "skip" not in r]
 
 
+def settled_days(trades, before_day):
+    """How many UTC days trades settled on before `before_day` ('YYYY-MM-DD'): the points of the losing-streak
+    pause's running result (daily_premium_bt.results_curve)."""
+    return len({t["exit_time"][:10] for t in trades if t["exit_time"][:10] < before_day})
+
+
+def _older_trades(trades, to_day, before_day, n, settings, section, back):
+    """trades (the expiry days after to_day - back days) plus older ones, PAUSE_LOOKBACK_DAYS at a time, until they
+    hold n settled days before before_day or reach PAUSE_LOOKBACK_MAX_DAYS. Returns the trades."""
+    while settled_days(trades, before_day) < int(n) and back < PAUSE_LOOKBACK_MAX_DAYS:
+        more = min(PAUSE_LOOKBACK_DAYS, PAUSE_LOOKBACK_MAX_DAYS - back)
+        trades = collect_trades((to_day - timedelta(days=back + more)).strftime("%Y-%m-%d"),
+                                (to_day - timedelta(days=back + 1)).strftime("%Y-%m-%d"), settings, section) + trades
+        back += more
+    return trades
+
+
+def pause_history(to_date, day, n, settings=None, section=None):
+    """The trades the losing-streak pause for entries on `day` ('YYYY-MM-DD', UTC) measures, the expiry days up
+    to to_date: from PAUSE_LOOKBACK_DAYS before `day`, and further back while they hold fewer than n settled days
+    before `day` (up to PAUSE_LOOKBACK_MAX_DAYS). The pause's result depends only on its last n points, so once
+    there are n it equals that of the whole history - as run_backtest's warm-up, which looks back the same way.
+    Live's pause (iron_condor_paper.CondorSection._compute_pause)."""
+    d = datetime.strptime(day, "%Y-%m-%d")
+    trades = collect_trades((d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d"), to_date, settings, section)
+    return _older_trades(trades, d, day, n, settings, section, PAUSE_LOOKBACK_DAYS)
+
+
 def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None, section=None):
     """from/to: 'YYYY-MM-DD' expiry days (inclusive). section: the iron_condor_paper.CondorSection whose coins
     and defaults apply (default: the BTC/ETH Iron Condor). Returns the report dict (daily_premium_bt._report format).
@@ -495,7 +523,8 @@ def select_trades(from_date, to_date, settings=None, progress=None, section=None
     # the IV rank needs the entry IVs of the IV_RANK_DAYS before the first day
     pre = [(u, d0 - timedelta(days=i)) for i in range(IV_RANK_DAYS, 0, -1) for u in coins] \
         if s.get("iv_rank_below") and days else []
-    # the losing-streak pause measures the trades of the PAUSE_LOOKBACK_DAYS before the first day too, as live
+    # the losing-streak pause measures the trades of the PAUSE_LOOKBACK_DAYS before the first day too, as live,
+    # and older ones until they hold its settled days (pause_history)
     warm = [(u, d0 - timedelta(days=i)) for i in range(PAUSE_LOOKBACK_DAYS, 0, -1) for u in coins] \
         if s.get("pause_days") and days else []
     results, ivs, done = {}, {}, 0
@@ -543,6 +572,9 @@ def select_trades(from_date, to_date, settings=None, progress=None, section=None
                 trades.append(r)
     size_by_iv(s, trades, ivs)
     if s.get("pause_days"):
+        if warm:   # the pause's points before the first entry (the evening before the first expiry day at the latest)
+            warm_trades = _older_trades(warm_trades, d0, (d0 - timedelta(days=1)).strftime("%Y-%m-%d"),
+                                        s["pause_days"], s, sec, PAUSE_LOOKBACK_DAYS)
         paused = []
         kept = bt.pause_below_average(warm_trades + trades, s["pause_days"], paused)
         trades = [t for t in kept if t["day"] >= from_date]
