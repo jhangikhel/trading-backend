@@ -144,6 +144,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
     summary = bt.summarize(out, months, len(skips), start_capital, equity, max_dd, from_date, last)
     summary["stop_loss_exits"] = sum(1 for t in out if t["reason"] == "STOP_LOSS")
     summary.update(_day_stats(days))
+    summary["profit_factor_usd"] = _profit_factor_usd(out)
     unders = sorted({u for p in sel.values() for u in p["coins"]})
     return {"summary": summary,
             "strategies": {k: _strategy(k, p, out, days, start_capital) for k, p in sel.items()},
@@ -165,6 +166,15 @@ def _day_stats(days):
             "best_day_usd": round(best["pnl"], 2) if best else None}
 
 
+def _profit_factor_usd(rows):
+    """Profit factor in dollars: what the winning trades made over what the losing trades lost, after costs.
+    profit_factor (as each strategy's own backtest gives it) is in R, a trade's result per unit it risked, so
+    it does not change with the trade sizes; this one does, and is the one that adds up across strategies."""
+    won = sum(t["pnl_usd"] for t in rows if t["pnl_usd"] > 0)
+    lost = -sum(t["pnl_usd"] for t in rows if t["pnl_usd"] < 0)
+    return round(won / lost, 2) if lost else None
+
+
 def _strategy(k, p, out, days, start_capital):
     """One strategy's part of the combined result."""
     rows = [t for t in out if t["strategy"] == k]
@@ -181,6 +191,7 @@ def _strategy(k, p, out, days, start_capital):
             "coins": p["coins"], "trades": len(rows), "wins": int((r > 0).sum()) if len(r) else 0,
             "win_rate": round(100 * float((r > 0).mean()), 1) if len(r) else None,
             "profit_factor": round(float(gains / losses), 2) if losses else None,
+            "profit_factor_usd": _profit_factor_usd(rows),
             "pnl": round(pnl, 2), "pnl_pct_of_start": round(100 * pnl / start_capital, 2) if start_capital else None,
             "fees": round(sum(t.get("fees_usd", 0) for t in rows), 2),
             "spread_cost": round(sum(t.get("spread_usd", 0) for t in rows), 2),
