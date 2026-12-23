@@ -98,6 +98,7 @@ def expiry_hour(u):
     return EXPIRY_HOURS.get(u, EXPIRY_HOUR)
 VOL_DAYS = 3
 BAR = 300
+PAUSE_LOOKBACK_DAYS = 40   # days of simulated trades behind the losing-streak pause (live and the backtest's warm-up)
 
 DEFAULTS = {
     "entry_hours_utc": [2, 4, 5, 6, 7],  # 07:30, 09:30, 10:30, 11:30, 12:30 IST; one trade per coin at a time
@@ -167,28 +168,6 @@ def expected_move(spot, sigma, hours):
     return spot * sigma * math.sqrt(max(hours, 0) / 8760)
 
 
-def pick_strikes(spot, em, calls, puts, k, w, step, tries=None):
-    """calls / puts: sorted lists of available strikes. Returns
-    {short_call, long_call, short_put, long_put} or None if the chain is too short.
-    tries: look at most this many strike steps past each target, as Day.first_listed does."""
-    def up(start):
-        k0 = math.ceil(start / step) * step
-        return lambda x: x >= start and (tries is None or x <= k0 + (tries - 1) * step)
-    def down(start):
-        k0 = math.floor(start / step) * step
-        return lambda x: x <= start and (tries is None or x >= k0 - (tries - 1) * step)
-    f = up(spot + k * em); sc = [x for x in calls if f(x)]
-    f = down(spot - k * em); sp = [x for x in puts if f(x)]
-    if not sc or not sp:
-        return None
-    short_call, short_put = sc[0], sp[-1]
-    f = up(short_call + max(step, w * em)); lc = [x for x in calls if f(x)]
-    f = down(short_put - max(step, w * em)); lp = [x for x in puts if f(x)]
-    if not lc or not lp:
-        return None
-    return {"short_call": short_call, "long_call": lc[0], "short_put": short_put, "long_put": lp[-1]}
-
-
 PREMIUM_TOLERANCE = 0.35   # the nearest option price must be within 35% of the target, else no trade
 
 
@@ -201,20 +180,6 @@ def premium_short(spot, em, marks, q, p):
         return None
     ks = min(otm, key=lambda z: abs(marks[z] - target))
     return ks if abs(marks[ks] - target) <= PREMIUM_TOLERANCE * target else None
-
-
-def premium_strikes(spot, em, marks, q, p, w, step):
-    """Premium rule for one side. marks: {strike: option price} of that side's listed
-    options; q = +1 for calls, -1 for puts. Short: the out-of-the-money strike whose price
-    is nearest p x em; long: the first strike at least max(step, w x em) beyond it.
-    Returns (short, long) or None."""
-    ks = premium_short(spot, em, marks, q, p)
-    if ks is None:
-        return None
-    far = [z for z in marks if (z - (ks + q * max(step, w * em))) * q >= 0]
-    if not far:
-        return None
-    return ks, (min(far) if q > 0 else max(far))
 
 
 def coin_kw(s, u):
@@ -242,6 +207,51 @@ def strike_candidates(u, lo, hi):
         every, at = OFF_GRID[u]
         ks.update(range(math.ceil((lo - at) / every) * every + at, math.floor(hi) + 1, every))
     return sorted(ks)
+
+
+def first_listed_strike(u, start, direction, listed, tries=12):
+    """First strike from `start` moving `direction` (+1 up / -1 down) that `listed(k)` says has a price, among the
+    STEP grid's next `tries` strikes and the OFF_GRID strikes up to there. The one search for a strike the
+    backtest (Day.first_listed, with the option's price history) and live (daily_premium.plan, with the chain's
+    mark prices) both use. None if none is listed there."""
+    step = STEP[u]
+    if direction > 0:
+        ks = strike_candidates(u, start, math.ceil(start / step) * step + (tries - 1) * step)
+    else:
+        ks = strike_candidates(u, math.floor(start / step) * step - (tries - 1) * step, start)[::-1]
+    return next((k for k in ks if listed(k)), None)
+
+
+def walk_marks(u, k0, q, spot, target, price, tries=60):
+    """Option prices for the premium rule's search around k0 (the K x EM short): walks toward the price until an
+    option costs at least the target, and away from it while every option seen still costs more than the target,
+    over every strike Delta may list (the STEP grid and OFF_GRID, at most tries x STEP from k0). price(k): the
+    option's price, None when not listed. {strike: price} of the options seen. Shared by the backtest
+    (_side_marks) and live (daily_premium.plan), so both look at the same strikes."""
+    step = STEP[u]
+    marks = {}
+
+    def look(k):
+        m = price(k)
+        if m is not None:
+            marks[k] = m
+        return m
+
+    below = [k for k in strike_candidates(u, k0 - tries * step, k0) if k < k0][::-1]   # nearest k0 first
+    above = [k for k in strike_candidates(u, k0, k0 + tries * step) if k > k0]
+    toward, away = (below, above) if q > 0 else (above, below)
+    look(k0)
+    for k in toward:               # toward the price
+        if (k - spot) * q <= 0:
+            break
+        m = look(k)
+        if m is not None and m >= target:
+            break
+    for k in away:                 # away from the price, only while every option seen costs more
+        if marks and min(marks.values()) <= target:
+            break
+        look(k)
+    return marks
 
 
 def option_symbol(u, typ, strike, day):
@@ -304,19 +314,13 @@ class Day:
         return self.data["opts"][sym]
 
     def first_listed(self, typ, start, direction, te, tries=12):
-        """First strike from `start` moving `direction` (+1 up / -1 down) whose mark exists at the entry
-        time, among the STEP grid's next `tries` strikes and the OFF_GRID strikes up to there - the range
-        live picks from among every listed strike (pick_strikes with the same tries)."""
-        step = STEP[self.u]
-        if direction > 0:
-            ks = strike_candidates(self.u, start, math.ceil(start / step) * step + (tries - 1) * step)
-        else:
-            ks = strike_candidates(self.u, math.floor(start / step) * step - (tries - 1) * step, start)[::-1]
-        for k in ks:
+        """(strike, its prices) of the first strike from `start` moving `direction` (+1 up / -1 down) whose mark
+        exists at the entry time (first_listed_strike, the search live uses on the chain's marks)."""
+        def listed(k):
             s = self.option(typ, k, need_from=te)
-            if s and te in s:
-                return k, s
-        return None, None
+            return bool(s) and te in s
+        k = first_listed_strike(self.u, start, direction, listed, tries)
+        return (k, self.option(typ, k, need_from=te)) if k is not None else (None, None)
 
     def save(self):
         if self.dirty:
@@ -329,35 +333,12 @@ class Day:
 
 
 # ---------------------------------------------------------------- one day
-def _side_marks(d, typ, k0, q, spot, te, target, step, tries=60):
-    """Option prices at entry for the out-of-the-money strikes around k0 (the K x EM short):
-    walks toward the price until an option costs at least the target, and away from it
-    while options still cost more than the target, over every strike Delta may list (the STEP grid
-    and OFF_GRID, at most tries x step from k0). {strike: price}."""
-    marks = {}
-
-    def look(k):
+def _side_marks(d, typ, k0, q, spot, te, target, tries=60):
+    """Option prices at entry for the premium rule's search around k0 (walk_marks, on the price history)."""
+    def price(k):
         s_ = d.option(typ, k, need_from=te)
-        if s_ and te in s_:
-            marks[k] = s_[te]
-            return s_[te]
-        return None
-
-    below = [k for k in strike_candidates(d.u, k0 - tries * step, k0) if k < k0][::-1]   # nearest k0 first
-    above = [k for k in strike_candidates(d.u, k0, k0 + tries * step) if k > k0]
-    toward, away = (below, above) if q > 0 else (above, below)
-    look(k0)
-    for k in toward:               # toward the price
-        if (k - spot) * q <= 0:
-            break
-        m = look(k)
-        if m is not None and m >= target:
-            break
-    for k in away:                 # away from the price, only while every option seen costs more
-        if marks and min(marks.values()) <= target:
-            break
-        look(k)
-    return marks
+        return s_[te] if s_ and te in s_ else None
+    return walk_marks(d.u, k0, q, spot, target, price, tries)
 
 
 def settlement(u, day, k, sp, texp):
@@ -442,14 +423,14 @@ def simulate_day(u, day, s):
             for typ, ks, kl, a, b in legs:
                 ps, pl = a[te], b[te]
                 c += (ps - half_spread(u, ps)) - (pl + half_spread(u, pl))
-                f += fee(spot, ps) + fee(spot, pl)
+                f += fee(spot, ps - half_spread(u, ps)) + fee(spot, pl + half_spread(u, pl))
             return max(abs(kl - ks) for typ, ks, kl, a, b in legs) - c + f
         em_max_loss = cost_in(legs)   # the K x EM spread: sets the size when size_from_em_strikes
         if s.get("strike_rule", "em") == "premium":
             new = []
             for typ, ks, kl, a, b in legs:
                 q = 1 if typ == "C" else -1
-                marks = _side_marks(d, typ, ks, q, spot, te, float(s["short_premium"]) * em, step)
+                marks = _side_marks(d, typ, ks, q, spot, te, float(s["short_premium"]) * em)
                 ks2 = premium_short(spot, em, marks, q, float(s["short_premium"]))
                 if ks2 is None:
                     return {"skip": "no option priced near the target"}
@@ -467,7 +448,7 @@ def simulate_day(u, day, s):
         for typ, ks, kl, a, b in legs:
             ps, pl = a[te], b[te]
             credit += (ps - half_spread(u, ps)) - (pl + half_spread(u, pl))
-            fees += fee(spot, ps) + fee(spot, pl)
+            fees += fee(spot, ps - half_spread(u, ps)) + fee(spot, pl + half_spread(u, pl))   # on the fill prices
             spread_in += half_spread(u, ps) + half_spread(u, pl)
         width = max(abs(kl - ks) for typ, ks, kl, a, b in legs)
         if credit <= 0:
@@ -492,7 +473,9 @@ def simulate_day(u, day, s):
         exit_cost, reason, xt = None, "EXPIRY", texp
         exit_fees = spread_out = 0.0
         exit_t = None
-        for t in range(te + BAR, texp, BAR):
+        # every 5-minute candle that closes before expiry: the one closing at expiry is seen live only once the
+        # options have expired (the trade then settles), so it is not checked here either
+        for t in range(te + BAR, texp - BAR, BAR):
             cost = cfees = cspread = 0.0
             missing = False
             for typ, ks, kl, a, b in legs:
@@ -500,8 +483,9 @@ def simulate_day(u, day, s):
                     missing = True
                     break
                 ps, pl = a[t], b[t]
-                cost += (ps + half_spread(u, ps)) - max(pl - half_spread(u, pl), 0.0)
-                cfees += fee(spot, ps) + fee(spot, pl)
+                xs, xl = ps + half_spread(u, ps), max(pl - half_spread(u, pl), 0.0)   # buy back at the offer, sell at the bid
+                cost += xs - xl
+                cfees += fee(sp.get(t, spot), xs) + fee(sp.get(t, spot), xl)        # Delta's fee on the fill, at the price then
                 cspread += half_spread(u, ps) + min(half_spread(u, pl), pl)
             if missing:
                 continue
@@ -598,8 +582,12 @@ def select_trades(from_date, to_date, settings=None, progress=None):
         last_full -= timedelta(days=1)   # today's expiry has not settled yet
     d1 = min(d1, last_full)
     days = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
+    # the losing-streak pause also measures the trades of the PAUSE_LOOKBACK_DAYS before the first day, as live
+    # (daily_premium._compute_pause) does: they go through the same filters up to the pause, then are left out
+    warm = [d0 - timedelta(days=i) for i in range(PAUSE_LOOKBACK_DAYS, 0, -1)] \
+        if s.get("pause_below_avg_days") and days else []
     hours = sorted({int(h) for h in (s.get("entry_hours_utc") or [s["entry_hour_utc"]])})
-    jobs = [(u, d, h) for d in days for u in unders for h in hours]
+    jobs = [(u, d, h) for d in warm + days for u in unders for h in hours]
     results, done = {}, 0
     lock = threading.Lock()
 
@@ -622,7 +610,7 @@ def select_trades(from_date, to_date, settings=None, progress=None):
             results[job] = r
 
     trades, skips = [], []
-    for d in days:
+    for d in warm + days:
         for u in unders:
             for h in hours:
                 r = results[(u, d, h)]
@@ -637,6 +625,9 @@ def select_trades(from_date, to_date, settings=None, progress=None):
     trades = daily_loss_limit(trades, s.get("daily_loss_pct"), float(s["risk_pct"]), skips)
     trades = max_per_day(trades, s.get("max_trades_per_day"), skips)
     trades = pause_below_average(trades, s.get("pause_below_avg_days"), skips)
+    if warm:                       # the warm-up days only fed the pause
+        trades = [t for t in trades if t["day"] >= from_date]
+        skips = [x for x in skips if x["day"] >= from_date]
     trades = skip_weekdays(trades, s.get("skip_weekdays"), skips)
     return trades, skips, s, unders, d1.strftime("%Y-%m-%d")
 

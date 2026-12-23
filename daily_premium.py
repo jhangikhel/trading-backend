@@ -69,7 +69,7 @@ SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots"
 LIMITS = {"entry_hour_utc": (0, 17), "k": (0.25, 3.0), "short_premium": (0.03, 0.5), "w": (0.25, 4.0), "tp": (0.0, 0.95),
           "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
           "max_trades_per_day": (1, 20), "pause_below_avg_days": (2, 30), "low_iv_size": (0.0, 1.0)}
-PAUSE_LOOKBACK_DAYS = 40   # days of simulated trades behind the losing-streak pause
+PAUSE_LOOKBACK_DAYS = bt.PAUSE_LOOKBACK_DAYS   # days of simulated trades behind the losing-streak pause (40)
 
 _lock = threading.Lock()
 _last = {"at": 0.0, "error": None, "checked_at": None}
@@ -242,10 +242,11 @@ def _next_expiry(u, now=None):
     return None, exp
 
 
-def _recent_closes(u, hours=bt.VOL_DAYS * 24):
-    end = int(time.time())
+def _recent_closes(u, end, hours=bt.VOL_DAYS * 24):
+    """The perp's 5-minute closes {candle start: close} of the `hours` before `end` (a candle start): finished
+    candles only, as the backtest reads them (candles [entry - hours, entry))."""
     rows = bt._candles(bt.PERP[u], end - hours * 3600, end)
-    return [rows[t] for t in sorted(rows)]
+    return {t: c for t, c in rows.items() if end - hours * 3600 <= t < end}
 
 
 def _quoted(legs):
@@ -253,9 +254,11 @@ def _quoted(legs):
     return all(q.get("bid" if a == "sell" else "ask") for _, q, a, _ in legs)
 
 
-def plan(u, s=None, mode=None):
+def plan(u, s=None, mode=None, hour=None):
     """Today's condor at live prices (no orders). Returns a dict with
-    `ok`, legs, credit, lots and the reasons when it can't trade."""
+    `ok`, legs, credit, lots and the reasons when it can't trade. hour: the entry hour (UTC) of an entry - the
+    price history then ends at that hour's start, as in the backtest; without it (a preview), at the last
+    finished 5-minute candle."""
     s = s or get_settings()
     mode = mode or s["mode"]
     out = {"underlying": u, "ok": False, "problems": [], "mode": mode}
@@ -276,8 +279,15 @@ def plan(u, s=None, mode=None):
     # bid / ask are checked only on the legs actually traded (sell at the bid, buy at the ask)
     calls = {r["strike"]: r["call"] for r in ch["rows"] if r.get("call") and r["call"].get("mark")}
     puts = {r["strike"]: r["put"] for r in ch["rows"] if r.get("put") and r["put"].get("mark")}
-    closes = _recent_closes(u)
-    sigma = bt.realized_sigma(closes)
+    now_ts = int(time.time())
+    end = now_ts // bt.BAR * bt.BAR   # the running candle's start: it has not closed yet
+    if hour is not None:
+        h0 = datetime.now(timezone.utc).replace(hour=int(hour), minute=0, second=0, microsecond=0)
+        if h0.timestamp() <= now_ts:
+            end = int(h0.timestamp())   # the entry hour's start, as the backtest's entry time
+    th = int(s.get("trend_hours", 24))
+    rows = _recent_closes(u, end, max(bt.VOL_DAYS * 24, th))
+    sigma = bt.realized_sigma([rows[t] for t in sorted(rows) if t >= end - bt.VOL_DAYS * 86400])
     em_real = bt.expected_move(spot, sigma, hours) if sigma else None
     step = bt.STEP[u]
     atm = round(spot / step) * step   # as the backtest: the strike nearest the price, call and put both listed
@@ -300,19 +310,24 @@ def plan(u, s=None, mode=None):
     k_, w_ = bt.coin_kw(s, u)
     premium = s.get("strike_rule", "em") == "premium"
     # The K x EM spread must be listed (both sides), also under the premium rule, as the backtest:
-    # a chain too short to reach it skips the day. Listed = has a mark price, searched as Day.first_listed.
-    k = bt.pick_strikes(spot, em, sorted(calls), sorted(puts), k_, w_, step, tries=12)
-    if not k:
+    # a chain too short to reach it skips the day. Listed = has a mark price; the same search as the
+    # backtest's (bt.first_listed_strike: the strikes Delta may list, at most 12 steps past the target).
+    k = {"short_call": bt.first_listed_strike(u, spot + k_ * em, +1, lambda x: x in calls),
+         "short_put": bt.first_listed_strike(u, spot - k_ * em, -1, lambda x: x in puts)}
+    if k["short_call"] is not None and k["short_put"] is not None:
+        k.update(long_call=bt.first_listed_strike(u, k["short_call"] + max(step, w_ * em), +1, lambda x: x in calls),
+                 long_put=bt.first_listed_strike(u, k["short_put"] - max(step, w_ * em), -1, lambda x: x in puts))
+    if None in (k.get("short_call"), k.get("short_put"), k.get("long_call"), k.get("long_put")):
         out["problems"].append("The option chain doesn't reach the needed strikes.")
         return out
     legs = [("long_put", puts[k["long_put"]], "buy", k["long_put"]), ("long_call", calls[k["long_call"]], "buy", k["long_call"]),
             ("short_put", puts[k["short_put"]], "sell", k["short_put"]), ("short_call", calls[k["short_call"]], "sell", k["short_call"])]
     widths = {"put": k["short_put"] - k["long_put"], "call": k["long_call"] - k["short_call"]}
-    n = int(s.get("trend_hours", 24)) * 12
-    if len(closes) < n:
+    hist = [rows[t] for t in sorted(rows) if t >= end - th * 3600]   # the trend_hours before the entry
+    if len(hist) < th * 6:
         out["problems"].append("Not enough price history for the trend.")
         return out
-    avg = sum(closes[-n:]) / n
+    avg = sum(hist) / len(hist)
     side = "put" if spot > avg else "call"
     out.update(trend="up" if side == "put" else "down", trend_average=avg, side=side)
     legs = [l for l in legs if l[0].endswith(side)]
@@ -332,12 +347,19 @@ def plan(u, s=None, mode=None):
         longs, shorts, widths = [], [], {}
         for side_ in [x for x in ("put", "call") if any(l[0].endswith(x) for l in legs)]:
             book, q_ = (calls, 1) if side_ == "call" else (puts, -1)
-            got = bt.premium_strikes(spot, em, {x: book[x].get("mark") for x in book}, q_, p_, w_, step)
-            if not got:
+            # the backtest's search: from the K x EM short, the strikes Delta may list (bt.walk_marks), then the
+            # out-of-the-money one priced nearest the target and the first listed wing beyond it
+            marks = bt.walk_marks(u, k[f"short_{side_}"], q_, spot, p_ * em,
+                                  lambda x: book[x]["mark"] if x in book else None)
+            ks = bt.premium_short(spot, em, marks, q_, p_)
+            if ks is None:
                 out["problems"].append(f"No {side_} option priced near {p_:g} x the expected move "
                                        f"({p_ * em:.2f}).")
                 return out
-            ks, kl = got
+            kl = bt.first_listed_strike(u, ks + q_ * max(step, w_ * em), q_, lambda x: x in book)
+            if kl is None:
+                out["problems"].append(f"The option chain doesn't reach the {side_} wing strike.")
+                return out
             longs.append((f"long_{side_}", book[kl], "buy", kl))
             shorts.append((f"short_{side_}", book[ks], "sell", ks))
             widths[side_] = abs(kl - ks)
@@ -415,7 +437,7 @@ def _update_trade(tid, **values):
 def open_today(u, s=None, hour=None):
     s = s or get_settings()
     mode, day = s["mode"], datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    p = plan(u, s, mode)
+    p = plan(u, s, mode, hour)
     if not p["ok"]:
         text = f"Daily Premium {u} {day}: no trade - " + "; ".join(p["problems"])
         _insert_trade(u, day, mode, "skipped", p, note="; ".join(p["problems"]), hour=hour)

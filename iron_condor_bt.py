@@ -267,7 +267,9 @@ def simulate(bk, s, te, em, atm, up=None):
             return None
         return a[0] - b[0] + a[2] + b[2], a[1] + b[1], a[2] + b[2], {side[1]: a[0], side[2]: b[0]}
 
-    for t in range(te + BAR, texp, BAR):
+    # every 5-minute candle that closes before expiry: live checks the one closing at expiry only once the options
+    # have expired (the trade then settles), so it is not checked here either
+    for t in range(te + BAR, texp - BAR, BAR):
         cc = [close_cost(x, t) for x in sides]
         if None in cc:
             continue

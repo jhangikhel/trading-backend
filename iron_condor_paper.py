@@ -729,7 +729,7 @@ class CondorSection:
         if why:
             self._skip(u, day, {"expiry": exp.isoformat()}, s, why)
             return
-        pz = self.pause_now(s, start.strftime("%Y-%m-%d"))
+        pz = self.pause_now(s, start, now=now)
         if pz and pz.get("computing"):
             if now < start + timedelta(minutes=RETRY_MIN):
                 return                    # still being worked out: try again on the next pass
@@ -850,15 +850,24 @@ class CondorSection:
         return (day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
                 + str(bt.liq_close_at()))   # the backtest's paper liquidation estimate
 
-    def _compute_pause(self, s, day, key):
+    def pause_window(self, entry):
+        """(last expiry day 'YYYY-MM-DD' the pause for an entry at `entry` measures, when it can be worked out).
+        The backtest's pause for an entry counts every trade closed before the entry's UTC day - also the trade
+        of the evening before when it closed before midnight (take profit, stop, liquidation estimate), whose
+        option expires on the entry's day. So the expiry days up to that of the trade before this one count, and
+        the pause is worked out once that day has settled: an hour after its expiry, when the backtest counts
+        the day (iron_condor_bt._days)."""
+        prev = self.expiry_for(entry) - timedelta(days=1)      # the expiry of the trade before this one
+        return prev.strftime("%Y-%m-%d"), prev + timedelta(hours=1)
+
+    def _compute_pause(self, s, day, key, to):
         import iron_condor_bt as ib
         try:
             n = int(s["pause_days"])
             d = datetime.strptime(day, "%Y-%m-%d")
             frm = (d - timedelta(days=PAUSE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-            to = (d - timedelta(days=1)).strftime("%Y-%m-%d")
-            # the trades the backtest's pause measures (also its 40-day warm-up); every day counts, also the
-            # no-trade weekdays (as Daily Premium's pause)
+            # the trades the backtest's pause measures (also its 40-day warm-up), up to expiry day `to`
+            # (pause_window); every day counts, also the no-trade weekdays (as Daily Premium's pause)
             with _data_lock:
                 trades = ib.collect_trades(frm, to, {**s, "pause_days": None, "iv_rank_below": None}, section=self)
             paused, gap = bt.pause_check(trades, n, day)
@@ -881,18 +890,25 @@ class CondorSection:
         finally:
             self._pause["running"] = False
 
-    def pause_now(self, s, day, start=True):
-        """The losing-streak pause for entries on `day` (UTC 'YYYY-MM-DD'): None = rule off, {"computing": True}
-        = being worked out (in a background thread), else {"paused": bool, "message": ...}. start=False only reads."""
+    def pause_now(self, s, entry, start=True, now=None):
+        """The losing-streak pause for an entry at `entry` (datetime, UTC): None = rule off, {"computing": True}
+        = not worked out yet (from pause_window's time, in a background thread), else {"paused": bool,
+        "message": ...}. start=False only reads."""
         if not s.get("pause_days"):
             return None
+        day = entry.strftime("%Y-%m-%d")
         key = self._pause_key(s, day)
         st = self._pause["state"]
         if st is not None and st.get("key") == key and not (st.get("error") and time.time() - self._pause["error_at"] > 600):
             return {k: v for k, v in st.items() if k != "key"}
+        to, ready = self.pause_window(entry)
+        if (now or datetime.now(timezone.utc)) < ready:
+            return {"computing": True, "day": day,
+                    "message": f"The losing-streak pause is worked out from {ready:%d %b %H:%M} UTC, once the "
+                               f"trade before this entry has settled."}
         if start and not self._pause["running"]:
             self._pause["running"] = True
-            threading.Thread(target=self._compute_pause, args=(dict(s), day, key), daemon=True,
+            threading.Thread(target=self._compute_pause, args=(dict(s), day, key, to), daemon=True,
                              name=f"{self.key}-pause").start()
         return {"computing": True, "day": day, "message": "Working out the losing-streak pause..."}
 
@@ -951,7 +967,7 @@ class CondorSection:
         s = self.get_settings()
         if s["enabled"] and s.get("pause_days"):
             try:                                                    # worked out ahead of the entry
-                self.pause_now(s, self.next_entry(s, now).strftime("%Y-%m-%d"))
+                self.pause_now(s, self.next_entry(s, now), now=now)
             except Exception as e:
                 app_logger.log_error(self.key, f"{self.title} pause: {e}", {"traceback": traceback.format_exc()})
         if s["enabled"] and s.get("iv_rank_below"):
@@ -1010,7 +1026,7 @@ class CondorSection:
                 "expiry_hour_utc": self.expiry_hour, "entry_hours_utc": list(self.entry_hours),
                 "next_entry": nxt.isoformat(), "next_expiry": self.expiry_for(nxt).isoformat(),
                 "last_check": self._last.get("checked_at"),
-                "pause": self.pause_now(s, nxt.strftime("%Y-%m-%d"), start=False),
+                "pause": self.pause_now(s, nxt, start=False),
                 "last_error": self._last.get("error"), "open_trades": opens,
                 "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
                           "win_rate": round(100 * wins / len(pnls), 1) if pnls else None}}
