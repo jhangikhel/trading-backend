@@ -963,6 +963,7 @@ def by_underlying(out, unders):
             per_u[u] = {"trades": len(tu), "win_rate": round(100 * float((ru > 0).mean()), 1),
                         "profit_factor": round(float(ru[ru > 0].sum() / -ru[ru < 0].sum()), 2) if (ru < 0).any() else None,
                         "pnl": round(sum(t["pnl_usd"] for t in tu), 2),
+                        "fees": round(sum(t.get("fees_usd", 0) for t in tu), 2),
                         "take_profit": sum(1 for t in tu if t["reason"] == "TAKE_PROFIT")}
     return per_u
 

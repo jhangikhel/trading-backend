@@ -60,7 +60,8 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
     """from/to: 'YYYY-MM-DD' (inclusive). parts: {key: {"settings": {...}, "share_pct": 1-100}} for the
     strategies to run (keys ic / fly / dp / gc; settings as each strategy's own backtest takes them, with lots_cap).
     progress(key, done, total). Returns the report (daily_premium_bt._report format plus the per-strategy
-    parts: strategies, together, months[].by, equity_curve[].cum / .day_pnl, trades[].strategy)."""
+    parts: strategies, together, months[].by (trades, wins, pnl after fees, fees), equity_curve[].cum / .day_pnl,
+    trades[].strategy)."""
     keys = [k for k in ORDER if k in parts]
     sel, notes = {}, []
     for k in keys:
@@ -89,7 +90,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
     out, month, days = [], {}, []
     for day in sorted(by_day):
         start_eq = equity
-        rows, day_k, counted = [], {}, {}
+        rows, day_k, fees_k, counted = [], {}, {}, {}
         for k in keys:
             if k not in by_day[day]:
                 continue
@@ -99,13 +100,14 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
             sized, counted[k] = bt.size_day(by_day[day][k], p["sizing"], day_eq, base, p["skips"])
             if not sized:                                 # all too small for one contract
                 continue
-            pnl_k = 0.0
+            pnl_k = fee_k = 0.0
             for t, cv, lots, per_lot_loss in sized:
                 row = bt.sized_row(t, cv, lots, per_lot_loss, start_eq, 0.0)
                 row.update(strategy=k, sized_from=base)
                 pnl_k += row["pnl_usd"]
+                fee_k += row.get("fees_usd", 0)
                 rows.append(row)
-            day_k[k] = pnl_k
+            day_k[k], fees_k[k] = pnl_k, fee_k
         rows.sort(key=lambda r: (r.get("exit_time") or day, ORDER.index(r["strategy"])))
         bal = start_eq
         for row in rows:
@@ -128,10 +130,11 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
         for k, tk in counted.items():                     # counted as each strategy's own backtest counts them
             if not tk:
                 continue
-            b = m["by"].setdefault(k, {"trades": 0, "wins": 0, "pnl": 0.0})
+            b = m["by"].setdefault(k, {"trades": 0, "wins": 0, "pnl": 0.0, "fees": 0.0})
             b["trades"] += len(tk)
             b["wins"] += sum(1 for t in tk if t["pnl"] > 0)
             b["pnl"] += day_k.get(k, 0.0)
+            b["fees"] += fees_k.get(k, 0.0)
         m["trades"] += sum(len(tk) for tk in counted.values())
         m["wins"] += sum(1 for tk in counted.values() for t in tk if t["pnl"] > 0)
         m["pnl"] += day_pnl
@@ -139,7 +142,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
 
     months = bt.month_rows(month, out)
     for row in months:
-        row["by"] = {k: {"trades": b["trades"], "wins": b["wins"], "pnl": round(b["pnl"], 2)}
+        row["by"] = {k: {"trades": b["trades"], "wins": b["wins"], "pnl": round(b["pnl"], 2), "fees": round(b["fees"], 2)}
                      for k, b in month[row["month"]]["by"].items()}
     skips = [{**s, "strategy": k} for k, p in sel.items() for s in p["skips"]]
     skips.sort(key=lambda s: (s["day"], ORDER.index(s["strategy"])))
