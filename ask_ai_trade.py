@@ -27,9 +27,6 @@ Option trade (the card's "Trade on this expiry" legs), kept in ai_trades:
 Futures trade: price_triggers.trade_now (source "ask_ai") with the AI's stop and T1 / T2 / T3 and the lots
 chosen in the dialog; managed like every futures position (65% / 25% / 10% at the targets, the stop to the
 entry after T1 and to T1 after T2). quote_futures shows what it makes at each target and loses at the stop.
-
-Both open new trades only from TAKE_FROM to TAKE_TO IST (take_window); stops, targets, expiry settlement and a
-close by hand run at any time.
 """
 import math
 import threading
@@ -65,8 +62,6 @@ RULES_SECONDS = 5                 # stop / expiry checks at most this often
 OPEN_STATUSES = ("opening", "open", "closing")
 STOP_SIDES = {"call_spread": ("above",), "put_spread": ("below",),
               "iron_condor": ("above", "below"), "iron_butterfly": ("above", "below")}
-IST = timezone(timedelta(hours=5, minutes=30))
-TAKE_FROM, TAKE_TO = (12, 0), (16, 30)   # IST: new Take trades only from 12:00 to (not at) 16:30
 
 _open_lock = threading.Lock()
 _pass_lock = threading.Lock()
@@ -79,33 +74,6 @@ class TradeError(Exception):
 
 def _now():
     return datetime.now(timezone.utc)
-
-
-def _hm(hm):
-    return f"{hm[0]:02d}:{hm[1]:02d}"
-
-
-def take_window(now=None):
-    """Whether Take trade may open a trade now: from TAKE_FROM to TAKE_TO IST, every day. {open, from, to, now
-    (IST "HH:MM"), closes_at (while open) / opens_at (while shut): UTC ISO}."""
-    t = (now or _now()).astimezone(IST)
-    m = t.hour * 60 + t.minute
-    lo, hi = TAKE_FROM[0] * 60 + TAKE_FROM[1], TAKE_TO[0] * 60 + TAKE_TO[1]
-    day = t.replace(hour=0, minute=0, second=0, microsecond=0)
-    out = {"open": lo <= m < hi, "from": _hm(TAKE_FROM), "to": _hm(TAKE_TO), "now": t.strftime("%H:%M")}
-    if out["open"]:
-        out["closes_at"] = (day + timedelta(minutes=hi)).astimezone(timezone.utc).isoformat()
-    else:
-        nxt = day + timedelta(days=0 if m < lo else 1, minutes=lo)
-        out["opens_at"] = nxt.astimezone(timezone.utc).isoformat()
-    return out
-
-
-def _check_window():
-    w = take_window()
-    if not w["open"]:
-        raise TradeError(f"Take trade opens new trades from {w['from']} to {w['to']} IST only (it is {w['now']} IST "
-                         f"now). Open trades keep their stops, targets and expiry, and can be closed at any time.")
 
 
 def _num(v):
@@ -294,7 +262,7 @@ def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False, tp_
     tr = a.get("trade") or {}
     st = tr.get("structure")
     out = {"coin": coin, "kind": "option", "asked_at": snap.get("finished"), "timeframe": c.get("timeframe"),
-           "structure": st, "take_window": take_window(), "problems": [], "notes": []}
+           "structure": st, "problems": [], "notes": []}
     if st not in STOP_SIDES or not tr.get("legs"):
         out["problems"].append("The AI suggested no option trade on this expiry.")
         return out
@@ -488,7 +456,6 @@ def _legs_text(legs):
 def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=None, user=None, tp_above=None,
                 tp_below=None):
     """Opens the card's option trade now. Returns the trade row."""
-    _check_window()
     if not _open_lock.acquire(blocking=False):
         raise TradeError("Another Ask AI trade is being placed - wait a moment.")
     try:
@@ -812,7 +779,7 @@ def quote_futures(coin, lots=None):
     coin = coin.upper()
     symbol = om.UNDERLYINGS[coin]
     out = {"coin": coin, "kind": "futures", "symbol": symbol, "asked_at": snap.get("finished"),
-           "timeframe": c.get("timeframe"), "take_window": take_window(), "problems": [], "notes": []}
+           "timeframe": c.get("timeframe"), "problems": [], "notes": []}
     price = pt.mark_price(symbol)
     side, sl, t1, t2, t3, probs = _futures_plan(coin, c, price)
     out.update(price=price, side=side, stop_loss=sl, ai_targets=[t1, t2, t3])
@@ -883,7 +850,6 @@ def quote_futures(coin, lots=None):
 
 def open_futures(coin, lots, confirm=False, phrase=None, user=None):
     """The futures trade now through price_triggers.trade_now. Returns {ok, status, message, trigger}."""
-    _check_window()
     if not _open_lock.acquire(blocking=False):
         raise TradeError("Another Ask AI trade is being placed - wait a moment.")
     try:
