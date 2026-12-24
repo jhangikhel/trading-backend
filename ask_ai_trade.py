@@ -43,7 +43,9 @@ import ask_ai as ai
 import contracts
 import db
 import delta_costs
+import delta_margin
 import dp_stop
+import liq_guard
 import options_market as om
 import options_trading as ot
 import price_triggers as pt
@@ -108,6 +110,16 @@ def _equity(mode):
         raise TradeError(f"{ts.LIVE_EQUITY_MISSING.get(src, src)} - a live trade is never sized from the paper "
                          f"amount.")
     return float(equity)
+
+
+def _margin_estimate(legs, lots, spot):
+    """Capital used: the margin Delta would block for the legs at their prices (delta_margin, from Delta's rates:
+    a bought leg its premium, a sold one the premium + the initial margin % of the coin price). None if not known."""
+    try:
+        v = delta_margin.legs_estimate(legs, lots, spot)
+    except Exception:
+        return None
+    return None if v is None else round(v, 2)
 
 
 def _money(v, nd=2):
@@ -326,6 +338,8 @@ def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False, tp_
     if n > cap:
         out["problems"].append(f"At most {cap} lots (Risk management's max option contracts).")
     out["lots"] = n
+    mg = _margin_estimate(legs, n, spot)
+    out.update(margin_usd=mg, margin_pct_of_equity=round(100 * mg / equity, 2) if mg is not None and equity else None)
 
     d_above, d_below, note = _default_stops(st, a.get("levels") or {}, spot)
     out["default_sl_above"], out["default_sl_below"] = d_above, d_below
@@ -515,8 +529,11 @@ def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=
             raise TradeError(text)
         credit = sum(_sign(l) * l["price"] for l in filled)
         fees = sum(l["fee"] or 0.0 for l in filled)
+        mg = _margin_estimate(filled, n, q["spot"])   # live: Delta's own figure replaces it within a minute
         _update(tid, status="open", legs=filled, credit=credit, fees_usd=fees,
-                max_profit_usd=credit * cv * n - fees, max_loss_usd=(q["width"] - credit) * cv * n + fees)
+                max_profit_usd=credit * cv * n - fees, max_loss_usd=(q["width"] - credit) * cv * n + fees,
+                capital_usd=q.get("equity"), margin_usd=mg, margin_src="estimate" if mg is not None else None,
+                margin_at=db.now_utc() if mg is not None else None)
         stops = (", ".join(x for x in (f"stop above {q['sl_above']:g}" if q["sl_above"] else "",
                                        f"stop below {q['sl_below']:g}" if q["sl_below"] else "") if x) or "no stop")
         stops += ", " + (", ".join(x for x in (f"target above {q['tp_above']:g}" if q["tp_above"] else "",
@@ -747,7 +764,9 @@ def list_trades(status="open", limit=200):
         q = q.where(ai_trades.c.status.in_(OPEN_STATUSES)) if status == "open" else \
             q.where(ai_trades.c.status.notin_(OPEN_STATUSES)) if status == "closed" else q
         rows = conn.execute(q.order_by(ai_trades.c.id.desc()).limit(limit)).all()
-    return [_row_view(r) for r in rows]
+    items = [_row_view(r) for r in rows]
+    delta_margin.fill_trades(ai_trades, [d for d in items if d["status"] != "failed"])   # Capital used of earlier trades
+    return items
 
 
 # ---------------------------------------------------------------- futures trade
@@ -815,6 +834,12 @@ def quote_futures(coin, lots=None):
                suggested_lots=suggested, lots=n, units=units, risk_at_stop=_money(units * dist),
                risk_pct_of_equity=round(units * dist / equity * 100, 2) if equity else None,
                notional=_money(units * price))
+    try:   # Capital used: Delta's isolated margin, the entry value / the leverage the liquidation guard picks
+        lev = liq_guard.choose_leverage(symbol, price, sl, cfg)[0]
+        out.update(leverage=lev, margin_usd=_money(units * price / lev),
+                   margin_pct_of_equity=round(100 * units * price / lev / equity, 2) if equity else None)
+    except Exception:
+        out.update(leverage=None, margin_usd=None, margin_pct_of_equity=None)
     if units * dist > risk_usd * 1.0001 and n > suggested:
         out["notes"].append(f"{n} lots risk ${units * dist:.2f} at the stop, more than your {risk_pct:g}% risk "
                             f"per trade (${risk_usd:.2f}).")

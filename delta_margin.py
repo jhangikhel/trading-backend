@@ -3,8 +3,8 @@ checks or blocks a trade).
 
 Live trades: Delta's own figure, the `margin` of each open position (GET /v2/positions/margined).
 The liquidation guard's live pass reads the positions every 15 s; refresh_live() stores their margin
-at most once a minute on the futures position, the option position and the Daily premium / condor
-trade that holds them. The last read stays on the trade after it closes.
+at most once a minute on the futures position, the option position and the Daily premium / condor /
+Ask AI trade that holds them. The last read stays on the trade after it closes.
 
 Paper trades, and live ones until the first read: worked out from Delta's margin rates in its
 product list (GET /v2/products/{symbol}), so it is an estimate:
@@ -24,7 +24,7 @@ from sqlalchemy import select
 import app_logger
 import db
 import fetch_data
-from db import dp_trades, gc_trades, ic_trades, option_positions, positions
+from db import ai_trades, dp_trades, gc_trades, ic_trades, option_positions, positions
 
 PRODUCT_SECONDS = 3600           # a live product's rates are read again after an hour (expired: never)
 MISSING_SECONDS = 24 * 3600      # a symbol Delta doesn't know is not asked again for a day
@@ -138,7 +138,7 @@ def _wants(t):
 
 
 def fill_trades(table, items, cap=FETCH_CAP, workers=8):
-    """Daily premium / condor trade dicts (dp_trades, ic_trades, gc_trades rows) with no margin yet:
+    """Daily premium / condor / Ask AI trade dicts (dp_trades, ic_trades, gc_trades, ai_trades rows) with no margin yet:
     works it out from Delta's rates at entry, stores it (margin_src "estimate") and sets it on the
     dicts. Reads at most `cap` products a call: the rest get theirs on a later call or from the
     backfill. Never raises."""
@@ -196,7 +196,7 @@ def fill_option_positions(items):
 
 
 def start_backfill(delay=60):
-    """In the background: works out the margin of every Daily premium / condor trade that has none
+    """In the background: works out the margin of every Daily premium / condor / Ask AI trade that has none
     (trades from before it was recorded), a few at a time so Delta isn't asked too fast."""
     threading.Thread(target=_backfill, args=(delay,), name="margin-backfill", daemon=True).start()
 
@@ -205,7 +205,7 @@ def _backfill(delay, batch=20, pause=3.0):
     time.sleep(delay)
     filled = 0
     try:
-        for table in (dp_trades, ic_trades, gc_trades):
+        for table in (dp_trades, ic_trades, gc_trades, ai_trades):
             last_id = 0
             while True:
                 with db.begin() as conn:
@@ -249,7 +249,7 @@ def _share(on_delta, symbol, contracts):
 
 def refresh_live(on_delta, live_futures=(), force=False):
     """Stores Delta's margin (`on_delta`: {product_symbol: position} from GET /positions/margined) on
-    the open live futures positions, option positions and Daily premium / condor trades - at most
+    the open live futures positions, option positions and Daily premium / condor / Ask AI trades - at most
     once a minute. A trade none of whose contracts is open on Delta keeps its last value."""
     if not force and time.time() - _last_refresh["at"] < REFRESH_SECONDS:
         return
@@ -268,7 +268,7 @@ def refresh_live(on_delta, live_futures=(), force=False):
             if m is not None:
                 conn.execute(option_positions.update().where(option_positions.c.id == r.id)
                              .values(margin_usd=round(m, 4), margin_src="delta", margin_at=now))
-        for table in (dp_trades, ic_trades, gc_trades):
+        for table in (dp_trades, ic_trades, gc_trades, ai_trades):
             for t in conn.execute(select(table.c.id, table.c.lots, table.c.legs)
                                   .where(table.c.mode == "live", table.c.status.in_(LIVE_STATUSES))).all():
                 parts = [_share(on_delta, leg.get("symbol"), t.lots) for leg in (t.legs or [])]
@@ -290,12 +290,12 @@ def live_due():
 
 
 def any_live_open():
-    """Whether a live option position or Daily premium / condor trade is open."""
+    """Whether a live option position or Daily premium / condor / Ask AI trade is open."""
     with db.begin() as conn:
         if conn.execute(select(option_positions.c.id).where(option_positions.c.status == "open",
                                                             option_positions.c.mode == "live").limit(1)).first():
             return True
-        for table in (dp_trades, ic_trades, gc_trades):
+        for table in (dp_trades, ic_trades, gc_trades, ai_trades):
             if conn.execute(select(table.c.id).where(table.c.mode == "live",
                                                      table.c.status.in_(LIVE_STATUSES)).limit(1)).first():
                 return True

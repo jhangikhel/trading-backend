@@ -733,6 +733,12 @@ ai_trades = Table(
     Column("created_by", String(64), nullable=True),
     Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
     Column("closed_at", UtcDateTime, nullable=True),
+    Column("capital_usd", Money, nullable=True),              # the equity the risk per trade was worked out from, at entry
+    # Capital used (delta_margin.py): the margin Delta Exchange blocks for the trade's legs. Live: read from
+    # Delta every minute while open, the last read kept; paper: estimated from Delta's margin rates.
+    Column("margin_usd", Money, nullable=True),
+    Column("margin_src", String(8), nullable=True),           # delta (read from Delta) / estimate (Delta's rates)
+    Column("margin_at", UtcDateTime, nullable=True),          # when it was read / worked out
     Index("ix_ai_trades_status", "status"),
 )
 

@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS ai_trades (
 	created_by VARCHAR(64), 
 	opened_at DATETIME(6) NOT NULL, 
 	closed_at DATETIME(6), 
+	capital_usd FLOAT(53), 
+	margin_usd FLOAT(53), 
+	margin_src VARCHAR(8), 
+	margin_at DATETIME(6), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
