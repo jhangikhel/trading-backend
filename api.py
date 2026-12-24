@@ -65,6 +65,7 @@ import trade_controls
 import trade_controls_api
 import journal_api
 import menu_api
+import paper_reset
 from trading_api import router as trading_router
 
 app = FastAPI(
@@ -302,6 +303,7 @@ app.include_router(combo_api.router)  # /combo (Iron condor + Daily premium + Go
 app.include_router(trade_controls_api.router)  # /trade-controls, /ai, /alerts (close one side, levels, AI, loss e-mail)
 app.include_router(journal_api.router)  # /journal (each user's own trading journal + AI review)
 app.include_router(menu_api.router)  # /menu (Settings -> Menu: hidden / In progress menu sections and pages)
+app.include_router(paper_reset.router)  # /trading/paper-reset (Settings -> Risk management: delete paper trades, start at $1,000)
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
 app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Charts page text)
