@@ -41,7 +41,7 @@ import pandas as pd
 
 import analysis_store
 import strategy_core as sc
-from trade_rules import TAKER_FEE, bankruptcy_price, exit_fee_rate, liquidation_price, margin_verdict
+from trade_rules import bankruptcy_price, exit_fee_rate, liquidation_price, margin_verdict, taker_fee
 from fetch_data_range import fetch_range_for_backtest, to_unix
 from smc import SMC
 from strategy_pa import PriceAction
@@ -119,7 +119,7 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
         nonlocal equity, peak, max_dd
         d = 1 if trade["side"] == "BUY" else -1
         for e in trade["exits"][parts_before:]:
-            fee = trade["units"] * e["fraction"] * e["price"] * exit_fee_rate(e["reason"])
+            fee = trade["units"] * e["fraction"] * e["price"] * exit_fee_rate(e["reason"], trade["symbol"])
             trade["fees"] += fee
             pnl = trade["units"] * e["fraction"] * (e["price"] - trade["entry_price"]) * d - fee
             trade["pnl"] += pnl
@@ -193,7 +193,7 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                                                           contracts=liq_guard.paper_contracts(symbol, risk / dist))
                     used = sum(o["units"] * o["remaining"] * o["entry_price"] / o["leverage"]
                                for o in open_trades.values() if o.get("leverage"))
-                    ok, why = margin_verdict(notional / lev, notional * TAKER_FEE, equity, used, equity - used,
+                    ok, why = margin_verdict(notional / lev, notional * taker_fee(symbol), equity, used, equity - used,
                                              max_margin_pct, lev)
                     if not ok:
                         decisions.append({**row, "action": "SKIP",
@@ -203,7 +203,7 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                              "margin": round(notional / lev, 2),
                              "liq_price": liquidation_price(side, setup["entry_price"], lev, info["mm_pct"] / 100),
                              "bankruptcy_price": bankruptcy_price(side, setup["entry_price"], lev)}
-                entry_fee = risk / dist * setup["entry_price"] * TAKER_FEE      # market entry
+                entry_fee = risk / dist * setup["entry_price"] * taker_fee(symbol)      # market entry, Delta's rate
                 equity -= entry_fee
                 days.setdefault(closed_at.date(), [equity + entry_fee, 0.0])[1] -= entry_fee
                 open_trades[symbol] = {

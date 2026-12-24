@@ -58,32 +58,54 @@ def enforce_min_reward(side, entry, stop_loss, t1, t2=None, t3=None, min_r=MIN_T
 TARGET_SPLITS = (0.65, 0.25, 0.10)
 EXIT_REASONS = ("T1", "T2", "T3")
 
-# Exchange fees (Delta Exchange futures, assumption - see the fee schedule):
-# market orders (entries, stops, time / manual / kill-switch exits) pay the
-# TAKER rate; target exits rest as limit orders and pay the MAKER rate.
-# Shared by the backtests and the paper/live trade booking, so both report
-# P&L after the same fees.
-TAKER_FEE = 0.0005
-MAKER_FEE = 0.0002
+# Exchange fees: each symbol's own Delta Exchange rates plus GST (delta_costs.futures_rates: read from
+# Delta's product listing, cached; Delta's 2026-12-24 rates when it can't be read). Market orders
+# (entries, stops, time / manual / kill-switch exits) pay the TAKER rate; target exits rest as limit
+# orders and pay the MAKER rate. Shared by the backtests and the paper/live trade booking, so both
+# report P&L after the same fees (live trades book Delta's actual commission instead).
+# GST: Delta India adds 18% GST to every trading fee. Its listed rates leave it out; the commission it
+# charges (paid_commission) includes it (checked on a live option fill, 2026-12-24). Every rate here
+# is the listed rate x (1 + GST), so paper trades and backtests pay what a live trade pays.
+# TAKER_FEE / MAKER_FEE: BTC / ETH / SOL's rates with GST, used when no symbol is given (research scripts).
+GST = 0.18
+TAKER_FEE = 0.0005 * (1 + GST)
+MAKER_FEE = 0.0002 * (1 + GST)
 
 
-def exit_fee_rate(reason):
-    return MAKER_FEE if reason in EXIT_REASONS else TAKER_FEE
+def _rates(symbol):
+    if not symbol:
+        return TAKER_FEE, MAKER_FEE
+    import delta_costs
+    return delta_costs.futures_rates(symbol)
 
 
-def trade_fees(units, entry_price, exits, entry_rate=TAKER_FEE):
-    """Estimated fees of a whole trade: the entry (taker) plus every exit part
-    (exits: [{"fraction", "price", "reason"}]). In quote currency."""
-    fee = abs(units) * entry_price * entry_rate        # taker (market) unless a limit entry
+def taker_fee(symbol=None):
+    return _rates(symbol)[0]
+
+
+def exit_fee_rate(reason, symbol=None):
+    taker, maker = _rates(symbol)
+    return maker if reason in EXIT_REASONS else taker
+
+
+def trade_fees(units, entry_price, exits, entry_rate=None, symbol=None, limit_entry=False):
+    """Fees of a whole trade at `symbol`'s Delta rates: the entry (taker, or maker for a limit entry;
+    `entry_rate` overrides) plus every exit part (exits: [{"fraction", "price", "reason"}]). In quote
+    currency."""
+    taker, maker = _rates(symbol)
+    if entry_rate is None:
+        entry_rate = maker if limit_entry else taker
+    fee = abs(units) * entry_price * entry_rate
     for e in exits:
-        fee += abs(units) * e["fraction"] * e["price"] * exit_fee_rate(e["reason"])
+        fee += abs(units) * e["fraction"] * e["price"] * (maker if e["reason"] in EXIT_REASONS else taker)
     return fee
 
 
-def part_fees(units, entry_price, exit_price, reason):
+def part_fees(units, entry_price, exit_price, reason, symbol=None):
     """Fees of closing `units` at `exit_price`: that part's share of the entry
     fee plus the exit fee (so the parts of a trade add up to trade_fees)."""
-    return abs(units) * (entry_price * TAKER_FEE + exit_price * exit_fee_rate(reason))
+    taker, maker = _rates(symbol)
+    return abs(units) * (entry_price * taker + exit_price * (maker if reason in EXIT_REASONS else taker))
 
 
 def extend_target(t1, t2):

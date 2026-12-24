@@ -799,7 +799,7 @@ def _paper_pnl(t, marks, spot):
     pnl = 0.0
     for l in t.legs:
         sell = l["action"] == "sell"
-        pnl -= bt.fee(t.spot, l["price"]) * cv * lots
+        pnl -= bt.fee(t.spot, l["price"], u) * cv * lots
         parts = [tuple(x) for x in l.get("exits") or []]
         if not parts and l.get("exit_price") is not None:
             parts = [(lots, l["exit_price"], l.get("exit_spot") or spot)]
@@ -811,7 +811,7 @@ def _paper_pnl(t, marks, spot):
             h = bt.half_spread(u, m)
             parts.append((left, m + h if sell else max(m - h, 0.0), spot))
         for k, x, s in parts:
-            pnl += ((l["price"] - x) if sell else (x - l["price"])) * cv * k - bt.fee(s, x) * cv * k
+            pnl += ((l["price"] - x) if sell else (x - l["price"])) * cv * k - bt.fee(s, x, u) * cv * k
     return pnl
 
 

@@ -309,7 +309,7 @@ def pnl_now(t, marks, spot):
     pnl = 0.0
     for l in t.legs:
         sell = l["action"] == "sell"
-        pnl -= bt.fee(t.spot, l["price"])
+        pnl -= bt.fee(t.spot, l["price"], u)
         if "exit_price" in l:
             x, s = l["exit_price"], l.get("exit_spot") or spot
         else:
@@ -317,7 +317,7 @@ def pnl_now(t, marks, spot):
             h = bt.half_spread(u, m)
             x, s = (m + h) if sell else max(m - h, 0.0), spot
         pnl += (l["price"] - x) if sell else (x - l["price"])
-        pnl -= bt.fee(s, x)
+        pnl -= bt.fee(s, x, u)
     return pnl
 
 
@@ -362,11 +362,11 @@ def _book(t, prices, spot):
         if l["leg"] in prices and "exit_price" not in l:
             l = {**l, "exit_price": float(prices[l["leg"]]), "exit_spot": spot}
         legs.append(l)
-        fees += bt.fee(t.spot, l["price"]) * cv * lots
+        fees += bt.fee(t.spot, l["price"], t.underlying) * cv * lots
         sgn = 1 if l["action"] == "sell" else -1
         if "exit_price" in l:
             pnl += sgn * (l["price"] - l["exit_price"]) * cv * lots
-            fees += bt.fee(l["exit_spot"], l["exit_price"]) * cv * lots
+            fees += bt.fee(l["exit_spot"], l["exit_price"], t.underlying) * cv * lots
         else:
             pnl += sgn * l["price"] * cv * lots
     return legs, pnl - fees, fees
@@ -682,7 +682,7 @@ class CondorSection:
             if not bid or not ask:
                 raise NotReady("No live bid/ask for one of the strikes.")
             credit += bid - ask
-            fee1 += bt.fee(spot, bid) + bt.fee(spot, ask)
+            fee1 += bt.fee(spot, bid, u) + bt.fee(spot, ask, u)
             width = max(width, abs(k2 - k1))
             legs += [{"leg": f"long_{typ}", "symbol": book[typ][k2]["symbol"], "strike": k2, "action": "buy", "price": ask},
                      {"leg": f"short_{typ}", "symbol": book[typ][k1]["symbol"], "strike": k1, "action": "sell", "price": bid}]

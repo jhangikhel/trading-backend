@@ -54,6 +54,8 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import requests
 
+import delta_costs
+
 BASE = "https://api.india.delta.exchange/v2"
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_backtest", "daily_premium")
 
@@ -71,7 +73,6 @@ OFF_GRID = {"BTC": (1000, 500)}   # coin: (every, at) - strikes k with k % every
 SPREAD = {"BTC": (0.25, 0.08, 1.0, 60.0, 1.5, 0.007), "ETH": (0.05, 0.08, 0.1, 3.0, 0.15, 0.008),
           "XAUT": (0.1, 0.05, 0.3, 10.0, 0.3, 0.02)}
 SPREAD_MULT = 1.0
-FEE_RATE, FEE_CAP = 0.0001, 0.035
 EXPIRY_HOURS = {"BTC": 12, "ETH": 12, "XAUT": 16}   # UTC hour the daily options settle (Gold: 21:30 IST)
 EXPIRY_HOUR = 12                                      # BTC / ETH (kept for callers that don't pass a coin)
 
@@ -195,8 +196,12 @@ def half_spread(u, px):
     return h * SPREAD_MULT
 
 
-def fee(spot, premium):
-    return min(FEE_RATE * spot, FEE_CAP * max(premium, 0.0))
+def fee(spot, premium, u=None):
+    """Delta's option fee per coin: min(taker rate x coin price, premium cap x premium), at the rates Delta
+    lists for `u`'s options plus 18% GST (delta_costs.option_rates, cached; Delta's 2026-12-24 rates if it
+    can't be read)."""
+    rate, cap = delta_costs.option_rates(u)
+    return min(rate * spot, cap * max(premium, 0.0))
 
 
 def strike_candidates(u, lo, hi):
@@ -423,7 +428,7 @@ def simulate_day(u, day, s):
             for typ, ks, kl, a, b in legs:
                 ps, pl = a[te], b[te]
                 c += (ps - half_spread(u, ps)) - (pl + half_spread(u, pl))
-                f += fee(spot, ps - half_spread(u, ps)) + fee(spot, pl + half_spread(u, pl))
+                f += fee(spot, ps - half_spread(u, ps), u) + fee(spot, pl + half_spread(u, pl), u)
             return max(abs(kl - ks) for typ, ks, kl, a, b in legs) - c + f
         em_max_loss = cost_in(legs)   # the K x EM spread: sets the size when size_from_em_strikes
         if s.get("strike_rule", "em") == "premium":
@@ -448,7 +453,7 @@ def simulate_day(u, day, s):
         for typ, ks, kl, a, b in legs:
             ps, pl = a[te], b[te]
             credit += (ps - half_spread(u, ps)) - (pl + half_spread(u, pl))
-            fees += fee(spot, ps - half_spread(u, ps)) + fee(spot, pl + half_spread(u, pl))   # on the fill prices
+            fees += fee(spot, ps - half_spread(u, ps), u) + fee(spot, pl + half_spread(u, pl), u)   # on the fill prices
             spread_in += half_spread(u, ps) + half_spread(u, pl)
         width = max(abs(kl - ks) for typ, ks, kl, a, b in legs)
         if credit <= 0:
@@ -485,7 +490,7 @@ def simulate_day(u, day, s):
                 ps, pl = a[t], b[t]
                 xs, xl = ps + half_spread(u, ps), max(pl - half_spread(u, pl), 0.0)   # buy back at the offer, sell at the bid
                 cost += xs - xl
-                cfees += fee(sp.get(t, spot), xs) + fee(sp.get(t, spot), xl)        # Delta's fee on the fill, at the price then
+                cfees += fee(sp.get(t, spot), xs, u) + fee(sp.get(t, spot), xl, u)  # Delta's fee on the fill, at the price then
                 cspread += half_spread(u, ps) + min(half_spread(u, pl), pl)
             if missing:
                 continue

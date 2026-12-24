@@ -46,9 +46,19 @@ def cached(symbol):
     return hit is not None and time.time() - hit[0] < hit[1]
 
 
+def _rate(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f >= 0 else None
+
+
 def rates(symbol):
-    """{"im", "scale", "cv"} of an option or future: Delta's initial margin %, its scaling per
-    contract and the contract value. None when Delta can't be read or doesn't know the symbol."""
+    """{"im", "scale", "cv", "taker", "maker", "funding_s"} of an option or future: Delta's initial
+    margin %, its scaling per contract, the contract value, the taker / maker fee rates (None if
+    not listed) and the funding interval in seconds (perpetuals, else None). None when Delta can't
+    be read or doesn't know the symbol. Also the fee rates' source (delta_costs.py)."""
     with _plock:
         hit = _products.get(symbol)
     if hit is not None and time.time() - hit[0] < hit[1]:
@@ -62,8 +72,12 @@ def rates(symbol):
             p = (resp.json() or {}).get("result") or {}
             cv = float(p.get("contract_value") or 0)
             if cv > 0:
+                specs = p.get("product_specs") or {}
                 got = {"im": float(p.get("initial_margin") or 0),
-                       "scale": float(p.get("initial_margin_scaling_factor") or 0), "cv": cv}
+                       "scale": float(p.get("initial_margin_scaling_factor") or 0), "cv": cv,
+                       "taker": _rate(p.get("taker_commission_rate")),
+                       "maker": _rate(p.get("maker_commission_rate")),
+                       "funding_s": _rate(specs.get("rate_exchange_interval")) or None}
                 keep = float("inf") if p.get("state") == "expired" else PRODUCT_SECONDS
     except Exception:
         pass

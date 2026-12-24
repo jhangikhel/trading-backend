@@ -9,14 +9,19 @@ positions.initial_stop_loss keeps the original.
 Paper positions are managed here against the mark price: every 15 s by the
 price-trigger monitor (manage_all) and on every strategy cycle
 (manage_position). risk_manager.partial_close is a compare-and-set on
-targets_hit, so the two callers can never book the same exit twice.
+targets_hit, so the two callers can never book the same exit twice. A paper
+target fills at its level (a resting limit order); a paper stop, time, manual or
+kill-switch exit fills at Delta's best bid (long) / ask (short) at that moment
+(delta_costs.touch), as a market order would.
 
 Live positions carry real orders on Delta Exchange (placed by
 DeltaBroker.place_multi_target_entry): one reduce-only stop for the whole
 position and one reduce-only limit order per target. The exchange does the
 exiting; this module watches the orders, books each fill, and after T1/T2
 moves the stop order (DeltaBroker.replace_stop - if that fails the remaining
-position is closed at market rather than left unprotected).
+position is closed at market rather than left unprotected). Every live exit is
+booked at Delta's average fill price with the commission Delta charged on that
+order (delta_costs.order_fill).
 
 Positions opened before three targets existed (no take_profit_2/3) keep the
 old behaviour: one exit at T1 or the stop.
@@ -34,6 +39,7 @@ from datetime import datetime, timedelta, timezone
 import app_logger
 import contracts
 import credential_store as cs
+import delta_costs
 import risk_manager as rm
 from delta_broker import DeltaBroker, DeltaBrokerError
 from trade_rules import (EXIT_REASONS, TARGET_SPLITS, past_level, split_contracts, split_units, stop_reason,
@@ -84,6 +90,10 @@ def _paper(pos):
 
 def _reached(side, price, level):
     return price >= level if side == "buy" else price <= level
+
+
+def _closing_side(side):
+    return "sell" if side == "buy" else "buy"
 
 
 def _stop_hit(side, price, stop):
@@ -158,12 +168,12 @@ def _manage_by_price(pos, price, paper):
         if _stop_hit(side, price, stop):
             reason = "LOCK_STOP" if hit == 0 and _lock_of(pos) and stop != (pos.get("initial_stop_loss") or stop) \
                 else stop_reason(hit)
-            # Paper: filled at the price that crossed the stop (a stop-market order fills at the market,
-            # so a gap past the stop costs the gap). Legacy live bookkeeping keeps the stop level.
-            fill = price if paper else stop
+            # Paper: a stop-market order fills at the market - Delta's best bid (long) / ask (short)
+            # now, so a gap past the stop costs the gap. Legacy live bookkeeping keeps the stop level.
+            fill, src = delta_costs.touch(symbol, _closing_side(side), fallback=price) if paper else (stop, "stop")
             pnl = rm.close_position(symbol, fill, reason, is_paper=paper)
             if pnl is not None:
-                at = f"filled at {fill:g}" if fill != stop else "filled at the stop"
+                at = f"filled at {fill:g} (Delta's {src})" if paper else "filled at the stop"
                 events.append(_event(symbol, "CLOSE", reason, f"Stop {stop:g} hit ({reason}, {at}) - closed the "
                                      f"rest, P&L {pnl:.2f}", pnl, price=price))
             break
@@ -247,10 +257,11 @@ def _manage_live(pos, broker, price=None):
 
     stop_state = _order_state(broker, ids.get("stop_loss"))
     if _filled(stop_state):
-        price = float(stop_state.get("average_fill_price") or pos["stop_loss"])
+        fill, fee = delta_costs.order_fill(None, stop_state)
+        price = fill or float(pos["stop_loss"])
         _cancel_targets(broker, product_id, ids, hit)
         reason = stop_reason(hit)
-        pnl = rm.close_position(symbol, price, reason, is_paper=False)
+        pnl = rm.close_position(symbol, price, reason, is_paper=False, exit_fee=fee)
         if pnl is not None:
             events.append(_event(symbol, "CLOSE", reason, f"LIVE stop filled @ {price:g} ({reason}), P&L {pnl:.2f}", pnl))
         return events
@@ -278,7 +289,8 @@ def _manage_live(pos, broker, price=None):
         state = _order_state(broker, t.get("order"))
         if not _filled(state):
             break
-        price = float(state.get("average_fill_price") or t["price"])
+        fill, fee = delta_costs.order_fill(None, state)
+        price = fill or float(t["price"])
         pos = rm.get_open_position(symbol)
         if pos is None:
             break
@@ -290,7 +302,7 @@ def _manage_live(pos, broker, price=None):
             except (DeltaBrokerError, KeyError, TypeError):
                 pass
             _cancel_targets(broker, product_id, ids, k + 1)
-            pnl = rm.close_position(symbol, price, reason, is_paper=False)
+            pnl = rm.close_position(symbol, price, reason, is_paper=False, exit_fee=fee)
             if pnl is not None:
                 events.append(_event(symbol, "CLOSE", reason, f"LIVE {reason} filled @ {price:g} - position closed, "
                                      f"P&L {pnl:.2f}", pnl))
@@ -301,16 +313,18 @@ def _manage_live(pos, broker, price=None):
                                             new_stop)
         except DeltaBrokerError as e:
             # replace_stop already closed the rest at market. Book the target
-            # fill, then the emergency close at the target price (best estimate).
-            rm.partial_close(symbol, t["size"], price, reason, is_paper=False, expected_targets_hit=k)
+            # fill, then the emergency close at Delta's fill (the target price if Delta doesn't say).
+            rm.partial_close(symbol, t["size"], price, reason, is_paper=False, expected_targets_hit=k, exit_fee=fee)
             _cancel_targets(broker, product_id, ids, k + 1)
-            pnl = rm.close_position(symbol, price, "STOP_MOVE_FAILED", is_paper=False)
+            close_px, close_fee = delta_costs.order_fill(broker, getattr(e, "close_order", None))
+            pnl = rm.close_position(symbol, close_px or price, "STOP_MOVE_FAILED", is_paper=False,
+                                    exit_fee=close_fee)
             app_logger.log_error("exits", f"{symbol}: {e}")
             events.append(_event(symbol, "CLOSE", "STOP_MOVE_FAILED", str(e), pnl))
             break
         ids["stop_loss"] = new_order
         pnl = rm.partial_close(symbol, t["size"], price, reason, is_paper=False, expected_targets_hit=k,
-                               new_stop_loss=new_stop, order_ids=ids)
+                               new_stop_loss=new_stop, order_ids=ids, exit_fee=fee)
         if pnl is None:
             break
         events.append(_event(symbol, "PARTIAL", reason, f"LIVE {reason} filled @ {price:g}: closed {t['size']} "
@@ -347,9 +361,13 @@ def manage_position(pos, price, broker=None):
 
 
 def _time_exit(pos, price, paper, ids, broker):
-    """Max holding time reached: close what's left at the current price."""
+    """Max holding time reached: close what's left at market - live at Delta's fill, paper at Delta's
+    best bid / ask now."""
     symbol = pos["symbol"]
-    if not paper and ids.get("multi_target") and broker is not None:
+    fee = None
+    if paper:
+        price, _ = delta_costs.touch(symbol, _closing_side(pos["side"]), fallback=price)
+    elif ids.get("multi_target") and broker is not None:
         product_id = ids.get("product_id")
         try:
             broker.cancel_order(product_id, (ids.get("stop_loss") or {}).get("id"))
@@ -357,13 +375,15 @@ def _time_exit(pos, price, paper, ids, broker):
             pass
         _cancel_targets(broker, product_id, ids, 0)
         try:
-            broker.place_order(product_id=product_id, size=int(pos["size"]),
-                               side="sell" if pos["side"] == "buy" else "buy",
-                               order_type="market_order", reduce_only=True)
+            resp = broker.place_order(product_id=product_id, size=int(pos["size"]),
+                                      side="sell" if pos["side"] == "buy" else "buy",
+                                      order_type="market_order", reduce_only=True)
         except DeltaBrokerError as e:
             app_logger.log_error("exits", f"{symbol}: time-exit market order failed: {e}")
             return []
-    pnl = rm.close_position(symbol, price, "TIME", is_paper=paper)
+        fill, fee = delta_costs.order_fill(broker, resp)
+        price = fill or price
+    pnl = rm.close_position(symbol, price, "TIME", is_paper=paper, exit_fee=fee)
     if pnl is None:
         return []
     return [_event(symbol, "CLOSE", "TIME", f"Held {MAX_HOLD.total_seconds() / 3600:.0f}h - closed the rest at "
@@ -384,10 +404,11 @@ def manage_all(prices, broker=None):
 
 def close_manual(symbol, price, broker=None, reason="MANUAL"):
     """Closes an open futures position now (the Open Positions 'Close'
-    button). Paper: at `price` (the current mark). Live: cancels the
-    position's stop-loss and target orders, then a reduce-only market order
-    for what's left; the trade is booked at Delta's average fill price when
-    it reports one, else at `price`. Returns the close event, or None if
+    button). Paper: at Delta's best bid (long) / ask (short) now, `price` (the
+    current mark) if Delta has no quote. Live: cancels the position's stop-loss
+    and target orders, then a reduce-only market order for what's left; the
+    trade is booked at Delta's average fill price and commission when it reports
+    them, else at `price`. Returns the close event, or None if
     there was no position. Raises DeltaBrokerError if the live order fails
     (the position is then left as it is)."""
     with _lock:
@@ -395,8 +416,10 @@ def close_manual(symbol, price, broker=None, reason="MANUAL"):
         if pos is None:
             return None
         paper = _paper(pos)
-        exit_price = price
-        if not paper:
+        exit_price, fee = price, None
+        if paper:
+            exit_price, _ = delta_costs.touch(symbol, _closing_side(pos["side"]), fallback=price)
+        else:
             if broker is None:
                 creds = cs.load_credentials()
                 if not creds:
@@ -419,11 +442,9 @@ def close_manual(symbol, price, broker=None, reason="MANUAL"):
             resp = broker.place_order(product_id=product_id, size=int(pos["size"]),
                                       side="sell" if pos["side"] == "buy" else "buy",
                                       order_type="market_order", reduce_only=True)
-            try:
-                exit_price = float((resp or {}).get("average_fill_price") or price)
-            except (TypeError, ValueError):
-                exit_price = price
-        pnl = rm.close_position(symbol, exit_price, reason, is_paper=paper)
+            fill, fee = delta_costs.order_fill(broker, resp)
+            exit_price = fill or price
+        pnl = rm.close_position(symbol, exit_price, reason, is_paper=paper, exit_fee=fee)
         if pnl is None:
             return None
         return _event(symbol, "CLOSE", reason, f"Closed manually at {exit_price:g}, P&L {pnl:.2f}", pnl,
@@ -529,10 +550,12 @@ def _check_orders(broker, ids, hit):
 def close_part(symbol, price, size=None, fraction=None, broker=None):
     """Closes a part of an open futures position now (Open trades: Close part).
     Not a target hit: targets_hit and the stop stay, the targets left shrink by
-    the same share. Paper: booked at `price` (the mark). Live (three-target
-    positions): the target orders are taken off, a reduce-only market order
-    closes the part, the stop order is resized to what is left and the target
-    orders are placed again for it, split T1/T2/T3 as before. Returns the event,
+    the same share. Paper: booked at Delta's bid (long) / ask (short) now
+    (delta_costs.touch; `price`, the mark, if Delta shows no quote). Live
+    (three-target positions): the target orders are taken off, a reduce-only
+    market order closes the part (booked at Delta's fill and commission), the
+    stop order is resized to what is left and the target orders are placed
+    again for it, split T1/T2/T3 as before. Returns the event,
     None if there was no position. Raises ManualError (nothing changed) or
     DeltaBrokerError (the market order failed: the position is as it was)."""
     with _lock:
@@ -544,13 +567,15 @@ def close_part(symbol, price, size=None, fraction=None, broker=None):
         hit = int(pos.get("targets_hit") or 0)
         side = pos["side"]
         if paper:
+            price, src = delta_costs.touch(symbol, _closing_side(side), fallback=price)
             pnl = rm.partial_close(symbol, q, price, "MANUAL", is_paper=True, expected_targets_hit=hit,
                                    count_target=False)
             if pnl is None:
                 return None
             left = float(pos["size"]) - q
             return _event(symbol, "PARTIAL", "MANUAL", f"Closed {q:g} of {float(pos['size']):g} by hand at {price:g} "
-                          f"({left:g} left, stop {float(pos['stop_loss']):g}), P&L {pnl:.2f}", pnl, exit_price=price,
+                          f"(Delta's {src}; {left:g} left, stop {float(pos['stop_loss']):g}), P&L {pnl:.2f}", pnl,
+                          exit_price=price,
                           closed_size=q, size_left=left, mode="paper", strategy=pos.get("strategy"))
 
         ids = _ids(pos)
@@ -572,25 +597,25 @@ def close_part(symbol, price, size=None, fraction=None, broker=None):
             ids["targets"] = _place_targets(broker, product_id, side, ids, hit, old_sizes)   # put them back
             rm.update_position(symbol, order_ids=ids)
             raise
-        try:
-            fill = float((resp or {}).get("average_fill_price") or price)
-        except (TypeError, ValueError):
-            fill = price
+        fill, fee = delta_costs.order_fill(broker, resp)     # Delta's fill and commission (the mark if not reported)
+        fill = fill or price
         stop = float(pos["stop_loss"])
         try:
             ids["stop_loss"] = broker.replace_stop(product_id, (ids.get("stop_loss") or {}).get("id"), left, side, stop)
         except DeltaBrokerError as e:
-            # replace_stop closed the rest at market: book the part, then the rest.
+            # replace_stop closed the rest at market: book the part, then the rest at that order's fill.
             pnl = rm.partial_close(symbol, q, fill, "MANUAL", is_paper=False, expected_targets_hit=hit,
-                                   count_target=False) or 0.0
-            pnl += rm.close_position(symbol, fill, "STOP_MOVE_FAILED", is_paper=False) or 0.0
+                                   exit_fee=fee, count_target=False) or 0.0
+            rest_px, rest_fee = delta_costs.order_fill(broker, getattr(e, "close_order", None))
+            pnl += rm.close_position(symbol, rest_px or fill, "STOP_MOVE_FAILED", is_paper=False,
+                                     exit_fee=rest_fee) or 0.0
             app_logger.log_error("exits", f"{symbol}: {e}")
             return _event(symbol, "CLOSE", "STOP_MOVE_FAILED", f"Closed {q} contract(s) by hand, then the stop could "
                           f"not be resized, so the rest was closed at market: {e}", pnl, exit_price=fill,
                           closed_size=have, size_left=0, mode="live", strategy=pos.get("strategy"))
         ids["targets"] = _place_targets(broker, product_id, side, ids, hit, _left_parts(hit, left))
         pnl = rm.partial_close(symbol, q, fill, "MANUAL", is_paper=False, expected_targets_hit=hit,
-                               order_ids=ids, count_target=False)
+                               order_ids=ids, exit_fee=fee, count_target=False)
         if pnl is None:
             return None
         failed = [EXIT_REASONS[k] for k, t in enumerate(ids["targets"]) if k >= hit and isinstance(t, dict)
@@ -650,8 +675,9 @@ def move_stop(symbol, new_stop, price, broker=None):
                                                        int(pos["size"]), side, new_stop)
             except DeltaBrokerError as e:
                 _cancel_targets(broker, product_id, ids, int(pos.get("targets_hit") or 0))
-                at = price if price is not None else old
-                pnl = rm.close_position(symbol, at, "STOP_MOVE_FAILED", is_paper=False)
+                at, fee = delta_costs.order_fill(broker, getattr(e, "close_order", None))   # the emergency close
+                at = at or (price if price is not None else old)
+                pnl = rm.close_position(symbol, at, "STOP_MOVE_FAILED", is_paper=False, exit_fee=fee)
                 app_logger.log_error("exits", f"{symbol}: {e}")
                 return _event(symbol, "CLOSE", "STOP_MOVE_FAILED", str(e), pnl, closed=True, mode="live",
                               strategy=pos.get("strategy"))

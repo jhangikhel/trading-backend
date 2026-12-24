@@ -339,7 +339,7 @@ def plan(u, s=None, mode=None, hour=None):
             out["problems"].append("No bid / offer on the K x EM spread that sets the size.")
             return out
         em_credit = sum(q["bid"] if a == "sell" else -q["ask"] for _, q, a, _ in legs)
-        em_fees = sum(bt.fee(spot, q["bid"] if a == "sell" else q["ask"]) for _, q, a, _ in legs)
+        em_fees = sum(bt.fee(spot, q["bid"] if a == "sell" else q["ask"], u) for _, q, a, _ in legs)
         size_per_lot = (max(widths.values()) - em_credit + em_fees) * cv
         out["em_strikes"] = {n: st for n, _, _, st in legs}
     if premium:
@@ -372,7 +372,7 @@ def plan(u, s=None, mode=None, hour=None):
         return out
     credit = sum(q["bid"] if a == "sell" else -q["ask"] for _, q, a, _ in legs)
     width = max(widths.values())
-    fees = sum(bt.fee(spot, q["bid"] if a == "sell" else q["ask"]) for _, q, a, _ in legs)
+    fees = sum(bt.fee(spot, q["bid"] if a == "sell" else q["ask"], u) for _, q, a, _ in legs)
     out["legs"] = [{"leg": n, "symbol": q["symbol"], "strike": st, "action": a, "bid": q["bid"], "ask": q["ask"],
                     "mark": q.get("mark")} for n, q, a, st in legs]
     out.update(credit=credit, width=width, credit_ratio=credit / width if width else None,

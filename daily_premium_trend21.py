@@ -133,7 +133,7 @@ def open_loss(u, legs, credit, spot0, marks, spot):
         m = marks[l["symbol"]]
         h = bt.half_spread(u, m)
         cost += m + h if l["action"] == "sell" else -max(m - h, 0.0)
-        fees += bt.fee(spot0, l["price"]) + bt.fee(spot, m)
+        fees += bt.fee(spot0, l["price"], u) + bt.fee(spot, m, u)
     return cost + fees - credit
 
 
@@ -173,7 +173,7 @@ def plan(u, now=None):
         raise NotReady("No live bid/ask for one of the strikes.")
     cv = bt.CONTRACT_VALUE[u]
     credit, width = bid - ask, abs(k2 - k1)
-    fee1 = bt.fee(spot, bid) + bt.fee(spot, ask)
+    fee1 = bt.fee(spot, bid, u) + bt.fee(spot, ask, u)
     if credit <= 0 or width <= credit - fee1:
         p["problems"].append("No usable credit at live prices.")
         return p
@@ -264,10 +264,10 @@ def _finish(t, status, spot, exits, note=None, keep=None):
         n = left - keep.get(l["leg"], 0)
         if n > 0:
             parts.append([n, float(exits[l["leg"]]), spot])
-        fees += bt.fee(t.spot, l["price"]) * cv * lots
+        fees += bt.fee(t.spot, l["price"], u) * cv * lots
         for k, x, s in parts:
             pnl += (l["price"] - x if l["action"] == "sell" else x - l["price"]) * cv * k
-            fees += bt.fee(s, x) * cv * k
+            fees += bt.fee(s, x, u) * cv * k
         still = left - max(n, 0)
         held += still * l["price"] * cv * (1 if l["action"] == "buy" else -1)   # premium of what is still open
         nl = {**l, "exits": parts}

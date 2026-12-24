@@ -54,12 +54,13 @@ from sqlalchemy import select
 import app_logger
 import credential_store as cs
 import db
+import delta_costs
 import exit_manager
 import fetch_data
 import risk_manager as rm
 from delta_broker import DeltaBroker, DeltaBrokerError
-from trade_rules import (TAKER_FEE, bankruptcy_price, liquidation_price, margin_verdict, option_liq_estimate,
-                         past_level)
+from trade_rules import (bankruptcy_price, liquidation_price, margin_verdict, option_liq_estimate,
+                         past_level, taker_fee)
 
 ALLOWANCE = 0.002          # fees + liquidation penalty kept between the buffer and Delta's price (0.2% of price)
 FAILED_STOP_X = 0.5        # close when the price is this x the initial stop distance past the stop
@@ -217,11 +218,12 @@ def paper_used_margin():
     return total
 
 
-def margin_check(mode, notional, leverage, cfg=None, equity=None, broker=None):
-    """(ok, reason, info) for a new futures position of value `notional`."""
+def margin_check(mode, notional, leverage, cfg=None, equity=None, broker=None, symbol=None):
+    """(ok, reason, info) for a new futures position of value `notional` (its entry fee at
+    `symbol`'s Delta taker rate)."""
     s = settings(cfg)
     new = notional / max(leverage, 1)
-    fee = notional * TAKER_FEE
+    fee = notional * taker_fee(symbol)
     if mode == "live":
         w = usd_wallet(broker)
         balance, available, used = w["balance"], w["available"], w["used"]
@@ -592,10 +594,11 @@ def _restore_stop(pos, dpos, broker):
         try:
             new_order = broker.replace_stop(product_id, None, size, side, float(fresh["stop_loss"]))
         except DeltaBrokerError as e:
-            # replace_stop already closed what was left at market: book it.
+            # replace_stop already closed what was left at market: book it at Delta's fill and commission.
             exit_manager._cancel_targets(broker, product_id, ids, int(fresh.get("targets_hit") or 0))
-            price = _num(dpos.get("mark_price")) or float(fresh["stop_loss"])
-            pnl = rm.close_position(symbol, price, "LIQ_GUARD", is_paper=False)
+            fill, fee = delta_costs.order_fill(broker, getattr(e, "close_order", None))
+            price = fill or _num(dpos.get("mark_price")) or float(fresh["stop_loss"])
+            pnl = rm.close_position(symbol, price, "LIQ_GUARD", is_paper=False, exit_fee=fee)
             return ("closed", f"{symbol}: the stop-loss order was {st} on Delta and could not be placed again, so the "
                               f"position was closed at market (~{price:g}, P&L {pnl or 0:.2f} USD). {e}")
         ids["stop_loss"] = new_order

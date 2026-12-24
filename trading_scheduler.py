@@ -31,6 +31,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 import app_logger
+import delta_costs
 import exit_manager
 import liq_guard
 import strategy_core
@@ -117,31 +118,37 @@ def _persist_status():
     })
 
 
+LIVE_EQUITY_MISSING = {
+    "no_credentials": "no Delta Exchange credentials are saved",
+    "no_usd_balance": "Delta Exchange reports no USD balance",
+    "broker_error": "the Delta Exchange balance couldn't be read",
+}
+
+
 def _current_equity(mode):
-    """Paper mode: starting paper equity + all-time realized paper P&L.
-    Live mode: queries the real account balance from Delta Exchange. Falls
-    back to paper equity (and logs the error) if the live balance call
-    fails, so a transient API hiccup can't silently use a wrong number -
-    the caller sees mode='live' but equity_source='paper_fallback' and can
-    decide whether to trust the cycle's sizing."""
+    """(equity, source). Paper: starting paper equity + all-time realized paper P&L.
+    Live: the account balance on Delta Exchange; (None, reason) when it can't be
+    read - the live entry is then skipped (never sized from the paper amount).
+    reason: a LIVE_EQUITY_MISSING key."""
     cfg = rm.get_config()
     if mode == "paper":
         return cfg["paper_starting_equity"] + rm.total_paper_pnl(), "paper"
 
     creds = cs.load_credentials()
     if not creds:
-        return cfg["paper_starting_equity"], "paper_fallback_no_credentials"
+        return None, "no_credentials"
     try:
         broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
         balances = broker.get_balances()
         usd_balance = next((b for b in balances if b.get("asset_symbol") in ("USD", "USDT")), None)
-        if usd_balance:
-            balance = float(usd_balance.get("balance", cfg["paper_starting_equity"]))
+        balance = float(usd_balance["balance"]) if usd_balance and usd_balance.get("balance") is not None else None
+        if balance is not None:
             rm.note_live_balance(balance)   # the first read of the day: the live daily loss limit's start equity
             return balance, "live"
-        return cfg["paper_starting_equity"], "paper_fallback_no_usd_balance"
-    except Exception:
-        return cfg["paper_starting_equity"], "paper_fallback_broker_error"
+        return None, "no_usd_balance"
+    except Exception as e:
+        app_logger.log_warning("scheduler", f"Delta balance read failed - live entries are skipped: {e}")
+        return None, "broker_error"
 
 
 STRATEGIES = [PriceAction(), SMC()]   # checked in this order; the first signal on a symbol trades
@@ -182,6 +189,9 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
     (the signal is confirmed on the closed 1H bar, so live/paper fills at
     market). Returns (action, text) or raises to be logged by the caller."""
     side = "buy" if setup["side"] == "BUY" else "sell"
+    if equity is None:
+        return "skip", (f"{strategy.label}: signal, but {LIVE_EQUITY_MISSING.get(equity_source, equity_source)} - "
+                        f"live entry skipped (it is never sized from the paper amount)")
     price = _mark_price(symbol)
     # Same fill rule as the backtest (strategy_core.market_entry): market at the
     # confirmation bar's close, skip if past SL/T1, T1 >= 1.5x the stop distance.
@@ -196,14 +206,17 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
         # Liquidation guard: leverage from the stop distance, then the margin cap.
         leverage, lev_info = liq_guard.choose_leverage(symbol, price, sl, cfg,
                                                        contracts=liq_guard.paper_contracts(symbol, size))
-        ok, why, _ = liq_guard.margin_check("paper", size * price, leverage, cfg, equity=equity)
+        ok, why, _ = liq_guard.margin_check("paper", size * price, leverage, cfg, equity=equity, symbol=symbol)
         if not ok:
             return "skip", f"{strategy.label}: signal, but {why}"
-        rm.open_position(symbol, side, price, sl, t1, size, order_ids={"paper": True, **tags},
+        # A market order: filled at Delta's best ask (buy) / bid (sell) now (the mark if Delta has no quote).
+        fill, src = delta_costs.touch(symbol, side, fallback=price)
+        rm.open_position(symbol, side, fill, sl, t1, size, order_ids={"paper": True, **tags},
                          take_profit_2=t2, take_profit_3=t3, strategy=strategy.name, leverage=leverage,
                          profit_lock=filled.get("profit_lock"))
         guard = liq_guard.after_paper_entry(symbol, cfg)
-        text = (f"[{strategy.label}] PAPER {side.upper()} {symbol} @ {price:.4f} {levels} size={size:.6f} "
+        text = (f"[{strategy.label}] PAPER {side.upper()} {symbol} @ {fill:.4f} (Delta's {src}; mark {price:.4f}) "
+                f"{levels} size={size:.6f} "
                 f"{liq_guard.leverage_note(lev_info)}{guard} (signal level {setup['entry_price']:.4f}; "
                 f"{setup.get('confluence')})")
         rm.log_decision(symbol, "PAPER_ENTRY", text, {"bar_time": bar_time, "equity": equity, "equity_source": equity_source,
@@ -218,7 +231,8 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
     contract_value = float(product.get("contract_value", 1) or 1)
     lots = max(1, round(size / contract_value))
     leverage, lev_info = liq_guard.choose_leverage(symbol, price, sl, cfg, product=product, contracts=lots)
-    ok, why, _ = liq_guard.margin_check("live", lots * contract_value * price, leverage, cfg, broker=broker)
+    ok, why, _ = liq_guard.margin_check("live", lots * contract_value * price, leverage, cfg, broker=broker,
+                                        symbol=symbol)
     if not ok:
         return "skip", f"{strategy.label}: signal, but {why}"
     broker.set_leverage(product["id"], leverage)   # raises -> no entry with an unknown margin
@@ -226,10 +240,15 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
         product_id=product["id"], size=lots, side=side, entry_type="market_order", stop_loss_price=sl,
         targets=list(zip((t1, t2, t3), split_contracts(lots))))
     order_resp.update(product_id=product["id"], **tags)
-    rm.open_position(symbol, side, price, sl, t1, lots, order_ids=order_resp, take_profit_2=t2, take_profit_3=t3,
-                     strategy=strategy.name, leverage=leverage, profit_lock=filled.get("profit_lock"))
+    # Booked at Delta's average fill price and the commission Delta charged (the mark / Delta's rate if not reported).
+    fill, fee = delta_costs.order_fill(broker, order_resp.get("entry"))
+    entry = fill or price
+    rm.open_position(symbol, side, entry, sl, t1, lots, order_ids=order_resp, take_profit_2=t2, take_profit_3=t3,
+                     strategy=strategy.name, leverage=leverage, profit_lock=filled.get("profit_lock"),
+                     entry_fee=fee, fee_src="delta" if fee is not None else None)
     guard = liq_guard.verify_after_fill(broker, symbol, cfg)
-    text = (f"[{strategy.label}] LIVE {side.upper()} {symbol} @ ~{price:.4f} {levels} lots={lots} "
+    at = f"{entry:.4f} (Delta's fill; mark {price:.4f})" if fill else f"~{price:.4f} (mark; Delta reported no fill yet)"
+    text = (f"[{strategy.label}] LIVE {side.upper()} {symbol} @ {at} {levels} lots={lots} "
             f"split={split_contracts(lots)} {liq_guard.leverage_note(lev_info)}{guard}")
     rm.log_decision(symbol, "LIVE_ENTRY", text, {"bar_time": bar_time, "equity": equity, "equity_source": equity_source,
                                                  "risk_amount": risk_amount, "order_ids": order_resp,

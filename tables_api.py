@@ -67,6 +67,9 @@ TRADE_COLUMNS = {
     "exit_reason": Col(trades.c.exit_reason),
     "pnl": Col(trades.c.pnl, "number"),
     "margin_usd": Col(trades.c.margin_usd, "number"),
+    "fees": Col(trades.c.fees, "number"),
+    "funding_usd": Col(trades.c.funding_usd, "number"),
+    "fee_src": Col(trades.c.fee_src),
     "opened_at": Col(trades.c.opened_at, "time"),
     "closed_at": Col(trades.c.closed_at, "time"),
     "is_paper": Col(trades.c.is_paper, "bool"),
@@ -98,6 +101,8 @@ def trades_page(p: GridParams = Depends(grid_params)):
         "total_pnl": func.coalesce(func.sum(trades.c.pnl), 0.0),
         "wins": func.coalesce(func.sum(case((trades.c.pnl > 0, 1), else_=0)), 0),
         "losses": func.coalesce(func.sum(case((trades.c.pnl <= 0, 1), else_=0)), 0),
+        "total_fees": func.coalesce(func.sum(trades.c.fees), 0.0),
+        "total_funding": func.coalesce(func.sum(trades.c.funding_usd), 0.0),
     }
     return query_table(trades, p, TRADE_COLUMNS, search=("symbol", "exit_reason"), bar=bar,
                        default_sort="id", row=_trade_row, aggregates=aggregates, sums=("pnl",))

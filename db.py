@@ -199,6 +199,15 @@ positions = Table(
     # Live positions: the margin Delta Exchange blocks for it, read every minute (delta_margin.py).
     Column("margin_usd", Money, nullable=True),
     Column("margin_at", UtcDateTime, nullable=True),
+    # Exchange fee of the entry for the size still open (USD; each closing part takes its share):
+    # live = the commission Delta charged on the entry order (GST included), paper = Delta's taker
+    # rate for the symbol plus 18% GST x the entry value (delta_costs.py). fee_src "delta" / "estimate". Null before 2026-12-24
+    # (then estimated at the close from the symbol's rate).
+    Column("entry_fee", Money, nullable=True),
+    Column("fee_src", String(8), nullable=True),
+    # Funding is booked up to here (null = opened_at): each closing part books what was paid or
+    # received since, live from Delta's wallet, paper from Delta's funding rate (delta_costs.py).
+    Column("funding_since", UtcDateTime, nullable=True),
 )
 
 trades = Table(
@@ -217,13 +226,20 @@ trades = Table(
     Column("closed_at", UtcDateTime, nullable=True, index=True),
     Column("is_paper", Boolean, nullable=False),
     Column("strategy", String(20), nullable=True),
-    # Estimated exchange fees of this exit (its share of the entry fee + the exit
-    # fee, trade_rules.part_fees); pnl is AFTER these fees. Null on older rows.
+    # Exchange fees of this exit: its share of the entry fee + the exit fee (see fee_src);
+    # pnl is AFTER these fees. Null on older rows.
     Column("fees", Money, nullable=True),
     # Capital used: the position's margin when this part closed (live: Delta's last read; paper: entry
     # value / leverage, Delta's isolated margin). Null on rows booked before 2026-12-23.
     Column("margin_usd", Money, nullable=True),
     Column("margin_src", String(8), nullable=True),
+    # Funding paid (-) or received (+) by the position since the last part closed, USD; pnl
+    # includes it. Live: Delta's funding wallet entries; paper: Delta's funding rate x the position
+    # value at each funding time. Null on rows booked before 2026-12-24, or if it couldn't be read.
+    Column("funding_usd", Money, nullable=True),
+    # fees: "delta" = the commissions Delta charged (entry + exit orders), "estimate" = Delta's fee
+    # rates for the symbol plus 18% GST x the value. Null on rows booked before 2026-12-24.
+    Column("fee_src", String(8), nullable=True),
     # paper equity = start + SUM(pnl) WHERE is_paper (index-only scan)
     Index("ix_trades_paper_pnl", "is_paper", "pnl"),
 )

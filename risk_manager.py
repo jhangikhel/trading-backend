@@ -14,8 +14,9 @@ Centralizes every safety-critical decision for the live trading scheduler:
     does not forget open positions / today's realized P&L / the decision
     log.
 
-This module does NOT talk to Delta Exchange directly (see delta_broker.py)
-and does NOT decide trading signals (see analyze.py / backtest.py's
+This module does NOT place orders on Delta Exchange (see delta_broker.py) - it
+only reads what a closing part paid in funding (delta_costs.py) - and does NOT
+decide trading signals (see analyze.py / backtest.py's
 confirmation logic, reused by trading_scheduler.py) - it is purely the
 money-management and state layer sitting between the two.
 """
@@ -24,9 +25,10 @@ from datetime import datetime, timezone, date
 
 from sqlalchemy import func, select
 
+import app_logger
 import contracts
 import db
-from trade_rules import part_fees
+import delta_costs
 from db import daily_pnl, decisions, option_fills, positions, risk_config, trades, trading_mode
 
 DEFAULT_CONFIG = {
@@ -367,9 +369,17 @@ def get_all_open_positions():
 
 
 def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order_ids=None,
-                  take_profit_2=None, take_profit_3=None, strategy=None, leverage=None, profit_lock=None):
+                  take_profit_2=None, take_profit_3=None, strategy=None, leverage=None, profit_lock=None,
+                  entry_fee=None, fee_src=None):
     """take_profit is T1; with T2/T3 the position exits in three parts
-    (exit_manager.py / trade_rules.py). Without them it's a single target."""
+    (exit_manager.py / trade_rules.py). Without them it's a single target.
+    entry_fee: the entry's exchange fee in USD - live the commission Delta charged
+    (fee_src "delta"); left out, it is Delta's taker rate for the symbol x the entry
+    value (fee_src "estimate")."""
+    if entry_fee is None:
+        paper = contracts.is_paper_position(order_ids, default=get_mode() == "paper")
+        units = size if paper else size * contracts.contract_value(symbol)
+        entry_fee, fee_src = delta_costs.futures_fee(symbol, units, entry_price), "estimate"
     with _begin() as conn:
         conn.execute(positions.insert().values(
             symbol=symbol, side=side, entry_price=entry_price, stop_loss=stop_loss,
@@ -377,7 +387,8 @@ def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order
             take_profit_2=take_profit_2, take_profit_3=take_profit_3, initial_size=size,
             initial_stop_loss=stop_loss, targets_hit=0, strategy=strategy,
             leverage=leverage if leverage is not None else get_leverage(),
-            lock_trigger_r=(profit_lock or {}).get("trigger_r"), lock_r=(profit_lock or {}).get("lock_r")))
+            lock_trigger_r=(profit_lock or {}).get("trigger_r"), lock_r=(profit_lock or {}).get("lock_r"),
+            entry_fee=entry_fee, fee_src=fee_src or "estimate"))
 
 
 def _part_margin(pos, paper, contract_value, leverage_now):
@@ -393,20 +404,80 @@ def _part_margin(pos, paper, contract_value, leverage_now):
     return {"margin_usd": round(abs(units) * pos.entry_price / lev, 4), "margin_src": "estimate"}
 
 
+def _prepare_exit(symbol, is_paper):
+    """What a close needs from the network, read BEFORE the position row is locked: the contract
+    value, the leverage setting, Delta's fee rates and the funding since the last booking (None if
+    Delta can't be read). Returns None if there is no position."""
+    with _begin() as conn:
+        pre = conn.execute(select(positions).where(positions.c.symbol == symbol)).first()
+    if not pre:
+        return None
+    contract_value = contracts.contract_value(symbol)
+    paper = contracts.is_paper_position(pre.order_ids, default=bool(is_paper))
+    now = db.now_utc()
+    return {"pre": pre, "now": now, "contract_value": contract_value, "leverage_now": get_leverage(),
+            "rates": delta_costs.futures_rates(symbol),
+            "funding": delta_costs.position_funding(pre, paper, pre.size if paper else pre.size * contract_value, now)}
+
+
+def _book_exit(conn, pos, close_size, exit_price, exit_reason, is_paper, ctx, exit_fee, take_profit):
+    """Books `close_size` of the locked position `pos` as a trade row and the day's P&L. Returns
+    (pnl, position values to update: the entry fee left, the funding booked up to)."""
+    symbol = pos.symbol
+    paper = contracts.is_paper_position(pos.order_ids, default=bool(is_paper))
+    units = close_size if paper else close_size * ctx["contract_value"]
+    direction = 1 if pos.side == "buy" else -1
+    taker, maker = ctx["rates"]
+    share = close_size / pos.size if pos.size else 1.0
+    if pos.entry_fee is not None:
+        entry_part = pos.entry_fee * share
+        entry_src = pos.fee_src or "estimate"
+    else:                                   # opened before entry fees were stored: Delta's taker rate
+        entry_part, entry_src = abs(units) * pos.entry_price * taker, "estimate"
+    if exit_fee is None:
+        exit_fee = abs(units) * exit_price * (maker if exit_reason in delta_costs.TARGET_REASONS else taker)
+        exit_src = "estimate"
+    else:
+        exit_src = "delta"
+    fees = entry_part + exit_fee
+    # Funding since the last booking, for the whole position: only if nobody booked in between.
+    pre, funding, update = ctx["pre"], ctx["funding"], {}
+    if funding is not None and (pos.funding_since != pre.funding_since or pos.size != pre.size):
+        funding = None
+    if funding is not None:
+        update["funding_since"] = ctx["now"]
+    pnl = units * (exit_price - pos.entry_price) * direction - fees + (funding or 0.0)
+    conn.execute(trades.insert().values(
+        symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
+        take_profit=take_profit, size=close_size, exit_price=exit_price, exit_reason=exit_reason,
+        pnl=pnl, fees=fees, funding_usd=funding, fee_src="delta" if entry_src == exit_src == "delta" else "estimate",
+        opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper,
+        strategy=pos.strategy, **_part_margin(pos, paper, ctx["contract_value"], ctx["leverage_now"])))
+    conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
+                 .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))
+    if pos.entry_fee is not None:
+        update["entry_fee"] = pos.entry_fee - entry_part
+    return pnl, update
+
+
 def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expected_targets_hit,
-                  new_stop_loss=None, order_ids=None, count_target=True):
+                  new_stop_loss=None, order_ids=None, exit_fee=None, count_target=True):
     """Closes `close_size` of an open position at `exit_price` (one transaction):
     books its P&L as a trade row, shrinks the position, sets targets_hit to
     expected_targets_hit + 1 and the stop to `new_stop_loss` (trailing).
     count_target=False (a part closed by hand, exit_manager.close_part):
     targets_hit stays as it is.
+    P&L after fees (its share of the entry fee + `exit_fee`, the commission Delta
+    charged on the exit order; left out, Delta's rate for the symbol) and with the
+    funding paid / received since the last part closed (delta_costs.py).
 
     Compare-and-set on targets_hit: returns None (and changes nothing) if the
     position is gone or another caller already booked this target - so the
     scheduler and the price monitor can never double-book an exit. Closing
     the whole remaining size deletes the position."""
-    contract_value = contracts.contract_value(symbol)
-    leverage_now = get_leverage()
+    ctx = _prepare_exit(symbol, is_paper)
+    if ctx is None:
+        return None
     with _begin() as conn:
         pos = conn.execute(select(positions).where(positions.c.symbol == symbol).with_for_update()).first()
         if not pos or (pos.targets_hit or 0) != expected_targets_hit:
@@ -414,28 +485,20 @@ def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expecte
         close_size = min(close_size, pos.size)
         if close_size <= 0:
             return None
-        paper = contracts.is_paper_position(pos.order_ids, default=bool(is_paper))
-        units = close_size if paper else close_size * contract_value
-        direction = 1 if pos.side == "buy" else -1
-        fees = part_fees(units, pos.entry_price, exit_price, exit_reason)
-        pnl = units * (exit_price - pos.entry_price) * direction - fees          # after fees (same as backtests)
-        conn.execute(trades.insert().values(
-            symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
-            take_profit=exit_price, size=close_size, exit_price=exit_price, exit_reason=exit_reason,
-            pnl=pnl, fees=fees, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper,
-            strategy=pos.strategy, **_part_margin(pos, paper, contract_value, leverage_now)))
+        pnl, values = _book_exit(conn, pos, close_size, exit_price, exit_reason, is_paper, ctx, exit_fee,
+                                 take_profit=exit_price)
         remaining = pos.size - close_size
-        if remaining <= max(1e-12, abs(pos.size) * 1e-9):
+        closed = remaining <= max(1e-12, abs(pos.size) * 1e-9)
+        if closed:
             conn.execute(positions.delete().where(positions.c.symbol == symbol))
         else:
-            values = {"size": remaining, "targets_hit": expected_targets_hit + (1 if count_target else 0)}
+            values.update(size=remaining, targets_hit=expected_targets_hit + (1 if count_target else 0))
             if new_stop_loss is not None:
                 values["stop_loss"] = new_stop_loss
             if order_ids is not None:
                 values["order_ids"] = order_ids
             conn.execute(positions.update().where(positions.c.symbol == symbol).values(**values))
-        conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
-                     .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))
+    _note_unbooked_funding(symbol, ctx, closed)
     return pnl
 
 
@@ -445,9 +508,12 @@ def update_position(symbol, **values):
         return conn.execute(positions.update().where(positions.c.symbol == symbol).values(**values)).rowcount
 
 
-def close_position(symbol, exit_price, exit_reason, is_paper):
+def close_position(symbol, exit_price, exit_reason, is_paper, exit_fee=None):
     """Moves the position to the trade history and books its P&L - all in
-    one transaction, so a crash can't leave it half-closed.
+    one transaction, so a crash can't leave it half-closed. P&L after fees (the
+    entry fee left + `exit_fee`, the commission Delta charged on the closing order;
+    left out, Delta's rate for the symbol) and with the funding paid / received
+    since the last part closed (delta_costs.py).
 
     Paper vs live is taken from the position itself (order_ids carries
     "paper": true for paper entries); `is_paper` (the caller's current mode)
@@ -455,29 +521,28 @@ def close_position(symbol, exit_price, exit_reason, is_paper):
     are stored in contracts, so their P&L is converted to underlying units
     with the product's contract_value - otherwise e.g. BTCUSD (0.001 BTC per
     contract) would be booked 1000x too large."""
-    # Contract size lookup happens before the transaction: it may hit the
-    # network (cached afterwards, with built-in fallbacks) and must not run
-    # while the position row is locked.
-    contract_value = contracts.contract_value(symbol)
-    leverage_now = get_leverage()
+    # Contract size, fee rates and funding are read before the transaction: they may hit the
+    # network and must not run while the position row is locked.
+    ctx = _prepare_exit(symbol, is_paper)
+    if ctx is None:
+        return None
     with _begin() as conn:
         pos = conn.execute(select(positions).where(positions.c.symbol == symbol).with_for_update()).first()
         if not pos:
             return None
-        paper = contracts.is_paper_position(pos.order_ids, default=bool(is_paper))
-        units = pos.size if paper else pos.size * contract_value
-        direction = 1 if pos.side == "buy" else -1
-        fees = part_fees(units, pos.entry_price, exit_price, exit_reason)
-        pnl = units * (exit_price - pos.entry_price) * direction - fees          # after fees (same as backtests)
-        conn.execute(trades.insert().values(
-            symbol=symbol, side=pos.side, entry_price=pos.entry_price, stop_loss=pos.stop_loss,
-            take_profit=pos.take_profit, size=pos.size, exit_price=exit_price, exit_reason=exit_reason,
-            pnl=pnl, fees=fees, opened_at=pos.opened_at, closed_at=db.now_utc(), is_paper=paper,
-            strategy=pos.strategy, **_part_margin(pos, paper, contract_value, leverage_now)))
+        pnl, _ = _book_exit(conn, pos, pos.size, exit_price, exit_reason, is_paper, ctx, exit_fee,
+                            take_profit=pos.take_profit)
         conn.execute(positions.delete().where(positions.c.symbol == symbol))
-        conn.execute(daily_pnl.update().where(daily_pnl.c.trade_date == _today())
-                     .values(realized_pnl=daily_pnl.c.realized_pnl + pnl))
+    _note_unbooked_funding(symbol, ctx, True)
     return pnl
+
+
+def _note_unbooked_funding(symbol, ctx, closed):
+    if closed and ctx["funding"] is None:
+        app_logger.log_warning("risk", f"{symbol}: the position closed without its funding since "
+                                       f"{(ctx['pre'].funding_since or ctx['pre'].opened_at):%Y-%m-%d %H:%M} UTC - "
+                                       f"Delta couldn't be read (the trade's funding is left empty)",
+                               {"symbol": symbol})
 
 
 def count_open_positions(mode=None):

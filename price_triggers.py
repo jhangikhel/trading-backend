@@ -54,6 +54,7 @@ import app_logger
 import db
 from db import price_triggers as pt_table
 import credential_store as cs
+import delta_costs
 import fetch_data
 import risk_manager as rm
 import trading_scheduler as ts
@@ -322,6 +323,9 @@ def _execute(t, price):
     rm.ensure_today_row(cfg["paper_starting_equity"])
     # Read first: in live mode it also gives the live daily loss limit its start equity.
     equity, equity_source = ts._current_equity(mode)
+    if equity is None:
+        return "failed", (f"Not executed: {ts.LIVE_EQUITY_MISSING.get(equity_source, equity_source)} - a live trade "
+                          f"is never sized from the paper amount.")
     allowed, deny_reason = rm.can_open_new_position(symbol, mode)
     if not allowed:
         return "failed", f"Not executed: {deny_reason}"
@@ -345,13 +349,16 @@ def _execute(t, price):
         # Liquidation guard: leverage from the stop distance, then the margin cap.
         leverage, lev_info = liq_guard.choose_leverage(symbol, price, sl, cfg,
                                                        contracts=liq_guard.paper_contracts(symbol, size))
-        ok, why, _ = liq_guard.margin_check("paper", size * price, leverage, cfg, equity=equity)
+        ok, why, _ = liq_guard.margin_check("paper", size * price, leverage, cfg, equity=equity, symbol=symbol)
         if not ok:
             return "failed", f"Not executed: {why}"
-        rm.open_position(symbol, side, price, sl, tp, size, order_ids={"paper": True, **tags},
+        # A market order: filled at Delta's best ask (buy) / bid (sell) now (the mark if Delta has no quote).
+        fill, src = delta_costs.touch(symbol, side, fallback=price)
+        rm.open_position(symbol, side, fill, sl, tp, size, order_ids={"paper": True, **tags},
                          take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=leverage)
         guard = liq_guard.after_paper_entry(symbol, cfg)
-        text = (f"PAPER {side.upper()} {symbol} @ {price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
+        text = (f"PAPER {side.upper()} {symbol} @ {fill:g} (Delta's {src}; mark {price:g}) "
+                f"(trigger {t['condition']} {t['trigger_price']:g}) "
                 f"SL={sl:g}{sl_note} {targets_text} size={size:.6f} risk=${risk_amount:.2f} "
                 f"{liq_guard.leverage_note(lev_info)}{guard}")
         rm.log_decision(symbol, "TRIGGER_ENTRY", text,
@@ -368,7 +375,8 @@ def _execute(t, price):
         contract_value = float(product.get("contract_value", 1) or 1)
         lots = max(1, round(size / contract_value))
         leverage, lev_info = liq_guard.choose_leverage(symbol, price, sl, cfg, product=product, contracts=lots)
-        ok, why, _ = liq_guard.margin_check("live", lots * contract_value * price, leverage, cfg, broker=broker)
+        ok, why, _ = liq_guard.margin_check("live", lots * contract_value * price, leverage, cfg, broker=broker,
+                                            symbol=symbol)
         if not ok:
             return "failed", f"Not executed: {why}"
         broker.set_leverage(product["id"], leverage)   # fails -> no entry with an unknown margin
@@ -380,10 +388,15 @@ def _execute(t, price):
     except DeltaBrokerError as e:
         app_logger.log_error("price_triggers", f"Live order failed for trigger #{t['id']}: {e}", {"symbol": symbol})
         return "failed", f"Live order failed: {e}"
-    rm.open_position(symbol, side, price, sl, tp, lots, order_ids={**order_resp, **tags},
-                     take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=leverage)
+    # Booked at Delta's average fill price and the commission Delta charged (the mark / Delta's rate if not reported).
+    fill, fee = delta_costs.order_fill(broker, order_resp.get("entry"))
+    entry = fill or price
+    rm.open_position(symbol, side, entry, sl, tp, lots, order_ids={**order_resp, **tags},
+                     take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=leverage,
+                     entry_fee=fee, fee_src="delta" if fee is not None else None)
     guard = liq_guard.verify_after_fill(broker, symbol, cfg)
-    text = (f"LIVE {side.upper()} {symbol} @ ~{price:g} (trigger {t['condition']} {t['trigger_price']:g}) "
+    at = f"{entry:g} (Delta's fill; mark {price:g})" if fill else f"~{price:g} (mark; Delta reported no fill yet)"
+    text = (f"LIVE {side.upper()} {symbol} @ {at} (trigger {t['condition']} {t['trigger_price']:g}) "
             f"SL={sl:g}{sl_note} {targets_text} lots={lots} split={split_contracts(lots)} risk=${risk_amount:.2f} "
             f"{liq_guard.leverage_note(lev_info)}{guard}")
     rm.log_decision(symbol, "TRIGGER_ENTRY", text,

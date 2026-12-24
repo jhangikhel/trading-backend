@@ -277,7 +277,7 @@ def plan(now=None):
     if credit <= 0:
         p["problems"].append("No credit at live prices.")
         return p
-    fee1 = bt.fee(spot, bid) + bt.fee(spot, ask)
+    fee1 = bt.fee(spot, bid, U) + bt.fee(spot, ask, U)
     loss1 = (width - credit + fee1) * cv
     capital = p["capital"] = _capital()       # stored with the trade (capital_usd)
     budget = capital * float(s["risk_pct"]) / 100
@@ -356,7 +356,7 @@ def _finish(t, status, spot, exits, note=None):
         else:
             x, s = float(exits[l["leg"]]), spot
         pnl += (l["price"] - x if l["action"] == "sell" else x - l["price"]) * cv * lots
-        fees += (bt.fee(t.spot, l["price"]) + bt.fee(s, x)) * cv * lots
+        fees += (bt.fee(t.spot, l["price"], U) + bt.fee(s, x, U)) * cv * lots
         legs.append({**l, "exit_price": x, "exit_spot": s})
     with db.begin() as conn:
         n = conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status == "open").values(

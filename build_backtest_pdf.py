@@ -260,7 +260,7 @@ def _smc_methodology(story, styles, summary):
         "<b>Confirmation filters:</b> none in this run - every zone touch is taken."]
     points += [
         EXIT_TEXT.format(bars=summary["max_hold_bars"]),
-        "<b>Fees (included):</b> every trade's P&amp;L is after estimated exchange fees - 0.05% taker on the entry and on stop / time exits, 0.02% maker on target exits.",
+        "<b>Fees (included):</b> every trade's P&amp;L is after exchange fees at Delta Exchange's own rates for each symbol - taker on the entry and on stop / time exits, maker on target exits (BTC / ETH / SOL 0.05% / 0.02%, XAUT / SLVON 0.01% / 0.01%, stock perps 0.02% / 0.02%), plus 18% GST on every fee, as Delta charges it. No funding.",
         "<b>Not modeled:</b> funding rates and slippage. Real trading results will differ.",
     ]
     for p in points:
@@ -316,8 +316,7 @@ def _breakout_sections(story, styles, summary, trades):
         "stop moves to breakeven, after T2 to T1. If a stop and a target are touched within the same candle the "
         f"stop is assumed hit first. A trade still open after {s['max_hold_bars']} candles is closed at the "
         "prevailing price (TIME). A trade counts as a win once T1 is reached.",
-        "<b>Fees (included):</b> every trade's P&amp;L is after estimated exchange fees - 0.05% taker on the entry "
-        "and on stop / time exits, 0.02% maker on target exits.",
+        "<b>Fees (included):</b> every trade's P&amp;L is after exchange fees at Delta Exchange's own rates for each symbol - taker on the entry and on stop / time exits, maker on target exits (BTC / ETH / SOL 0.05% / 0.02%, XAUT / SLVON 0.01% / 0.01%, stock perps 0.02% / 0.02%), plus 18% GST on every fee, as Delta charges it. No funding.",
         "<b>Not modeled:</b> funding rates and slippage. Live, the strategy is paper only: in LIVE mode its "
         "signals are written to the decision log and no order is placed.",
     ]:
@@ -457,7 +456,7 @@ def main(run_id):
             EXIT_TEXT.format(bars=summary["max_hold_bars"]),
             "<b>Not modeled:</b> manual price-trigger positions (they also count toward the open-position limit "
             "live), funding and slippage; live enters at the mark price a few minutes after the close.",
-            "<b>Fees (included):</b> every trade's P&amp;L is after estimated exchange fees - 0.05% taker on the entry and on stop / time exits, 0.02% maker on target exits.",
+            "<b>Fees (included):</b> every trade's P&amp;L is after exchange fees at Delta Exchange's own rates for each symbol - taker on the entry and on stop / time exits, maker on target exits (BTC / ETH / SOL 0.05% / 0.02%, XAUT / SLVON 0.01% / 0.01%, stock perps 0.02% / 0.02%), plus 18% GST on every fee, as Delta charges it. No funding.",
         ]:
             story.append(Paragraph(p_, styles["Body"]))
         story.append(PageBreak())
@@ -566,8 +565,7 @@ def main(run_id):
              "entry +0.3R, so a reversal ends as a small win (LOCK_STOP) instead of a full loss.")]
           if "profit_lock" in (summary.get("price_action_options") or []) else []),
         EXIT_TEXT.format(bars=summary["max_hold_bars"]),
-        "<b>Fees (included):</b> every trade's P&amp;L is after estimated exchange fees - 0.05% taker on the "
-        "entry and on stop / time exits, 0.02% maker on target exits.",
+        "<b>Fees (included):</b> every trade's P&amp;L is after exchange fees at Delta Exchange's own rates for each symbol - taker on the entry and on stop / time exits, maker on target exits (BTC / ETH / SOL 0.05% / 0.02%, XAUT / SLVON 0.01% / 0.01%, stock perps 0.02% / 0.02%), plus 18% GST on every fee, as Delta charges it. No funding.",
         "<b>Not modeled:</b> the 15-Minute entry trigger (the 1-Hour level is used directly), Breakout/"
         "Breakdown setups, the Iron Condor options overlay, funding rates, and slippage. Real "
         "trading results will differ from this simulation.",

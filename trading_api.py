@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 import contracts
 import credential_store as cs
+import delta_costs
 import fetch_data
 import liq_guard
 import risk_manager as rm
@@ -461,12 +462,16 @@ def kill_switch():
         # Each position's own mode: a strategy can trade live while the site-wide mode is paper.
         mode = "paper" if contracts.is_paper_position(pos.get("order_ids"), default=site_paper) else "live"
         try:
-            # Use the current mark price for accurate P&L bookkeeping rather
-            # than the entry price (which would always record a zero P&L).
+            # Booked at the market: paper at Delta's best bid (long) / ask (short) now, live at the
+            # close order's fill and commission on Delta; the mark when Delta doesn't report them.
             try:
                 exit_price = float(fetch_data.fetch_ticker(symbol)["mark_price"])
             except Exception:
                 exit_price = pos["entry_price"]
+            exit_fee = None
+            closing = "sell" if pos["side"] == "buy" else "buy"
+            if mode == "paper":
+                exit_price, _ = delta_costs.touch(symbol, closing, fallback=exit_price)
 
             if mode == "live":
                 if broker is None:
@@ -482,10 +487,11 @@ def kill_switch():
                                 pass
                         cancelled_orders = True
                     product = broker.get_product(symbol)
-                    opposite_side = "sell" if pos["side"] == "buy" else "buy"
-                    broker.place_order(product_id=product["id"], size=pos["size"], side=opposite_side,
-                                        order_type="market_order", reduce_only=True)
-            pnl = rm.close_position(symbol, exit_price, "KILL_SWITCH", is_paper=(mode == "paper"))
+                    resp = broker.place_order(product_id=product["id"], size=pos["size"], side=closing,
+                                              order_type="market_order", reduce_only=True)
+                    fill, exit_fee = delta_costs.order_fill(broker, resp)
+                    exit_price = fill or exit_price
+            pnl = rm.close_position(symbol, exit_price, "KILL_SWITCH", is_paper=(mode == "paper"), exit_fee=exit_fee)
             closed.append({"symbol": symbol, "pnl": pnl})
         except Exception as e:
             errors.append({"symbol": symbol, "error": str(e)})

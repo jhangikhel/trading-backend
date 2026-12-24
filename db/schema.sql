@@ -464,6 +464,9 @@ CREATE TABLE IF NOT EXISTS positions (
 	lock_r FLOAT(53), 
 	margin_usd FLOAT(53), 
 	margin_at DATETIME(6), 
+	entry_fee FLOAT(53), 
+	fee_src VARCHAR(8), 
+	funding_since DATETIME(6), 
 	PRIMARY KEY (symbol)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -573,6 +576,8 @@ CREATE TABLE IF NOT EXISTS trades (
 	fees FLOAT(53), 
 	margin_usd FLOAT(53), 
 	margin_src VARCHAR(8), 
+	funding_usd FLOAT(53), 
+	fee_src VARCHAR(8), 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

@@ -45,6 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import daily_premium_bt as bt
+import delta_costs
 import iron_condor_paper as icp
 from iron_condor_paper import IV_RANK_DAYS, LAST_HOUR, RV_HOURS, atm_iv, iv_rank, iv_size_rule, market_filters, quiet_range
 from iron_condor_paper import PAUSE_LOOKBACK_DAYS, PAUSE_LOOKBACK_MAX_DAYS, delta_settlement, index_settlement, price_from_settled
@@ -108,7 +109,7 @@ class Book:
             return None
         h = bt.half_spread(self.u, m)
         px = max(m - h, 0.0) if sell_now else m + h
-        return px, h, bt.fee(S, px)      # fee on the fill price, as the paper trade books it
+        return px, h, bt.fee(S, px, self.u)      # fee on the fill price, as the paper trade books it
 
 
 def settle(s, S):
@@ -250,9 +251,9 @@ def simulate(bk, s, te, em, atm, up=None):
         return {"skip": "no usable credit"}
     risk, texp = width - cash, bk.d.texp
     # the loss if the price ends beyond a wing, with Delta's fee at settlement: both options of that side then expire
-    # in the money and each pays the fee, at most FEE_RATE x the price (taken at the wing strike); risk (sizing, R)
-    # leaves it out, as the paper trade's max loss at entry does
-    risk_settled = risk + max(2 * bt.FEE_RATE * kl for _, _, kl in sides)
+    # in the money and each pays the fee, at most Delta's taker rate x the price (taken at the wing strike); risk
+    # (sizing, R) leaves it out, as the paper trade's max loss at entry does
+    risk_settled = risk + max(2 * delta_costs.option_rates(bk.u)[0] * kl for _, _, kl in sides)
     tp, sl = float(s["tp"] or 0), float(s["sl"] or 0)
     keep = min(max(float(s.get("sl_keep") or 0), 0.0), 1.0) if sl else 0.0
     adjust = s["adjust"] == "close"
@@ -307,15 +308,15 @@ def simulate(bk, s, te, em, atm, up=None):
     S = bk.S_exp if bk.S_exp is not None else bk.sp[texp - BAR]
     for typ, k in held:            # Delta's fee on an option that expires in the money, as the paper trade books it
         v = intrinsic(typ, k, S)
-        cash += keep * (v - bt.fee(S, v))
-        fees += keep * bt.fee(S, v)
+        cash += keep * (v - bt.fee(S, v, bk.u))
+        fees += keep * bt.fee(S, v, bk.u)
     if sides:                      # held to expiry
         cash -= sum(settle(x, S) for x in sides)
         for typ, ks, kl in sides:
             for k in (ks, kl):
                 exits[(typ, k)] = intrinsic(typ, k, S)
-                cash -= bt.fee(S, exits[(typ, k)])
-                fees += bt.fee(S, exits[(typ, k)])
+                cash -= bt.fee(S, exits[(typ, k)], bk.u)
+                fees += bt.fee(S, exits[(typ, k)], bk.u)
     for f in fills:
         f["exit"] = exits.get(("C" if f["leg"].endswith("call") else "P", f["strike"]))
     day = datetime.fromtimestamp(texp, timezone.utc).strftime("%Y-%m-%d")

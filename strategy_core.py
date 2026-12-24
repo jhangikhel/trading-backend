@@ -34,8 +34,8 @@ import analysis_store
 import plan_cache
 from analyze import compute_rsi, compute_volume_ma, ema, find_swings
 from fetch_data_range import DATA_BACKTEST_ROOT, fetch_range_for_backtest, to_unix
-from trade_rules import (EXIT_REASONS, MAKER_FEE, TAKER_FEE, TARGET_SPLITS, enforce_min_reward, stop_reason,
-                         trade_fees, trailing_stop)
+from trade_rules import (EXIT_REASONS, GST, TARGET_SPLITS, enforce_min_reward, stop_reason, trade_fees,
+                         trailing_stop)
 
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD", "XAUTUSD", "SLVONUSD", "QQQBUSD", "NVDABUSD", "ANTBUSD", "GOOGLBUSD", "TSLABUSD", "MSFTBUSD", "AAPLBUSD", "AMZNBUSD", "METABUSD"]
 TRAIL_WINDOW_1H = 300     # closed 1H bars in every analysis window
@@ -582,6 +582,24 @@ def _simulate_job(job):
                            min_stop_pct=min_stop_pct)
 
 
+def _pct(rate):
+    return f"{rate * 100:.3f}".rstrip("0").rstrip(".") + "%"
+
+
+def fees_note(limit, symbols):
+    """The fee line of a backtest report: each symbol's Delta taker / maker rates, plus GST."""
+    import delta_costs
+    groups = {}
+    for s in symbols:
+        groups.setdefault(delta_costs.listed_futures_rates(s), []).append(s)
+    rates = "; ".join(f"{', '.join(syms)}: {_pct(t)} taker, {_pct(m)} maker"
+                      for (t, m), syms in sorted(groups.items(), reverse=True)) or "none"
+    how = ("maker on limit entries and target exits, taker on stops and time exits" if limit else
+           "taker on entries, stops and time exits, maker on target exits")
+    return (f"P&L after fees at Delta Exchange's rates for each symbol plus {GST:.0%} GST ({how}; no funding)"
+            f" - {rates}.")
+
+
 def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entry="market"):
     """Fetches history, simulates every symbol, applies compounding sizing and
     stores the run (analysis_store). Returns (summary, trades, equity_curve, dir).
@@ -636,8 +654,8 @@ def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entr
             continue
         size = risk_amount / stop_distance
         direction = 1 if t["side"] == "BUY" else -1
-        fees = trade_fees(size, t["entry_price"], t["exits"],
-                          entry_rate=MAKER_FEE if t.get("entry_order") == "limit" else TAKER_FEE)
+        fees = trade_fees(size, t["entry_price"], t["exits"], symbol=t.get("symbol"),
+                          limit_entry=t.get("entry_order") == "limit")
         pnl = size * (t["exit_price"] - t["entry_price"]) * direction - fees      # after fees
         before = equity
         equity += pnl
@@ -655,10 +673,7 @@ def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entr
                     "min_stop_pct": min_stop,
                     "signals_rejected_by_filters": rejected,
                     "total_fees": round(sum(t.get("fees", 0) for t in all_trades), 2),
-                    "fees_note": ("P&L after estimated fees: 0.02% maker on limit entries and target exits, "
-                                  "0.05% taker on stops and time exits." if entry == "limit" else
-                                  "P&L after estimated fees: 0.05% taker (entries, stops, time exits), "
-                                  "0.02% maker (target exits).")})
+                    "fees_note": fees_note(entry == "limit", sorted({t.get("symbol") for t in all_trades if t.get("symbol")}))})
     summary["decisions_logged"] = len(all_decisions)
     analysis_store.save_backtest(summary, all_trades, curve, decisions=all_decisions)
     return summary, all_trades, curve, os.path.join(DATA_BACKTEST_ROOT, run_id)

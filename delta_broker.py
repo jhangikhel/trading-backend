@@ -103,7 +103,8 @@ class DeltaBroker:
         }
         return headers
 
-    def _request(self, method, path, params=None, json_body=None):
+    def _request(self, method, path, params=None, json_body=None, full=False):
+        """data["result"] of a signed call (full=True: the whole reply, e.g. for its paging meta)."""
         query_string = ""
         if params:
             # Delta signs the query string EXACTLY as sent, so build it
@@ -133,7 +134,7 @@ class DeltaBroker:
         if not data.get("success"):
             self._log_failure(method, path, query_string, resp.status_code, data.get("error"), started, body, resp)
             raise DeltaBrokerError(f"Delta API error on {method} {path} (HTTP {resp.status_code}): {data.get('error')}")
-        return data["result"]
+        return data if full else data["result"]
 
     def _log_failure(self, method, path, query_string, status_code, error, started, body="", resp=None):
         """Records a failed Delta Exchange call in the app log (source
@@ -200,6 +201,24 @@ class DeltaBroker:
 
     def get_product(self, symbol):
         return self._request("GET", f"/v2/products/{symbol}")
+
+    def get_wallet_transactions(self, start, end, transaction_types=None, max_pages=20):
+        """Wallet entries between two datetimes (GET /v2/wallet/transactions, newest first, every
+        page): amount + credited / - debited, transaction_type (funding, commission, ...),
+        product_id, created_at. Raises DeltaBrokerError if a page can't be read."""
+        params = {"start_time": int(start.timestamp() * 1_000_000), "end_time": int(end.timestamp() * 1_000_000),
+                  "page_size": 100}
+        if transaction_types:
+            params["transaction_types"] = transaction_types
+        rows, after = [], None
+        for _ in range(max_pages):
+            page = dict(params, after=after) if after else params
+            data = self._request("GET", "/v2/wallet/transactions", params=page, full=True)
+            rows += data.get("result") or []
+            after = (data.get("meta") or {}).get("after")
+            if not after:
+                return rows
+        raise DeltaBrokerError(f"Too many wallet entries between {start} and {end} (more than {max_pages} pages)")
 
     def test_connection(self):
         """Lightweight authenticated call used purely to validate that the
@@ -371,10 +390,13 @@ class DeltaBroker:
                                              stop_price=stop_price, order_type="market_order", reduce_only=True)
             except Exception as e:
                 last_error = e
+        close_order = None
         try:
-            self.place_order(product_id=product_id, size=size, side=opposite,
-                             order_type="market_order", reduce_only=True)
+            close_order = self.place_order(product_id=product_id, size=size, side=opposite,
+                                           order_type="market_order", reduce_only=True)
         except Exception:
             pass
-        raise DeltaBrokerError(f"Could not move the stop-loss to {stop_price} - remaining position closed at "
+        err = DeltaBrokerError(f"Could not move the stop-loss to {stop_price} - remaining position closed at "
                                f"market. Error: {last_error}")
+        err.close_order = close_order   # the emergency close (None if it failed too): its fill and commission
+        raise err

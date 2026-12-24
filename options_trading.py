@@ -77,11 +77,12 @@ def _round_tick(price, tick, up):
 
 
 def estimate_fee(p, price, contracts, spot):
-    """Delta option fee: min(taker rate x underlying notional, cap x premium)."""
+    """Delta option fee: min(taker rate x underlying notional, cap x premium), plus 18% GST (as the
+    commission Delta charges a live fill)."""
     cv = p["contract_value"]
     notional_fee = (p.get("taker_commission_rate") or 0) * (spot or 0) * cv * contracts
     premium_cap = (p.get("premium_commission_rate") or 1) * price * cv * contracts
-    return round(max(0.0, min(notional_fee, premium_cap)), 6)
+    return round(max(0.0, min(notional_fee, premium_cap)) * (1 + trade_rules.GST), 6)
 
 
 def _pos_view(r):
