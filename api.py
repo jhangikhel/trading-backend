@@ -26,6 +26,7 @@ import db
 import users_api
 import smc_api
 import breakout_api
+import buildup_api
 import portfolio_api
 import combo_api
 import daily_premium
@@ -295,6 +296,7 @@ app.include_router(condor_trade_api.router)  # /options/condor/... (Charts page 
 app.include_router(options_api.router)
 app.include_router(smc_api.router)
 app.include_router(breakout_api.router)  # /breakout/levels (Breakouts chart)
+app.include_router(buildup_api.router)  # /buildup/levels (Build-up break chart, 4H)
 app.include_router(portfolio_api.router)
 app.include_router(backtest_jobs.router)  # /backtest-jobs: long backtests in the background
 app.include_router(daily_premium_api.router)

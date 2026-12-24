@@ -103,6 +103,7 @@ class ConfigIn(BaseModel):
     breakout_stop_atr: float | None = Field(None, ge=0.1, le=3.0, description="Breakout stop, x ATR across the line")
     breakout_vol_mult: float | None = Field(None, ge=0.0, le=5.0,
                                             description="Breakout candle volume >= this x average (0 = off)")
+    buildup_enabled: bool | None = Field(None, description="Build-up break strategy (4H) on/off (paper only)")
 
 
 # ---------------- Credentials ----------------
@@ -226,11 +227,12 @@ def set_mode(body: ModeIn):
 
 
 # ---------------- Strategy modes (Strategies page) ----------------
-STRATEGY_LABELS = {"price_action": "Price Action", "smc": "SMC", "breakout": "Breakouts"}
+STRATEGY_LABELS = {"price_action": "Price Action", "smc": "SMC", "breakout": "Breakouts",
+                   "buildup": "Build-up break"}
 
 
 class StrategyModeIn(BaseModel):
-    mode: str = Field(..., description="'off', 'paper' or 'live' (Breakouts: off / paper)")
+    mode: str = Field(..., description="'off', 'paper' or 'live' (Breakouts, Build-up break: off / paper)")
     confirmation_phrase: str | None = Field(None, description="Required to switch to live")
 
 
@@ -252,8 +254,8 @@ def set_strategy_mode(name: str, body: StrategyModeIn):
     mode = (body.mode or "").lower()
     if mode not in rm.STRATEGY_MODES:
         raise HTTPException(400, "mode must be 'off', 'paper' or 'live'")
-    if name == "breakout" and mode == "live":
-        raise HTTPException(400, "Breakouts trade paper only: Off or Paper.")
+    if name in rm.PAPER_ONLY and mode == "live":
+        raise HTTPException(400, rm.PAPER_ONLY[name][1])
     before = rm.strategy_mode(name)
     if mode == "live" and before != "live":
         if body.confirmation_phrase != LIVE_CONFIRMATION_PHRASE:
@@ -298,7 +300,7 @@ def set_config(body: ConfigIn):
     bad = set(updates.get("breakout_signals") or []) - {"trendline", "level", "range", "ma200", "pattern"}
     if bad:
         raise HTTPException(400, f"Unknown breakout signals: {sorted(bad)}")
-    if any(k.startswith(("pa_entry_window", "vol_regime", "pa_vol", "smc_vol", "breakout")) for k in updates):
+    if any(k.startswith(("pa_entry_window", "vol_regime", "pa_vol", "smc_vol", "breakout", "buildup")) for k in updates):
         ts.refresh_strategies()  # Next signal / run-once use the new window at once
     rm.log_decision("SYSTEM", "CONFIG_CHANGE", f"Config updated: {updates}")
     app_logger.log_info("config", f"Config updated: {updates}")

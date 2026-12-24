@@ -2,13 +2,16 @@
 Live Trading Scheduler (runs every 10 minutes)
 =================================================
 Runs the SAME strategies, with the SAME code, as the backtests
-(strategy_core.py): the price-action strategy (strategy_pa.py) and the SMC
-order-block/FVG strategy (smc.py). On each tick, for every symbol:
-  1. Pull fresh 4H/1H candles (fetch_data.py).
-  2. Open position: targets / trailing stop / 72h time exit (exit_manager.py).
-  3. Flat: for each strategy, evaluate the newest CLOSED 1H bar exactly like
-     the backtest evaluates bar i (plan from the 300 closed bars before it,
-     signal on the bar itself) - once per bar. The first strategy with a
+(strategy_core.py): the price-action strategy (strategy_pa.py), the SMC
+order-block/FVG strategy (smc.py), Breakouts (strategy_bo.py) and the 4H
+Build-up break (strategy_bu.py). On each tick, for every symbol:
+  1. Pull fresh 4H/1H candles (fetch_data.py; daily ones once a UTC day).
+  2. Open position: targets / trailing stop / time exit (exit_manager.py:
+     72h, Build-up break 12 days).
+  3. Flat: for each strategy, evaluate the newest CLOSED 1H bar (Build-up
+     break: 4H bar, with the daily trend) exactly like the backtest evaluates
+     bar i (plan from the 300 closed bars before it, signal on the bar
+     itself) - once per bar. The first strategy with a
      signal opens the position at market (one position per symbol), sized
      by the Risk Management risk %, with T1 at least 1.5x the stop distance.
   4. Every decision - trade or skip, and why - goes to the decision log.
@@ -18,7 +21,7 @@ SAFETY: this module NEVER places a live order unless the strategy's own mode
 credentials are configured AND the position passes every check in
 risk_manager.can_open_new_position(). There is no code path that places a
 real order for a strategy in "paper" mode; a strategy set to "off" is not
-run at all, and Breakout is paper only.
+run at all, and Breakout and Build-up break are paper only.
 """
 import json
 import os
@@ -38,6 +41,7 @@ import strategy_core
 from smc import SMC
 from strategy_pa import PriceAction
 from strategy_bo import Breakout
+from strategy_bu import BuildUp
 from trade_rules import split_contracts
 import db
 from db import scheduler_state
@@ -157,8 +161,8 @@ STRATEGIES = [PriceAction(), SMC()]   # checked in this order; the first signal 
 def refresh_strategies():
     """Rebuild the strategies in place (same list object, so importers see it):
     PriceAction() re-reads the configured entry window; a strategy set to Off
-    on the Strategies page is left out (Breakout: when switched off). If the
-    settings can't be read, the list stays as it was."""
+    on the Strategies page is left out (Breakout, Build-up break: when switched
+    off). If the settings can't be read, the list stays as it was."""
     try:
         cfg = rm.get_config()
         strategies = [s for s in (PriceAction(), SMC()) if rm.strategy_mode(s.name, cfg) != "off"]
@@ -170,6 +174,8 @@ def refresh_strategies():
             strategies.append(Breakout.configured())
     except Exception:
         pass
+    if cfg.get("buildup_enabled"):
+        strategies.append(BuildUp())
     STRATEGIES[:] = strategies
 
 
@@ -178,6 +184,40 @@ def _load_candles(symbol):
     df_1h = pd.read_csv(os.path.join(DATA_DIR, f"{symbol}_1h.csv"), parse_dates=["datetime"])
     df_4h = pd.read_csv(os.path.join(DATA_DIR, f"{symbol}_4h.csv"), parse_dates=["datetime"])
     return df_1h, df_4h
+
+
+_daily = {}   # symbol -> (UTC date, daily candles): the 4H strategy's daily trend, fetched once a day
+DAILY_LOOKBACK = 400 * 86400   # > the 300 confirmed daily candles of its window (TRAIL_WINDOW_4H)
+
+
+def _daily_candles(symbol, now):
+    """Delta's daily candles (UTC days, the ones the 4h backtest uses), re-fetched
+    when the UTC date changes; the last good copy if a fetch fails."""
+    day = now.date()
+    cached = _daily.get(symbol)
+    if cached and cached[0] == day:
+        return cached[1]
+    try:
+        df = fetch_data.fetch_candles(symbol, "1d", DAILY_LOOKBACK)
+    except Exception:
+        if cached:
+            return cached[1]
+        raise
+    _daily[symbol] = (day, df)
+    return df
+
+
+def _signal(strategy, symbol, df_1h, df_4h, now):
+    """live_signal on the strategy's own candles: 1H + 4H, or 4H + daily for a 4H strategy
+    (None if its daily candles can't be read: that strategy waits, the others still run)."""
+    if getattr(strategy, "timeframe", "1h") == "4h":
+        try:
+            df_1d = _daily_candles(symbol, now)
+        except Exception as e:
+            app_logger.log_warning("scheduler", f"{symbol}: daily candles failed, {strategy.label} skipped: {e}")
+            return None
+        return strategy_core.live_signal(strategy, symbol, df_4h, df_1d, now=now, timeframe="4h")
+    return strategy_core.live_signal(strategy, symbol, df_1h, df_4h, now=now)
 
 
 def _mark_price(symbol):
@@ -260,9 +300,9 @@ def run_cycle():
     """One scan of all symbols (every 10 minutes, or via run-once).
 
     Exits: every open position goes through exit_manager (targets, trailing
-    stop, 72h time exit) - the price monitor also does this every 15 s.
-    Entries: each strategy is evaluated ONCE per newly closed 1H bar, with
-    exactly the backtest's rules (strategy_core.live_signal)."""
+    stop, time exit) - the price monitor also does this every 15 s.
+    Entries: each strategy is evaluated ONCE per newly closed 1H bar (4H for
+    Build-up break), with exactly the backtest's rules (strategy_core.live_signal)."""
     global _last_run
     results = []
     refresh_strategies()  # picks up the entry-window setting (header button)
@@ -321,8 +361,9 @@ def run_cycle():
             last_bars = dict(snap.get("last_bars") or {})
             decided = False
             for strategy in STRATEGIES:
-                sig = strategy_core.live_signal(strategy, symbol, df_1h, df_4h,
-                                                now=datetime.now(timezone.utc) - SETTLE)
+                sig = _signal(strategy, symbol, df_1h, df_4h, datetime.now(timezone.utc) - SETTLE)
+                if sig is None:
+                    continue
                 bar_time = sig["bar_time"]
                 plan = sig["plan"] or {}
                 bias = plan.get("bias")
@@ -338,8 +379,8 @@ def run_cycle():
                     results.append({"symbol": symbol, "action": "no_signal", "strategy": strategy.name})
                     _snapshot(symbol, "NO_SIGNAL", f"[{strategy.label}] {why}", float(sig["bar"]["close"]), bias)
                     continue
-                # The strategy's own mode (Strategies page); Breakout is paper only.
-                mode = "paper" if strategy.name == "breakout" else rm.strategy_mode(strategy.name, cfg)
+                # The strategy's own mode (Strategies page); Breakout and Build-up break are paper only.
+                mode = "paper" if strategy.name in rm.PAPER_ONLY else rm.strategy_mode(strategy.name, cfg)
                 if mode == "off":
                     continue
                 if mode == "live":

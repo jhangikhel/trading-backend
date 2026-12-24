@@ -70,7 +70,7 @@ NOT_TRADED = ("skipped", "failed", "tracking", "tracked")       # rows for days 
 DP_NAMES = {None: "Daily premium same-day", "overnight": "Daily premium overnight", "trend2130": "Daily premium trend 21:30"}
 STRUCTURES = {"ic": "Iron condor", "fly": "Iron butterfly"}
 FUT_NAMES = {"zones": "Zones", "price_action": "Price Action", "smc": "SMC", "price_trigger": "Price trigger",
-             "breakout": "Breakout"}
+             "breakout": "Breakout", "buildup": "Build-up break"}
 EVENT_STRATEGY = {"dp": "daily_premium", "ic": "iron_condor", "gc": "gold_condor", "zones": "zones"}
 QUIET_ACTIONS = ("HOLD", "NO_SIGNAL", "SKIP")                  # the futures scheduler's every-bar rows
 MANUAL_ACTIONS = ("TRADE_CONTROL", "TRIGGER_CREATED", "TRIGGER_CANCELLED", "OPTION_CONDOR_OPENED", "CONDOR_CLOSED")

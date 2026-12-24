@@ -724,16 +724,22 @@ def summarize(strategy, trades, equity, max_dd):
 
 
 # ---------------------------------------------------------------- live
-def live_signal(strategy, symbol, df_1h, df_4h, now=None, df_15m=None):
-    """The backtest's decision for the newest CLOSED 1H bar: plan from the
-    window ending at the bar before it, signal tested on it. Returns
+LTF_LEN = {"15m": M15, "1h": H1, "4h": H4}
+
+
+def live_signal(strategy, symbol, df_1h, df_4h, now=None, df_15m=None, timeframe="1h"):
+    """The backtest's decision for the newest CLOSED 1H bar (4H for timeframe "4h"): plan
+    from the window ending at the bar before it, signal tested on it. Returns
     {"bar_time", "plan", "setup", "rejected", "next_plan"}; next_plan is the
-    plan that will apply to the next bar (shown on the Charts / report)."""
-    df_1h = closed_only(df_1h, H1, now)
-    df_4h = closed_only(df_4h, H4, now)
+    plan that will apply to the next bar (shown on the Charts / report).
+    timeframe (TIMEFRAMES): "4h" = df_1h holds 4H candles and df_4h daily ones
+    (the build-up strategy), exactly the pair its 4h backtest replays."""
+    tf = TIMEFRAMES[timeframe]
+    df_1h = closed_only(df_1h, LTF_LEN[tf["ltf"]], now)
+    df_4h = closed_only(df_4h, tf["htf_len"], now)
     if hasattr(strategy, "set_ltf"):
         strategy.set_ltf(closed_only(df_15m, M15, now) if df_15m is not None else None)
-    win = _Windows(df_1h, df_4h)
+    win = _Windows(df_1h, df_4h, tf["htf_len"])
     i = len(win.df_1h) - 1
     if i < 1:
         return {"bar_time": None, "plan": None, "setup": None, "rejected": False, "next_plan": None}

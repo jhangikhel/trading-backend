@@ -42,12 +42,19 @@ import credential_store as cs
 import delta_costs
 import risk_manager as rm
 from delta_broker import DeltaBroker, DeltaBrokerError
+import strategy_bu
 from trade_rules import (EXIT_REASONS, TARGET_SPLITS, past_level, split_contracts, split_units, stop_reason,
                          trailing_stop)
 
 # Same as the backtest (strategy_core.MAX_HOLD_BARS x 1H): whatever is still
 # open after this long is closed at the current price ("TIME").
 MAX_HOLD = timedelta(hours=72)
+# A 4H strategy holds MAX_HOLD_BARS 4H candles, as in its backtest (Build-up break: 12 days).
+MAX_HOLD_BY_STRATEGY = {strategy_bu.BuildUp.name: timedelta(hours=strategy_bu.HOLD_HOURS)}
+
+
+def max_hold(pos):
+    return MAX_HOLD_BY_STRATEGY.get((pos or {}).get("strategy"), MAX_HOLD)
 
 
 def _expired(pos):
@@ -60,7 +67,7 @@ def _expired(pos):
         return False
     if t.tzinfo is None:
         t = t.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc) - t >= MAX_HOLD
+    return datetime.now(timezone.utc) - t >= max_hold(pos)
 
 _lock = threading.Lock()
 
@@ -386,7 +393,7 @@ def _time_exit(pos, price, paper, ids, broker):
     pnl = rm.close_position(symbol, price, "TIME", is_paper=paper, exit_fee=fee)
     if pnl is None:
         return []
-    return [_event(symbol, "CLOSE", "TIME", f"Held {MAX_HOLD.total_seconds() / 3600:.0f}h - closed the rest at "
+    return [_event(symbol, "CLOSE", "TIME", f"Held {max_hold(pos).total_seconds() / 3600:.0f}h - closed the rest at "
                    f"{price:g}, P&L {pnl:.2f}", pnl)]
 
 

@@ -33,7 +33,7 @@ import pandas as pd
 import db
 
 CACHE_DIR = os.path.join(db.TRADING_DATA_DIR, "plan_cache")
-SOURCES = ("strategy_core.py", "smc.py", "strategy_pa.py", "analyze.py", "trade_rules.py", "plan_cache.py")
+SOURCES = ("strategy_core.py", "smc.py", "strategy_pa.py", "strategy_bu.py", "analyze.py", "trade_rules.py", "plan_cache.py")
 OHLCV = ["open", "high", "low", "close", "volume"]
 KEEP_DAYS = 30            # caches of old code / settings untouched this long are deleted
 

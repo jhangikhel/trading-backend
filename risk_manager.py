@@ -82,6 +82,10 @@ DEFAULT_CONFIG = {
     "min_stop_pct": 0.5,
     # Marker for the one-time "switch Breakout on, signals only" (init_db).
     "breakout_rollout_done": True,
+    # Build-up break (strategy_bu.py, Build-up break page, user request 2026-12-24):
+    # 4H entries with the daily trend, Volman / Brooks. Paper only and ON: it
+    # trades paper whatever the site-wide mode (Off / Paper on the Strategies page).
+    "buildup_enabled": True,
     # Each scheduler strategy's own Off / Paper / Live (Strategies page, user request 2026-12-23).
     # Manual trades (Zones, options, price triggers) keep the site-wide mode (trading_mode).
     # On an existing database they start once at the site-wide mode (init_db), so nothing changes
@@ -90,10 +94,13 @@ DEFAULT_CONFIG = {
     "smc_mode": "paper",
 }
 
-# Scheduler strategy name -> its Off / Paper / Live config key. Breakout is paper only: its
-# On/Off is breakout_enabled (strategy_mode / set_strategy_mode).
+# Scheduler strategy name -> its Off / Paper / Live config key. Breakout and Build-up break are
+# paper only: their On/Off is breakout_enabled / buildup_enabled (strategy_mode / set_strategy_mode).
 STRATEGY_MODE_KEYS = {"price_action": "price_action_mode", "smc": "smc_mode"}
 STRATEGY_MODES = ("off", "paper", "live")
+# Paper-only strategies: name -> (On/Off config key, the refusal of live).
+PAPER_ONLY = {"breakout": ("breakout_enabled", "Breakouts trade paper only: Off or Paper."),
+              "buildup": ("buildup_enabled", "Build-up break trades paper only: Off or Paper.")}
 
 MAX_LEVERAGE = 100
 
@@ -224,11 +231,11 @@ def set_mode(mode):
 
 
 def strategy_mode(name, cfg=None):
-    """'off', 'paper' or 'live' for a scheduler strategy (price_action, smc, breakout). The site-wide
-    mode above is for manual trades only. Breakout is paper only (On = paper)."""
+    """'off', 'paper' or 'live' for a scheduler strategy (price_action, smc, breakout, buildup). The
+    site-wide mode above is for manual trades only. Breakout and Build-up break are paper only (On = paper)."""
     cfg = cfg or get_config()
-    if name == "breakout":
-        return "paper" if cfg.get("breakout_enabled") else "off"
+    if name in PAPER_ONLY:
+        return "paper" if cfg.get(PAPER_ONLY[name][0]) else "off"
     key = STRATEGY_MODE_KEYS.get(name)
     if key is None:
         raise ValueError(f"Unknown strategy: {name}")
@@ -237,10 +244,11 @@ def strategy_mode(name, cfg=None):
 
 
 def set_strategy_mode(name, mode):
-    if name == "breakout":
+    if name in PAPER_ONLY:
+        key, refusal = PAPER_ONLY[name]
         if mode not in ("off", "paper"):
-            raise ValueError("Breakouts trade paper only: Off or Paper.")
-        set_config({"breakout_enabled": mode == "paper"})
+            raise ValueError(refusal)
+        set_config({key: mode == "paper"})
         return
     if name not in STRATEGY_MODE_KEYS:
         raise ValueError(f"Unknown strategy: {name}")
