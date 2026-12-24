@@ -10,13 +10,16 @@ Uses the AI saved on the AI settings page (trade_controls); one run at a time.
 Take trade (ask_ai_trade.py) - the site's mode (paper / live); live needs confirm + the phrase "TRADE LIVE"; the
 two opens are refused (400) outside 12:00-16:30 IST, and both quotes carry take_window (open, from, to, now,
 closes_at / opens_at):
-GET  /ask-ai/trade/quote?coin=&lots=&sl_above=&sl_below=  the card's option trade priced now: lots that risk the
-                       risk per trade, max profit / loss, and P&L if the coin reached T1 / T2 / T3 / the stop now
-POST /ask-ai/trade/open      {coin, lots, sl_above?, sl_below?, confirm?, phrase?}  (admin)
+GET  /ask-ai/trade/quote?coin=&lots=&sl_above=&sl_below=&tp_above=&tp_below=  the card's option trade priced now:
+                       lots that risk the risk per trade, max profit / loss, the default stop and target (the AI's
+                       T1: every leg closes there), and P&L if the coin reached T1 / T2 / T3 / the target / the stop now
+POST /ask-ai/trade/open      {coin, lots, sl_above?, sl_below?, tp_above?, tp_below?, confirm?, phrase?}  (admin)
 GET  /ask-ai/futures/quote?coin=&lots=   the futures trade in the AI's direction: P&L at each target / the stop
 POST /ask-ai/futures/open    {coin, lots, confirm?, phrase?}  (admin): price_triggers.trade_now, source "ask_ai"
 GET  /ask-ai/trades?status=open|closed|all   the option trades (Open trades page)
 POST /ask-ai/trades/{id}/close   close every leg now (admin)
+POST /ask-ai/trades/{id}/levels  {sl_above?, sl_below?, tp_above?, tp_below?}  (admin) change the coin-price stops /
+                       target of an open trade: each one sent is replaced (null = removed), the others kept
 """
 import threading
 import time
@@ -52,8 +55,17 @@ class OptionTradeIn(BaseModel):
     lots: int
     sl_above: Optional[str] = None     # "" = no stop above; left out = the default
     sl_below: Optional[str] = None
+    tp_above: Optional[str] = None     # "" = no target above; left out = the default (the AI's T1 on its side)
+    tp_below: Optional[str] = None
     confirm: bool = False
     phrase: Optional[str] = None
+
+
+class LevelsIn(BaseModel):
+    sl_above: Optional[float] = None   # each one sent replaces the trade's (null = none); left out = kept
+    sl_below: Optional[float] = None
+    tp_above: Optional[float] = None
+    tp_below: Optional[float] = None
 
 
 class FuturesTradeIn(BaseModel):
@@ -175,14 +187,14 @@ def ai_errors():
 
 @router.get("/trade/quote", summary="The card's option trade priced now, with P&L at the targets / stop")
 def trade_quote(coin: str, lots: Optional[int] = None, sl_above: Optional[str] = None,
-                sl_below: Optional[str] = None):
-    return _call(at.quote_option, coin, lots, sl_above, sl_below)
+                sl_below: Optional[str] = None, tp_above: Optional[str] = None, tp_below: Optional[str] = None):
+    return _call(at.quote_option, coin, lots, sl_above, sl_below, tp_above=tp_above, tp_below=tp_below)
 
 
 @router.post("/trade/open", summary="Open the card's option trade now (the site's mode)")
 def trade_open(body: OptionTradeIn, request: Request):
     return _call(at.open_option, body.coin, body.lots, body.sl_above, body.sl_below, body.confirm, body.phrase,
-                 _user(request))
+                 _user(request), tp_above=body.tp_above, tp_below=body.tp_below)
 
 
 @router.get("/futures/quote", summary="The futures trade in the AI's direction, with P&L at each target / the stop")
@@ -205,3 +217,11 @@ def trades(status: str = "open", limit: int = 200):
 @router.post("/trades/{trade_id}/close", summary="Close an Ask AI option trade now")
 def trade_close(trade_id: int):
     return _call(at.close_trade, trade_id, "manual")
+
+
+@router.post("/trades/{trade_id}/levels", summary="Change the coin-price stops / target of an open Ask AI option trade")
+def trade_levels(trade_id: int, body: LevelsIn, request: Request):
+    levels = body.model_dump(exclude_unset=True)
+    if not levels:
+        raise HTTPException(400, "Send at least one of sl_above, sl_below, tp_above, tp_below.")
+    return _call(at.set_levels, trade_id, levels, _user(request))

@@ -704,7 +704,7 @@ dp_trades = Table(
 )
 
 # Ask AI page "Take trade" (ask_ai_trade.py): the option trade the AI suggested on a coin's nearest expiry,
-# opened by hand from the page and then managed by the app (closed at the coin-price stop or settled at expiry).
+# opened by hand from the page and then managed by the app (closed at the coin-price stop or target, or settled at expiry).
 # Paper trades keep their own fills here (not option_positions, so they never net with Daily premium's legs)
 # and are not in the paper equity, like the condor sections; live legs are Delta orders (option_positions).
 ai_trades = Table(
@@ -712,7 +712,7 @@ ai_trades = Table(
     Column("id", Id, primary_key=True, autoincrement=True),
     Column("underlying", String(8), nullable=False),          # BTC / ETH / XAUT
     Column("mode", String(10), nullable=False),               # paper / live
-    Column("status", String(12), nullable=False),             # opening / open / stop_loss / closed / expired / failed
+    Column("status", String(12), nullable=False),             # opening / open / stop_loss / take_profit / closed / expired / failed
     Column("structure", String(16), nullable=False),          # call_spread / put_spread / iron_condor / iron_butterfly
     Column("expiry", UtcDateTime, nullable=False),
     Column("lots", Integer, nullable=False),
@@ -723,6 +723,8 @@ ai_trades = Table(
     Column("max_loss_usd", Money, nullable=True),
     Column("sl_above", Money, nullable=True),                 # close every leg when the coin price is at / above this
     Column("sl_below", Money, nullable=True),                 # ... at / below this
+    Column("tp_above", Money, nullable=True),                 # target: close every leg when the coin price is at / above this
+    Column("tp_below", Money, nullable=True),                 # ... at / below this (default: the AI's T1 on its side)
     Column("spot", Money, nullable=True),                     # coin price at entry
     Column("fees_usd", Money, nullable=True),                 # entry fees, then entry + exit fees
     Column("pnl_usd", Money, nullable=True),                  # after fees, when closed

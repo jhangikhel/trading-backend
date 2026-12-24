@@ -446,6 +446,46 @@ def move_stop(symbol: str, body: StopIn):
             "message": event["text"]}
 
 
+class TargetsIn(BaseModel):
+    take_profit: Optional[float] = Field(None, gt=0, description="New T1 (left out = kept)")
+    take_profit_2: Optional[float] = Field(None, gt=0, description="New T2 (left out = kept)")
+    take_profit_3: Optional[float] = Field(None, gt=0, description="New T3 (left out = kept)")
+    confirm: bool = Field(False, description="Required (true) for a LIVE position - replaces the target orders on Delta")
+
+
+@router.post("/positions/{symbol}/targets", summary="Change the targets (T1 / T2 / T3) of an open futures position")
+def move_targets(symbol: str, body: TargetsIn):
+    import exit_manager
+    symbol = symbol.upper()
+    pos = rm.get_open_position(symbol)
+    if pos is None:
+        raise HTTPException(404, f"No open position in {symbol}.")
+    live = contracts.is_paper_position(pos.get("order_ids"), default=False) is False
+    if live and not body.confirm:
+        raise HTTPException(400, f"{symbol} is a LIVE position - resend with confirm=true to move its target orders.")
+    targets = {k: v for k, v in ((1, body.take_profit), (2, body.take_profit_2), (3, body.take_profit_3))
+               if v is not None}
+    if not targets:
+        raise HTTPException(400, "Give at least one new target (take_profit, take_profit_2, take_profit_3).")
+    try:
+        price = float(fetch_data.fetch_ticker(symbol)["mark_price"])
+    except Exception as e:
+        raise HTTPException(502, f"Couldn't get the {symbol} price to check the targets against: {e}") from e
+    try:
+        event = exit_manager.move_targets(symbol, targets, price)
+    except exit_manager.ManualError as e:
+        raise HTTPException(400, str(e)) from e
+    except DeltaBrokerError as e:
+        app_logger.log_error("exits", f"Moving the targets of {symbol} failed: {e}")
+        raise HTTPException(502, f"Moving the targets failed: {e}") from e
+    if event is None:
+        raise HTTPException(409, f"{symbol} was already closed.")
+    left = rm.get_open_position(symbol) or {}
+    return {"ok": True, "symbol": symbol, "take_profit": left.get("take_profit"),
+            "take_profit_2": left.get("take_profit_2"), "take_profit_3": left.get("take_profit_3"),
+            "failed": event.get("failed") or [], "message": event["text"]}
+
+
 @router.post("/kill-switch", summary="EMERGENCY STOP: halts the scheduler and flattens every open position immediately")
 def kill_switch():
     ts.stop_scheduler()

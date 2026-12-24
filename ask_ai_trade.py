@@ -6,17 +6,23 @@ phrase LIVE_PHRASE; it places real orders on Delta Exchange.
 Option trade (the card's "Trade on this expiry" legs), kept in ai_trades:
   quote_option  the saved answer's legs priced now: credit, width, max profit / loss, the lots that risk the
                 Risk management risk per trade (editable), the default coin-price stop (the AI's stop on the
-                side the structure loses on), and what the trade makes or loses if the coin reached T1 / T2 / T3
-                or the stop NOW, worked out from each leg's Greeks (delta + gamma for the move; theta shown as
-                $ per hour of waiting), held between the trade's max loss and max profit.
+                side the structure loses on), the default coin-price target (the AI's T1: every leg closes
+                there), and what the trade makes or loses if the coin reached T1 / T2 / T3 or the stop NOW,
+                worked out from each leg's Greeks (delta + gamma for the move; theta shown as $ per hour of
+                waiting), held between the trade's max loss and max profit; a level past the target shows what
+                closing at the target makes.
   open_option   paper: filled at Delta's touch (sell at the bid, buy at the ask) with Delta's option fee, in
                 this table only - no option_positions row, so it never nets with Daily premium's legs on the
                 same strike, and it is not in the paper equity (like the condor sections). Live: Delta orders
                 through options_trading (longs first; the filled legs undone if one fails), refused while a leg's
                 option is already held live.
-  monitor_pass  every RULES_SECONDS: closes every leg when the coin price (the perp mark) is at / beyond a
-                stop, and settles each leg at Delta's settlement value from SETTLE_DELAY_MIN after expiry.
-  close_trade   by hand or at the stop: paper at the touch with fees; live by the opposite Delta orders.
+  monitor_pass  every RULES_SECONDS: closes every leg when the coin price (options_market.spot) is at / beyond
+                a stop or the target, and settles each leg at Delta's settlement value from SETTLE_DELAY_MIN
+                after expiry.
+  close_trade   by hand, at the stop or at the target: paper at the touch with fees; live by the opposite
+                Delta orders.
+  set_levels    Open trades' Edit levels: the stops and the target of an open trade, changed or removed (the
+                app watches them; no order on Delta).
 
 Futures trade: price_triggers.trade_now (source "ask_ai") with the AI's stop and T1 / T2 / T3 and the lots
 chosen in the dialog; managed like every futures position (65% / 25% / 10% at the targets, the stop to the
@@ -242,8 +248,16 @@ def _default_stops(structure, levels, spot):
     return (sl, None, None) if side == "above" else (None, sl, None)
 
 
-def _stop_arg(v, default):
-    """A stop sent by the dialog: None (not sent) = the default, "" = no stop, else the number."""
+def _default_target(levels, spot):
+    """(tp_above, tp_below, note): the AI's T1 on its side of the price - every leg closes when the coin gets there."""
+    t1 = _num(levels.get("t1"))
+    if t1 is None or not spot or t1 == spot:
+        return None, None, "The AI gave no T1: no target, unless you set one."
+    return (t1, None, None) if t1 > spot else (None, t1, None)
+
+
+def _stop_arg(v, default, what="stop"):
+    """A level sent by the dialog: None (not sent) = the default, "" = none, else the number."""
     if v is None:
         return default
     if isinstance(v, str):
@@ -252,11 +266,26 @@ def _stop_arg(v, default):
             return None
     f = _num(v)
     if f is None or f <= 0:
-        raise TradeError(f"A stop must be a positive number (got {v!r}).")
+        raise TradeError(f"A {what} must be a positive number (got {v!r}).")
     return f
 
 
-def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False):
+def _level_problems(spot, sa, sb, ta, tb):
+    """What is wrong with these coin-price levels against the price now (each on its side; a target nearer than the
+    stop on the same side, or the stop would close the trade first)."""
+    out = []
+    for name, v, above in (("stop above", sa, True), ("stop below", sb, False),
+                           ("target above", ta, True), ("target below", tb, False)):
+        if v is not None and (v <= spot if above else v >= spot):
+            out.append(f"The {name} ({v:.10g}) must be {'above' if above else 'below'} the price ({spot:.10g}).")
+    if sa is not None and ta is not None and ta >= sa:
+        out.append(f"The target above ({ta:.10g}) must be below the stop above ({sa:.10g}), or the stop closes the trade first.")
+    if sb is not None and tb is not None and tb <= sb:
+        out.append(f"The target below ({tb:.10g}) must be above the stop below ({sb:.10g}), or the stop closes the trade first.")
+    return out
+
+
+def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False, tp_above=None, tp_below=None):
     """The option trade the card shows, priced now, for `lots` (default: the suggested lots). problems lists
     what stops it from being opened."""
     snap, c = _saved(coin)
@@ -339,11 +368,17 @@ def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False):
     except TradeError as e:
         out["problems"].append(str(e))
         sa = sb = None
-    if sa is not None and sa <= spot:
-        out["problems"].append(f"The stop above ({sa:g}) must be above the price ({spot:g}).")
-    if sb is not None and sb >= spot:
-        out["problems"].append(f"The stop below ({sb:g}) must be below the price ({spot:g}).")
-    out["sl_above"], out["sl_below"] = sa, sb
+    t_above, t_below, t_note = _default_target(a.get("levels") or {}, spot)
+    out["default_tp_above"], out["default_tp_below"] = t_above, t_below
+    if t_note:
+        out["notes"].append(t_note)
+    try:
+        ta, tb = _stop_arg(tp_above, t_above, "target"), _stop_arg(tp_below, t_below, "target")
+    except TradeError as e:
+        out["problems"].append(str(e))
+        ta = tb = None
+    out["problems"] += _level_problems(spot, sa, sb, ta, tb)
+    out["sl_above"], out["sl_below"], out["tp_above"], out["tp_below"] = sa, sb, ta, tb
 
     open_fees = sum(ot.estimate_fee(products[l["symbol"]], l["price"], n, spot) for l in legs)
     max_profit = credit * cv * n
@@ -366,12 +401,39 @@ def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False):
                      "vega_usd_per_iv_point": _money(greeks.get("vega"), 4)}
     lv = a.get("levels") or {}
     scen = []
+    # the target closes every leg: its own P&L, and a level past it (in its direction) closes there first
+    tgt = {}
+    for side, lvl in (("above", ta), ("below", tb)):
+        if lvl is not None:
+            r = _if_hit(legs, lvl, spot, years, cv, n, open_fees, max_profit, max_loss, products, close=True)
+            tgt[side] = {"price": lvl, **(r or {"pnl": None})}
+    used = set()
     for k in ("t1", "t2", "t3"):
         lvl = _num(lv.get(k))
-        if lvl is not None:
+        if lvl is None:
+            continue
+        side = "above" if lvl > spot else "below"
+        t = tgt.get(side)
+        move = round(lvl - spot, 2)
+        if t is not None and abs(lvl - t["price"]) <= 1e-9 * max(1.0, abs(lvl)):
+            used.add(side)
+            scen.append({"name": k.upper(), "price": lvl, "move": move,
+                         **{x: t[x] for x in t if x != "price"}, "closes": True, "target": True})
+        elif t is not None and (lvl > t["price"] if side == "above" else lvl < t["price"]):
+            scen.append({"name": k.upper(), "price": lvl, "move": move,
+                         **{x: t[x] for x in t if x != "price"}, "closes": True, "via_target": t["price"]})
+        else:
             r = _if_hit(legs, lvl, spot, years, cv, n, open_fees, max_profit, max_loss, products, close=False)
-            scen.append({"name": k.upper(), "price": lvl, "move": round(lvl - spot, 2),
-                         **(r or {"pnl": None}), "closes": False})
+            scen.append({"name": k.upper(), "price": lvl, "move": move, **(r or {"pnl": None}), "closes": False})
+    for side, t in tgt.items():
+        if side not in used:
+            scen.append({"name": f"TP {side}", "move": round(t["price"] - spot, 2), **t, "closes": True,
+                         "target": True})
+    for side, t in tgt.items():
+        if t.get("pnl") is not None and t["pnl"] < 0:
+            out["notes"].append(f"Closing at the target {side} ({t['price']:g}) would LOSE {-t['pnl']:.2f} USD if the coin "
+                                f"got there now: the move works against a sold strike, and only time decay pays for "
+                                f"it. Move the target or remove it to hold for the decay.")
     for name, lvl in (("SL above", sa), ("SL below", sb)):
         if lvl is not None:
             r = _if_hit(legs, lvl, spot, years, cv, n, open_fees, max_profit, max_loss, products, close=True)
@@ -423,13 +485,14 @@ def _legs_text(legs):
     return ", ".join(f"{l['action']} {l['strike']:g}{'C' if l['type'] == 'call' else 'P'}" for l in legs)
 
 
-def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=None, user=None):
+def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=None, user=None, tp_above=None,
+                tp_below=None):
     """Opens the card's option trade now. Returns the trade row."""
     _check_window()
     if not _open_lock.acquire(blocking=False):
         raise TradeError("Another Ask AI trade is being placed - wait a moment.")
     try:
-        q = quote_option(coin, lots, sl_above, sl_below, fresh=True)
+        q = quote_option(coin, lots, sl_above, sl_below, fresh=True, tp_above=tp_above, tp_below=tp_below)
         if q["problems"]:
             raise TradeError(" ".join(q["problems"]))
         coin, mode, n, cv = q["coin"], q["mode"], q["lots"], q["contract_value"]
@@ -445,7 +508,8 @@ def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=
             tid = conn.execute(ai_trades.insert().values(
                 underlying=coin, mode=mode, status="opening", expiry=_aware(q["expiry"]), lots=n,
                 legs=[_leg_keep(l) for l in legs],
-                sl_above=q["sl_above"], sl_below=q["sl_below"], asked_at=q.get("asked_at"),
+                sl_above=q["sl_above"], sl_below=q["sl_below"], tp_above=q["tp_above"], tp_below=q["tp_below"],
+                asked_at=q.get("asked_at"),
                 created_by=user, opened_at=db.now_utc(), **base)).inserted_primary_key[0]
         filled, failure = [], None
         if mode == "paper":
@@ -486,8 +550,11 @@ def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=
         fees = sum(l["fee"] or 0.0 for l in filled)
         _update(tid, status="open", legs=filled, credit=credit, fees_usd=fees,
                 max_profit_usd=credit * cv * n - fees, max_loss_usd=(q["width"] - credit) * cv * n + fees)
-        stops = " ".join(x for x in (f"stop above {q['sl_above']:g}" if q["sl_above"] else "",
-                                     f"stop below {q['sl_below']:g}" if q["sl_below"] else "") if x) or "no stop"
+        stops = (", ".join(x for x in (f"stop above {q['sl_above']:g}" if q["sl_above"] else "",
+                                       f"stop below {q['sl_below']:g}" if q["sl_below"] else "") if x) or "no stop")
+        stops += ", " + (", ".join(x for x in (f"target above {q['tp_above']:g}" if q["tp_above"] else "",
+                                               f"target below {q['tp_below']:g}" if q["tp_below"] else "") if x)
+                         or "no target")
         text = (f"{mode.upper()} Ask AI {coin} {q['structure'].replace('_', ' ')} x{n}: {_legs_text(filled)} "
                 f"(expires {q['expiry']}) - credit {credit * cv * n:.2f} USD, fees {fees:.2f}, "
                 f"max loss {(q['width'] - credit) * cv * n + fees:.2f} USD, {stops}")
@@ -504,7 +571,7 @@ def _leg_keep(l):
 
 def _brief(q):
     return {k: q.get(k) for k in ("structure", "expiry", "spot", "credit", "width", "lots", "sl_above", "sl_below",
-                                  "max_profit_usd", "max_loss_usd", "open_fees", "asked_at")}
+                                  "tp_above", "tp_below", "max_profit_usd", "max_loss_usd", "open_fees", "asked_at")}
 
 
 def _live_close_leg(l, tid, why):
@@ -548,7 +615,7 @@ def _claim(tid):
 
 def close_trade(tid, why="manual", spot=None):
     """Closes every leg still open now: paper at Delta's touch (buy back at the ask, sell at the bid) with its
-    fee, live with the opposite Delta orders (shorts first). why: manual / stop_loss."""
+    fee, live with the opposite Delta orders (shorts first). why: manual / stop_loss / take_profit."""
     if not _claim(tid):
         r = _get(tid)
         raise TradeError(f"Ask AI trade #{tid} is {r.status}, not open.")
@@ -587,13 +654,13 @@ def close_trade(tid, why="manual", spot=None):
         app_logger.log_warning("ask_ai", text)
         raise TradeError(text)
     pnl, fees = _pnl(legs)
-    status = "stop_loss" if why == "stop_loss" else "closed"
+    status = why if why in ("stop_loss", "take_profit") else "closed"
     _update(tid, status=status, legs=legs, pnl_usd=pnl, fees_usd=fees, closed_at=db.now_utc())
-    text = (f"{r.mode.upper()} Ask AI #{tid} {r.underlying} {r.structure.replace('_', ' ')} closed "
-            f"{'at the stop' if why == 'stop_loss' else 'by hand'} (coin {spot:g}): P&L {pnl:+.2f} USD after "
-            f"{fees:.2f} fees")
-    rm.log_decision(r.underlying, "ASK_AI_STOP" if why == "stop_loss" else "ASK_AI_CLOSED", text,
-                    {"trade_id": tid}, strategy=SOURCE)
+    how = {"stop_loss": "at the stop", "take_profit": "at the target"}.get(why, "by hand")
+    text = (f"{r.mode.upper()} Ask AI #{tid} {r.underlying} {r.structure.replace('_', ' ')} closed {how} "
+            f"(coin {spot:g}): P&L {pnl:+.2f} USD after {fees:.2f} fees")
+    kind = {"stop_loss": "ASK_AI_STOP", "take_profit": "ASK_AI_TARGET"}.get(why, "ASK_AI_CLOSED")
+    rm.log_decision(r.underlying, kind, text, {"trade_id": tid}, strategy=SOURCE)
     app_logger.log_info("ask_ai", text)
     return _row_view(_get(tid))
 
@@ -624,7 +691,8 @@ def _settle(r, now):
 
 
 def monitor_pass(mark_prices=None):
-    """Price-monitor pass (price_triggers.EXTRA_PASSES): the coin-price stops, then the expiry settlement."""
+    """Price-monitor pass (price_triggers.EXTRA_PASSES): the coin-price stops and target, then the expiry
+    settlement."""
     if not _pass_lock.acquire(blocking=False):
         return
     try:
@@ -644,20 +712,60 @@ def monitor_pass(mark_prices=None):
                     if now >= exp + timedelta(minutes=ot.SETTLE_DELAY_MIN):
                         _settle(r, now)
                     continue
-                if r.sl_above is None and r.sl_below is None:
+                if r.sl_above is None and r.sl_below is None and r.tp_above is None and r.tp_below is None:
                     continue
                 if r.underlying not in spots:
                     spots[r.underlying] = om.spot(r.underlying)
                 s = spots[r.underlying]
                 if (r.sl_above is not None and s >= r.sl_above) or (r.sl_below is not None and s <= r.sl_below):
                     close_trade(r.id, "stop_loss", spot=s)
+                elif (r.tp_above is not None and s >= r.tp_above) or (r.tp_below is not None and s <= r.tp_below):
+                    close_trade(r.id, "take_profit", spot=s)
             except Exception as e:
                 if time.time() - _last_pass["warned"] > 60:
                     _last_pass["warned"] = time.time()
-                    app_logger.log_warning("ask_ai", f"Ask AI #{r.id}: stop / expiry check failed: {e}",
+                    app_logger.log_warning("ask_ai", f"Ask AI #{r.id}: stop / target / expiry check failed: {e}",
                                            {"traceback": traceback.format_exc()})
     finally:
         _pass_lock.release()
+
+
+LEVELS = ("sl_above", "sl_below", "tp_above", "tp_below")
+
+
+def set_levels(tid, levels, user=None):
+    """Open trades' Edit levels: the stops and the target of an open option trade. levels: {sl_above, sl_below,
+    tp_above, tp_below}, each given one replaced (None / "" = removed), the others kept. Checked against the coin
+    price now (options_market.spot, as the monitor): each on its side, a target nearer than the stop on the same
+    side. The app watches them (monitor_pass): nothing is placed on Delta, paper or live. Returns the trade row."""
+    unknown = set(levels) - set(LEVELS)
+    if unknown:
+        raise TradeError(f"Unknown level(s): {', '.join(sorted(unknown))}.")
+    r = _get(tid)
+    if r.status != "open":
+        raise TradeError(f"Ask AI trade #{tid} is {r.status}, not open.")
+    new = {k: getattr(r, k) for k in LEVELS}
+    for k, v in levels.items():
+        new[k] = _stop_arg("" if v is None else v, None, "stop" if k.startswith("sl") else "target")
+    spot = om.spot(r.underlying)
+    bad = _level_problems(spot, *(new[k] for k in LEVELS))
+    if bad:
+        raise TradeError(" ".join(bad))
+    changed = {k: v for k, v in new.items() if v != getattr(r, k)}
+    if not changed:
+        raise TradeError("Nothing changed.")
+    with db.begin() as conn:
+        done = conn.execute(ai_trades.update().where(ai_trades.c.id == tid, ai_trades.c.status == "open")
+                            .values(**changed)).rowcount
+    if not done:
+        raise TradeError(f"Ask AI trade #{tid} is no longer open.")
+    name = {"sl_above": "stop above", "sl_below": "stop below", "tp_above": "target above", "tp_below": "target below"}
+    fmt = lambda v: "none" if v is None else f"{v:.10g}"
+    text = (f"{r.mode.upper()} Ask AI #{tid} {r.underlying}: levels changed by hand (coin {spot:.10g}) - "
+            + ", ".join(f"{name[k]} {fmt(getattr(r, k))} -> {fmt(v)}" for k, v in changed.items()))
+    rm.log_decision(r.underlying, "ASK_AI_LEVELS", text, {"trade_id": tid, "by": user}, strategy=SOURCE)
+    app_logger.log_info("ask_ai", text)
+    return _row_view(_get(tid))
 
 
 def recover_interrupted():

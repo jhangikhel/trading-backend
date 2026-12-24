@@ -28,8 +28,9 @@ old behaviour: one exit at T1 or the stop.
 
 By hand (Open trades page): close_manual closes the whole position,
 close_part closes a part of it (not a target hit: the targets left shrink by
-the same share, live target and stop orders are resized) and move_stop sets
-a new stop (or the entry: breakeven).
+the same share, live target and stop orders are resized), move_stop sets
+a new stop (or the entry: breakeven) and move_targets sets new prices for the
+targets not hit yet (live: their limit orders are replaced, same sizes).
 """
 import json
 import threading
@@ -694,3 +695,143 @@ def move_stop(symbol, new_stop, price, broker=None):
         return _event(symbol, "STOP", "MANUAL", f"{'' if paper else 'LIVE: '}stop moved by hand {old:g} -> {what}",
                       None, old_stop=old, new_stop=new_stop, mode="paper" if paper else "live",
                       strategy=pos.get("strategy"))
+
+
+def _cancel_one(broker, product_id, order):
+    """Takes one resting target order off. Returns None, or why it is still on Delta."""
+    if not (isinstance(order, dict) and "id" in order):
+        return None
+    try:
+        broker.cancel_order(product_id, order["id"])
+        return None
+    except DeltaBrokerError as e:
+        try:
+            state = broker.get_order(order["id"]) or {}
+        except DeltaBrokerError:
+            state = {}
+        return None if state.get("state") == "cancelled" else str(e)
+
+
+def move_targets(symbol, targets, price, broker=None):
+    """Sets new prices for the targets of an open futures position by hand (Open trades: Edit targets). targets:
+    {1: price, 2: price, 3: price} - only the ones to change; a target already hit can't change and none can be
+    removed. A position with one target (no T2 / T3) has only T1. Each new target must be past the price now (`price`,
+    the mark) and the entry in the trade's direction (the stop moves to the entry after T1), and the targets must stay
+    in order (a long's T1 < T2 < T3). Paper: used from the next check. Live (three-target positions): each changed
+    target's reduce-only limit order is taken off and placed again at the new price, same size; one that can't be
+    moved keeps its old price, and one that can't be placed again is put back at its old price (reported in the
+    event). Returns the event, None if there was no position. Raises ManualError (nothing changed)."""
+    with _lock:
+        pos = rm.get_open_position(symbol)
+        if pos is None:
+            return None
+        side, buy = pos["side"], pos["side"] == "buy"
+        paper = _paper(pos)
+        hit = int(pos.get("targets_hit") or 0)
+        n = 3 if is_multi_target(pos) else 1
+        old = [None if x is None else float(x) for x in targets_of(pos)][:n]
+        if not targets:
+            raise ManualError("Send the target(s) to change.")
+        want = {}
+        for k, v in targets.items():
+            try:
+                k = int(k)
+            except (TypeError, ValueError):
+                raise ManualError(f"Unknown target {k!r}: use 1, 2 or 3.")
+            if k not in range(1, 4):
+                raise ManualError(f"Unknown target T{k}: use 1, 2 or 3.")
+            if k > n:
+                raise ManualError(f"{symbol} has one target (T1) only.")
+            if k <= hit:
+                raise ManualError(f"T{k} was already hit - it can't change.")
+            if v is None:
+                raise ManualError("A target can't be removed: set a new price, or close the trade by hand.")
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                raise ManualError(f"T{k} must be a price (got {v!r}).")
+            if v <= 0:
+                raise ManualError(f"T{k} must be a positive price.")
+            want[k - 1] = v
+        ids = None
+        if not paper:
+            ids = _ids(pos)
+            if not ids.get("multi_target"):
+                raise ManualError(f"{symbol} is an older live position - its targets can't be changed here.")
+            broker = _live_broker(broker)
+            want = {k: _tick(broker, symbol, v) for k, v in want.items()}
+        new = list(old)
+        for k, v in want.items():
+            new[k] = v
+        changed = [k for k in sorted(want) if old[k] is None or abs(new[k] - old[k]) > abs(old[k]) * 1e-12]
+        if not changed:
+            raise ManualError("The targets are already " + ", ".join(f"T{k + 1} {old[k]:.10g}" for k in sorted(want)) + ".")
+        entry = float(pos["entry_price"])
+        word = "above" if buy else "below"
+        for k in changed:
+            if price is not None and (new[k] <= price if buy else new[k] >= price):
+                raise ManualError(f"T{k + 1} of a {'long' if buy else 'short'} must be {word} the price now "
+                                  f"({price:.10g}), or it would be hit at once.")
+            if new[k] <= entry if buy else new[k] >= entry:
+                raise ManualError(f"T{k + 1} of a {'long' if buy else 'short'} must be {word} the entry ({entry:.10g}): "
+                                  f"the stop moves to the entry after T1.")
+        levels = [(k, x) for k, x in enumerate(new) if x is not None]
+        for (a, x), (b, y) in zip(levels, levels[1:]):
+            if (y <= x) if buy else (y >= x):
+                raise ManualError(f"The targets must stay in order ({'T1 < T2 < T3' if buy else 'T1 > T2 > T3'} for a "
+                                  f"{'long' if buy else 'short'}): T{b + 1} {y:.10g} vs T{a + 1} {x:.10g}.")
+        failed = []
+        if not paper:
+            product_id = ids.get("product_id") or broker.get_product(symbol)["id"]
+            _check_orders(broker, ids, hit)
+            opposite = _closing_side(side)
+            rows = list(ids.get("targets") or [])
+            while len(rows) < n:
+                rows.append({"price": None, "size": 0, "order": None})
+            for k in list(changed):
+                t = dict(rows[k] or {})
+                lots = int(t.get("size") or 0)
+                if not lots:                          # nothing rests for it (0 contracts): the price only
+                    rows[k] = {**t, "price": new[k], "size": 0, "order": None}
+                    continue
+                why = _cancel_one(broker, product_id, t.get("order"))
+                if why:
+                    failed.append(f"T{k + 1} kept at {old[k]:.10g} (its order could not be taken off: {why})")
+                    new[k] = old[k]
+                    changed.remove(k)
+                    continue
+                placed = None
+                for px in (new[k], old[k]):
+                    try:
+                        placed = (px, broker.place_order(product_id=product_id, size=lots, side=opposite,
+                                                         order_type="limit_order", limit_price=px, reduce_only=True))
+                        break
+                    except DeltaBrokerError as e:
+                        if px == new[k]:
+                            failed.append(f"T{k + 1} could not be placed at {new[k]:.10g} ({e})")
+                        else:
+                            failed[-1] += f" or put back at {old[k]:.10g} ({e}): no order rests for it"
+                if placed is None:
+                    rows[k] = {"price": old[k], "size": lots, "order": {"error": failed[-1]}}
+                    new[k] = old[k]
+                    changed.remove(k)
+                    continue
+                rows[k] = {"price": placed[0], "size": lots, "order": placed[1]}
+                if placed[0] != new[k]:
+                    failed[-1] += f": put back at {old[k]:.10g}"
+                    new[k] = old[k]
+                    changed.remove(k)
+            ids["targets"] = rows
+        cols = {"take_profit": new[0]}
+        if n == 3:
+            cols.update(take_profit_2=new[1], take_profit_3=new[2])
+        if paper:
+            rm.update_position(symbol, **cols)
+        else:
+            rm.update_position(symbol, order_ids=ids, **cols)
+        moved = ", ".join(f"T{k + 1} {old[k]:.10g} -> {new[k]:.10g}" for k in changed) or "no target moved"
+        text = (f"{'' if paper else 'LIVE: '}targets moved by hand: {moved}"
+                + (f"; {'; '.join(failed)}" if failed else ""))
+        ev = _event(symbol, "TARGETS", "MANUAL", text, None, old_targets=old, new_targets=new, failed=failed,
+                    mode="paper" if paper else "live", strategy=pos.get("strategy"))
+        return {**ev, "failed": failed, "targets": new}

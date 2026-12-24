@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS ai_trades (
 	max_loss_usd FLOAT(53), 
 	sl_above FLOAT(53), 
 	sl_below FLOAT(53), 
+	tp_above FLOAT(53), 
+	tp_below FLOAT(53), 
 	spot FLOAT(53), 
 	fees_usd FLOAT(53), 
 	pnl_usd FLOAT(53), 
