@@ -491,7 +491,8 @@ def summary(user_id, section, days):
         worst_plan = "no" if "no" in plans else "partly" if "partly" in plans else "yes" if plans else None
         rating = _avg([e.discipline for e in es])
         ai_scores = [(e.ai or {}).get("score") for e in es if e.ai]
-        day_rows.append({"day": d, "pnl": pnl, "trades": len(real), "wins": sum((t["pnl"] or 0) > 0 for t in closed),
+        day_rows.append({"day": d, "pnl": pnl, "trades": len(real), "open": len(real) - len(closed),
+                         "wins": sum((t["pnl"] or 0) > 0 for t in closed),
                          "losses": sum((t["pnl"] or 0) < 0 for t in closed),
                          "by_hand": sum(t["how"] == "hand" for t in closed), "journaled": bool(es),
                          "sections": sorted({e.section for e in es}), "followed_plan": worst_plan, "discipline": rating,
@@ -540,7 +541,8 @@ def summary(user_id, section, days):
                             .order_by(R.c.created_at.desc()).limit(10)).all()
     return {
         "section": section, "title": SECTIONS[section], "days": days, "first_day": first, "last_day": last,
-        "totals": {"pnl": total, "trades": len(closed_all), "wins": wins, "losses": sum((t["pnl"] or 0) < 0 for t in closed_all),
+        "totals": {"pnl": total, "trades": len(closed_all), "open": sum(r["open"] for r in day_rows),
+                   "wins": wins, "losses": sum((t["pnl"] or 0) < 0 for t in closed_all),
                    "win_rate": round(100 * wins / len(closed_all), 1) if closed_all else None,
                    "days_traded": sum(1 for r in day_rows if r["trades"]), "days_journaled": sum(r["journaled"] for r in day_rows),
                    "trade_notes": len(notes), "discipline": _avg([r["discipline"] for r in day_rows]),
@@ -656,6 +658,20 @@ def _entry_brief(e):
     return {k: v for k, v in d.items() if v not in (None, [], "")}
 
 
+def _totals_brief(tot):
+    """The period totals for the AI: closed and open trades named apart (totals "trades" counts closed trades only)."""
+    return {"closed_trades": tot["trades"], "open_trades": tot["open"],
+            **{k: v for k, v in tot.items() if k not in ("trades", "open")}}
+
+
+def _day_brief(r):
+    """A summary day row for the AI: closed and open trades named apart (the row's "trades" counts both).
+    Counts of 0, empty lists and False are left out."""
+    d = {"day": r["day"], "closed_trades": r["trades"] - r["open"], "open_trades": r["open"],
+         **{k: v for k, v in r.items() if k not in ("day", "trades", "open")}}
+    return {k: v for k, v in d.items() if v not in (None, [], False)}
+
+
 def _ai_answer(prompt, schema, provider, model):
     provider, key, model = tc._key_and_model(provider, model)
     text, used = tc.ask(provider, key, model, COACH_SYSTEM, prompt, schema)
@@ -728,8 +744,9 @@ def review(user_id, section, days, provider=None, model=None):
     data = {
         "section": SECTION_TEXT[section],
         "period": f"{first} to {last} (IST, {days} days)",
-        "totals": s["totals"],
-        "days (newest first)": [{k: v for k, v in r.items() if v not in (None, [], False)} for r in s["day_rows"]][:120],
+        "totals (pnl, wins, losses and win_rate: closed trades only)": _totals_brief(s["totals"]),
+        "days (newest first; pnl, wins, losses and by_hand: closed trades only; a count left out is 0)":
+            [_day_brief(r) for r in s["day_rows"]][:120],
         "mistake_tags (days tagged, trades tagged, P&L of those days / trades)": s["mistakes"],
         "emotions vs P&L": s["emotions"],
         "followed the plan vs P&L": s["plan"],
@@ -743,7 +760,8 @@ def review(user_id, section, days, provider=None, model=None):
     }
     data = {k: v for k, v in data.items() if v is not None}
     prompt = (f"Trading journal and results for a period.\n\n{json.dumps(data, default=str, ensure_ascii=False)}\n\n"
-              "Review this period. Find the mistakes that keep coming back (in tags, notes, hand closes, settings "
+              "Review this period. Open trades are still running and have no P&L yet. "
+              "Find the mistakes that keep coming back (in tags, notes, hand closes, settings "
               "changes, emotions or ratings), how often each happened and what it cost in USD where the numbers "
               "show it, the pattern behind it (when, after what, in which mood) and the fix. 'score' is 0-10 for "
               "the trader's discipline and process over the period. Give improvements in priority order, each with "
