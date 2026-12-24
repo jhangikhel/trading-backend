@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 import app_logger
 import combo_bt
+import daily_premium_bt as dpbt
 import daily_premium_api as dpapi
 import gold_condor_paper as gcp
 import iron_condor_api as icapi
@@ -70,7 +71,7 @@ def _run_job(job_id, from_date, to_date, parts, capital):
             j["total"] = sum(p["total"] for p in j["parts"].values())
             j["running"] = key
     try:
-        rep = combo_bt.run_backtest(from_date, to_date, parts, capital, progress)
+        rep = combo_bt.run_backtest(from_date, to_date, parts, capital, progress, upto_now=True)
         with _jobs_lock:
             _jobs[job_id].update(status="done", report=rep, running=None)
     except Exception as e:
@@ -84,7 +85,7 @@ def _run_job(job_id, from_date, to_date, parts, capital):
 def start_backtest(body: ComboIn):
     if body.to_date < body.from_date:
         raise HTTPException(400, "to_date must not be before from_date.")
-    if body.to_date > datetime.now(timezone.utc).date():
+    if body.to_date > dpbt.latest_to_date():        # today (IST) runs up to now
         raise HTTPException(400, "to_date cannot be in the future.")
     if (body.to_date - body.from_date).days > MAX_BACKTEST_DAYS:
         raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")

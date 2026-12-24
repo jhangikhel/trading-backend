@@ -382,7 +382,8 @@ def _run_job(job_id, body, settings, capital):
         with _jobs_lock:
             _jobs[job_id].update(done=done, total=total)
     try:
-        rep = bt.run_backtest(body.from_date.isoformat(), body.to_date.isoformat(), settings, capital, progress)
+        rep = bt.run_backtest(body.from_date.isoformat(), body.to_date.isoformat(), settings, capital, progress,
+                              upto_now=True)
         with _jobs_lock:
             _jobs[job_id].update(status="done", report=rep)
     except Exception as e:
@@ -412,7 +413,7 @@ def backtest_settings(body, s=None):
 def start_backtest(body: BacktestIn):
     if body.to_date < body.from_date:
         raise HTTPException(400, "to_date must not be before from_date.")
-    if body.to_date > datetime.now(timezone.utc).date():
+    if body.to_date > bt.latest_to_date():        # today (IST) runs up to now
         raise HTTPException(400, "to_date cannot be in the future.")
     if (body.to_date - body.from_date).days > MAX_BACKTEST_DAYS:
         raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")

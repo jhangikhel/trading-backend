@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_
 
 import app_logger
+import daily_premium_bt as dpbt
 import delta_margin
 import iron_condor_bt as icbt
 import iron_condor_paper as ic
@@ -215,7 +216,7 @@ def build_router(sec, prefix, tag, history_from, coin_example):
                 jobs[job_id].update(done=done, total=total)
         try:
             rep = icbt.run_backtest(body.from_date.isoformat(), body.to_date.isoformat(), settings, capital, progress,
-                                    section=sec)
+                                    section=sec, upto_now=True)
             with jobs_lock:
                 jobs[job_id].update(status="done", report=rep)
         except Exception as e:
@@ -227,7 +228,7 @@ def build_router(sec, prefix, tag, history_from, coin_example):
     def start_backtest(body: BacktestIn):
         if body.to_date < body.from_date:
             raise HTTPException(400, "to_date must not be before from_date.")
-        if body.to_date > datetime.now(timezone.utc).date():
+        if body.to_date > dpbt.latest_to_date():        # today (IST) runs up to now
             raise HTTPException(400, "to_date cannot be in the future.")
         if (body.to_date - body.from_date).days > MAX_BACKTEST_DAYS:
             raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")

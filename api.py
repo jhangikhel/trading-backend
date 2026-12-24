@@ -68,6 +68,8 @@ import journal_api
 import menu_api
 import paper_reset
 import pa_levels_api
+import upcoming_api
+import ask_ai_api
 from trading_api import router as trading_router
 
 app = FastAPI(
@@ -311,6 +313,8 @@ app.include_router(tables_api.router)  # paged grids: before the routers whose p
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
 app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Charts page text)
 app.include_router(pa_levels_api.router)  # /trading/pa-levels (top bar: Price Action levels on 4H / 1H / 15m)
+app.include_router(upcoming_api.router)  # /trading/upcoming-trades (Open trades: next entries of DP, condors, Gold)
+app.include_router(ask_ai_api.router)  # /ask-ai (Ask AI page: the AI's read of BTC / ETH / Gold options, nearest expiry)
 app.include_router(trading_router)
 
 

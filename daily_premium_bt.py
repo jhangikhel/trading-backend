@@ -111,6 +111,29 @@ def expiry_hour(u):
 VOL_DAYS = 3
 BAR = 300
 PAUSE_LOOKBACK_DAYS = 40   # days of simulated trades behind the losing-streak pause (live and the backtest's warm-up)
+DATA_LAG = 60        # a backtest up to now reads a 5-minute candle only this long after it closed (Delta fills it in)
+SETTLE_WAIT = 3600   # a day's options count as settled this long after their expiry (as the old cut-off: expiry + 1 h)
+
+
+def data_end(now=None):
+    """The time a backtest up to now reads prices to: the last 5-minute boundary at least DATA_LAG seconds ago.
+    Every candle that closed by then is complete."""
+    t = int(time.time() if now is None else now) - DATA_LAG
+    return t - t % BAR
+
+
+def latest_to_date():
+    """The latest To a backtest takes: today in IST (the pages pick their dates in IST; between 00:00 and 05:30 IST
+    that is tomorrow in UTC). A To of today (UTC) or later runs up to now (asof_for)."""
+    return (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).date()
+
+
+def asof_for(to_date):
+    """data_end() when a backtest to `to_date` ('YYYY-MM-DD') reaches today (UTC), else None. With it the backtest
+    runs up to now: it also takes today's entries made so far (and the evening's ones for tomorrow's expiry), lists
+    the trades still running as open (reason "OPEN", valued at the latest complete candle) and leaves them out of
+    the results until they settle. Without it only settled expiry days are tested (as live's pause measures them)."""
+    return data_end() if to_date >= datetime.now(timezone.utc).strftime("%Y-%m-%d") else None
 
 DEFAULTS = {
     "entry_hours_utc": [2, 4, 5, 6, 7],  # 07:30, 09:30, 10:30, 11:30, 12:30 IST; one trade per coin at a time
@@ -309,6 +332,11 @@ class Day:
         self.dirty = False
         self.t0 = int(day.timestamp())
         self.texp = self.t0 + expiry_hour(u) * 3600
+        # a day whose prices are not all out yet (a backtest up to now): read again each time, never cached
+        self.partial = time.time() < self.texp + BAR + DATA_LAG
+        sp = self.data.get("spot")
+        if not self.partial and sp and (self.texp - BAR) not in sp:
+            self.data = {"spot": None, "opts": {}}   # a copy saved before the day was over (older code): read again
 
     def spot(self, need_from=None):
         """Perp 5-minute closes from `need_from` (default: 3 days before 00:00 UTC) to expiry."""
@@ -342,7 +370,7 @@ class Day:
         return (k, self.option(typ, k, need_from=te)) if k is not None else (None, None)
 
     def save(self):
-        if self.dirty:
+        if self.dirty and not self.partial:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             tmp = self.path + ".tmp"
             with open(tmp, "wb") as f:
@@ -462,16 +490,23 @@ def _oi_day(u, day):
 
 
 def _oi_ensure(u, day, d, syms, t_from, t_to):
-    """Fetch the 5-minute open interest of the symbols the day's cache lacks (from t_from), then save it."""
+    """Fetch the 5-minute open interest of the symbols the day's cache lacks (from t_from to t_to), then save it.
+    "__to" holds when each symbol was read up to: a day still trading (a backtest up to now) is read again once
+    that is more than a candle old, so every complete candle a check reads is there (one read before "__to"
+    existed was of a settled day: complete)."""
     frm = d.setdefault("__from", {})
+    to = d.setdefault("__to", {})
     t0 = int(day.timestamp())
+    now = int(time.time())
+    need_to = min(t_to, now) - BAR
     new = 0
     for sym in syms:
-        if sym in d and frm.get(sym, t0) <= t_from:
+        if sym in d and frm.get(sym, t0) <= t_from and to.get(sym, t_to) >= need_to:
             continue
         rows = _history("OI:" + sym, "5m", min(t_from, t0), t_to)
         d[sym] = {int(x["time"]): float(x["close"]) for x in rows if x.get("close") is not None} or None
         frm[sym] = min(t_from, t0)
+        to[sym] = min(t_to, now)
         new += 1
     if new:
         path = os.path.join(OI_CACHE, u, day.strftime("%Y-%m-%d") + ".pkl")
@@ -582,24 +617,31 @@ def settlement(u, day, k, sp, texp):
     return S, src
 
 
-def simulate_day(u, day, s):
+def simulate_day(u, day, s, asof=None):
     """Returns a trade dict (per 1 coin of the underlying) or a skip dict.
     `day` is the option's expiry day; an entry hour after that coin's expiry
-    hour means the evening before."""
+    hour means the evening before. asof (a backtest up to now, data_end()): prices are read only up to it - an
+    entry after it is {"future": True}, and a trade with no exit by it whose options have not settled yet
+    (asof < expiry + SETTLE_WAIT) is returned open: reason "OPEN", its P&L at the latest complete candle's
+    buy-back cost (fees included), exit_time its expiry (it holds the coin until then), mark_time that candle's
+    close. Without asof the day must have settled (the old behaviour)."""
+    te = int(day.timestamp()) + int(s["entry_hour_utc"]) * 3600
+    if int(s["entry_hour_utc"]) >= expiry_hour(u):
+        te -= 86400
+    if asof is not None and te > asof:
+        return {"future": True}          # not entered yet: its entry candle has not closed
     d = Day(u, day)
     try:
-        te = d.t0 + int(s["entry_hour_utc"]) * 3600
-        if int(s["entry_hour_utc"]) >= expiry_hour(u):
-            te -= 86400
         look = max(VOL_DAYS * 24, int(s.get("trend_hours", 24)))
         sp = d.spot(need_from=te - look * 3600)
         texp = d.texp
         if te >= texp:
             return {"skip": "entry hour is at/after expiry"}
+        settled = asof is None or asof >= texp + SETTLE_WAIT
         te0 = te          # the entry time (live opens the trade at it)
         te = te - BAR     # prices at the entry time: a 5-minute bar's close is keyed by the bar's START,
                           # so the price at te0 is the close of the bar that starts 5 minutes before it
-        if te not in sp or (texp - BAR) not in sp:
+        if te not in sp or (settled and (texp - BAR) not in sp):
             return {"skip": "no perp price"}
         spot = sp[te]
         sigma = realized_sigma([sp[t] for t in sorted(sp) if te0 - VOL_DAYS * 86400 <= t < te0])
@@ -704,22 +746,30 @@ def simulate_day(u, day, s):
         dsl_x = float(s.get("default_sl_atr") or 0)
         dsl = DefaultStop(u, day, d, legs[0], credit, te, texp, em, dsl_x) if dsl_x > 0 and len(legs) == 1 else None
         stop, stop_fill = None, None
-        # every 5-minute candle that closes before expiry: the one closing at expiry is seen live only once the
-        # options have expired (the trade then settles), so it is not checked here either
-        for t in range(te + BAR, texp - BAR, BAR):
+
+        def close_at(t):
+            """(buy-back cost, its fees, its half spreads) of the legs at the close of the candle starting at t,
+            None without every leg's price."""
             cost = cfees = cspread = 0.0
-            missing = False
             for typ, ks, kl, a, b in legs:
                 if t not in a or t not in b:
-                    missing = True
-                    break
+                    return None
                 ps, pl = a[t], b[t]
                 xs, xl = ps + half_spread(u, ps), max(pl - half_spread(u, pl), 0.0)   # buy back at the offer, sell at the bid
                 cost += xs - xl
                 cfees += fee(sp.get(t, spot), xs, u) + fee(sp.get(t, spot), xl, u)  # Delta's fee on the fill, at the price then
                 cspread += half_spread(u, ps) + min(half_spread(u, pl), pl)
-            if missing:
+            return cost, cfees, cspread
+
+        # every 5-minute candle that closes before expiry: the one closing at expiry is seen live only once the
+        # options have expired (the trade then settles), so it is not checked here either; up to now: every
+        # candle closed by asof
+        end = texp - BAR if asof is None else min(texp - BAR, asof - BAR + 1)
+        for t in range(te + BAR, end, BAR):
+            c = close_at(t)
+            if c is None:
                 continue
+            cost, cfees, cspread = c
             path.append((t + BAR, cost + cfees))
             hit = dsl.hit(t) if dsl is not None else None
             if hit:     # the default stop-loss: checked before the take-profit, its level is reached within the bar
@@ -753,8 +803,17 @@ def simulate_day(u, day, s):
                 exit_fees, spread_out = cfees, cspread
                 exit_t = t
                 break
-        # Delta's own settlement, as the paper trade settles (options_trading.settle_expired)
-        settle, settle_src = settlement(u, day, legs[0][1], sp, texp)
+        mark_time = None
+        if exit_cost is None and not settled:      # still running: valued at the latest candle with every price
+            exit_t = path[-1][0] - BAR if path else te
+            cost, cfees, cspread = close_at(exit_t)
+            exit_cost, reason, xt = cost + cfees, "OPEN", texp
+            exit_fees, spread_out, mark_time = cfees, cspread, _iso(exit_t + BAR)
+        if settled:
+            # Delta's own settlement, as the paper trade settles (options_trading.settle_expired)
+            settle, settle_src = settlement(u, day, legs[0][1], sp, texp)
+        else:                                      # not out yet (the trade closed before expiry, or is open)
+            settle = settle_src = None
         if exit_cost is None:
             exit_cost = sum(max(0.0, min(abs(kl - ks), (settle - ks) if typ == "C" else (ks - settle)))
                             for typ, ks, kl, a, b in legs)
@@ -785,7 +844,8 @@ def simulate_day(u, day, s):
                 "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees,
                 "exit_fees": exit_fees, "spread_cost": spread_in + spread_out, "fills": fills, "exit_cost": exit_cost, "width": width,
                 "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason,
-                "atm_iv": annual_iv(em_mkt, spot, (texp - te0) / 3600), "path": path, "default_stop": stop}
+                "atm_iv": annual_iv(em_mkt, spot, (texp - te0) / 3600), "path": path, "default_stop": stop} \
+            | ({"mark_time": mark_time} if mark_time else {})
     finally:
         d.save()
 
@@ -806,28 +866,44 @@ def liq_close_at():
 
 
 # ---------------------------------------------------------------- backtest
-def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None):
+def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progress=None, upto_now=False):
     """from/to: 'YYYY-MM-DD' (UTC days, inclusive). Returns the report dict.
-    start_capital = the strategy's capital (already the account share)."""
-    trades, skips, s, unders, to_day = select_trades(from_date, to_date, settings, progress)
-    return _report(trades, skips, s, unders, start_capital, from_date, to_day)
+    start_capital = the strategy's capital (already the account share). upto_now: a to_date of today runs up to
+    now (asof_for: today's trades so far, the running ones listed open and not counted); else (live's pause) only
+    settled days."""
+    asof = asof_for(to_date) if upto_now else None
+    trades, skips, s, unders, to_day = select_trades(from_date, to_date, settings, progress, asof=asof)
+    return _report(trades, skips, s, unders, start_capital, from_date, to_day, asof=asof)
 
 
-def select_trades(from_date, to_date, settings=None, progress=None):
+def backtest_days(d0, to_date, expiry_hours, asof=None):
+    """(last day, [expiry days]) a backtest from d0 (datetime, 00:00 UTC) to to_date ('YYYY-MM-DD') tests. Without
+    asof the expiry days that have settled (expiry_hours: the coins' expiry hours, UTC); with it (a backtest up to
+    now) every day up to tomorrow's expiry, whose evening entries (13-17 UTC, Iron condor 16:05) may already be
+    open - the entries after asof are dropped as they are simulated."""
+    d1 = datetime.strptime(to_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    if asof is not None:
+        d1 = today + timedelta(days=1)
+    else:
+        last_full = today
+        if datetime.now(timezone.utc).hour < max(expiry_hours) + 1:
+            last_full -= timedelta(days=1)   # today's expiry has not settled yet
+        d1 = min(d1, last_full)
+    return d1, [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
+
+
+def select_trades(from_date, to_date, settings=None, progress=None, asof=None):
     """The trades the rules take, in per-coin units, before sizing (no capital needed): every filter here
     works in R. Returns (trades, skips, settings, underlyings, last day 'YYYY-MM-DD'). Shared with the
-    combined backtest (combo_bt), which sizes them from one pot."""
+    combined backtest (combo_bt), which sizes them from one pot. asof (asof_for): up to now - the entries
+    made by then, the trades still running open (simulate_day), and to_date as the last day."""
     s = {**DEFAULTS, **(settings or {})}
     if s.get("liq_close_at") is None:
         s["liq_close_at"] = liq_close_at()   # the paper liquidation estimate, from the risk settings
     unders = [u for u in s["underlyings"] if u in UNDERLYINGS] or list(UNDERLYINGS)
     d0 = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    d1 = datetime.strptime(to_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    last_full = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    if datetime.now(timezone.utc).hour < max(expiry_hour(x) for x in unders) + 1:
-        last_full -= timedelta(days=1)   # today's expiry has not settled yet
-    d1 = min(d1, last_full)
-    days = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)] if d1 >= d0 else []
+    d1, days = backtest_days(d0, to_date, [expiry_hour(x) for x in unders], asof)
     # the losing-streak pause also measures the trades of the PAUSE_LOOKBACK_DAYS before the first day, as live
     # (daily_premium._compute_pause) does: they go through the same filters up to the pause, then are left out
     warm = [d0 - timedelta(days=i) for i in range(PAUSE_LOOKBACK_DAYS, 0, -1)] \
@@ -841,7 +917,7 @@ def select_trades(from_date, to_date, settings=None, progress=None):
         nonlocal done
         u, d, h = job
         try:
-            r = simulate_day(u, d, {**s, "entry_hour_utc": h})
+            r = simulate_day(u, d, {**s, "entry_hour_utc": h}, asof)
             r["entry_hour"] = h
         except Exception as e:
             r = {"skip": f"data error: {e}"}
@@ -860,6 +936,8 @@ def select_trades(from_date, to_date, settings=None, progress=None):
         for u in unders:
             for h in hours:
                 r = results[(u, d, h)]
+                if r.get("future"):    # up to now: not entered yet
+                    continue
                 if "skip" in r:
                     skips.append({"day": d.strftime("%Y-%m-%d"), "underlying": u, "entry_hour": h, "reason": r["skip"]})
                 else:
@@ -875,7 +953,7 @@ def select_trades(from_date, to_date, settings=None, progress=None):
         trades = [t for t in trades if t["day"] >= from_date]
         skips = [x for x in skips if x["day"] >= from_date]
     trades = skip_weekdays(trades, s.get("skip_weekdays"), skips)
-    return trades, skips, s, unders, d1.strftime("%Y-%m-%d")
+    return trades, skips, s, unders, to_date if asof is not None else d1.strftime("%Y-%m-%d")
 
 
 def annual_iv(em_mkt, spot, hours):
@@ -1074,18 +1152,38 @@ def daily_loss_limit(trades, limit_pct, risk_pct, skips=None):
     return out
 
 
-def _report(trades, skips, s, unders, start_capital, from_date, to_date):
+def is_open(t):
+    """A trade still running at the end of a backtest up to now (simulate_day's reason "OPEN"; a $ stop or the
+    daily stop that closed it while sizing gave it another reason)."""
+    return t.get("reason") == "OPEN"
+
+
+def open_row(t, cv, lots, per_lot_loss, equity_before):
+    """A sized open trade as the report lists it: its P&L at the latest price, no balance (not counted yet)."""
+    return {**sized_row(t, cv, lots, per_lot_loss, equity_before, None), "win": None}
+
+
+def open_summary(summary, open_rows, asof):
+    """Adds a backtest up to now's open trades and data time to its summary."""
+    summary.update(open_trades=len(open_rows), open_pnl=round(sum(r["pnl_usd"] for r in open_rows), 2),
+                   data_to=_iso(asof))
+
+
+def _report(trades, skips, s, unders, start_capital, from_date, to_date, asof=None):
     """Sizes every condor (lots: max loss <= risk% of current capital),
     compounds, and summarizes. s["size_from_start"]: sized from the start capital
     instead (iron condor: the paper trade sizes from the account's strategy capital,
     not from its own results); s["skip_zero_lots"]: a trade too small for one
-    contract is a skipped day, not a 0-lot trade (as the iron condor paper trade)."""
+    contract is a skipped day, not a 0-lot trade (as the iron condor paper trade).
+    Open trades (a backtest up to now, is_open) are sized as the others but listed apart in "open_trades", with
+    no effect on the balance, the curve, the months or the summary's figures (summary: open_trades, open_pnl,
+    data_to = the time prices were read to)."""
     equity = float(start_capital)
     peak, max_dd = equity, 0.0
     trades = drop_calm(trades, s, skips)
     curve = [{"time": from_date + "T00:00:00+00:00", "equity": round(equity, 2)}]
     month = {}
-    out = []
+    out, open_rows = [], []
     # both underlyings trade at the same time: size each from the same capital
     by_day = {}
     for t in trades:
@@ -1094,6 +1192,13 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         start_eq, day_pnl = equity, 0.0
         base = float(start_capital) if s.get("size_from_start") else start_eq
         sized, day_trades = size_day(by_day[day], s, start_eq, base, skips)
+        if any(is_open(x[0]) for x in sized):
+            open_rows += [open_row(t, cv, lots, pll, start_eq) for t, cv, lots, pll in sized if is_open(t)]
+            # day_trades lines up with sized (size_day)
+            day_trades = [c for c, x in zip(day_trades, sized) if not is_open(x[0])]
+            sized = [x for x in sized if not is_open(x[0])]
+        if not sized and all(is_open(t) for t in by_day[day]):
+            continue                       # only open trades: nothing settled on this day yet
         for t, cv, lots, per_lot_loss in sized:
             pnl = t["pnl"] * cv * lots
             day_pnl += pnl
@@ -1109,8 +1214,11 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date):
         m["end"] = equity
     months = month_rows(month, out)
     summary = summarize(out, months, len(skips), start_capital, equity, max_dd, from_date, to_date)
+    if asof is not None:
+        open_summary(summary, open_rows, asof)
     return {"summary": summary, "settings": s, "by_underlying": by_underlying(out, unders), "months": months,
-            "equity_curve": curve, "trades": [_round(t) for t in out], "skipped": skips}
+            "equity_curve": curve, "trades": [_round(t) for t in out], "skipped": skips,
+            "open_trades": [_round(t) for t in open_rows]}
 
 
 def drop_calm(trades, s, skips):

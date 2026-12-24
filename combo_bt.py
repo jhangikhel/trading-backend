@@ -27,6 +27,10 @@ day before and settles 16:00 UTC. So everything that settles on a day was opened
 results were known - the start-of-day balance Daily premium sizes from is already final.
 
 With one strategy at 100 % the result is that strategy's own backtest.
+
+Up to now (upto_now and a to_date of today): every strategy takes today's entries made so far; the trades
+still running are sized as the others but listed apart ("open_trades", strategy set) and left out of the
+pot, the curve, the months and every figure until they settle (daily_premium_bt._report does the same).
 """
 import numpy as np
 
@@ -41,13 +45,15 @@ CONDOR_STRUCTURE = {"ic": "ic", "fly": "fly"}   # parts on the Iron condor secti
 GOLD_FROM = "2026-07-24"      # Delta's Gold options began 24 Jul 2026
 
 
-def _select(key, from_date, to_date, settings, progress):
-    """(trades, skips, settings to show, settings to size with, coins, last day) of one strategy."""
+def _select(key, from_date, to_date, settings, progress, asof=None):
+    """(trades, skips, settings to show, settings to size with, coins, last day) of one strategy. asof: up to
+    now (daily_premium_bt.asof_for)."""
     if key == "dp":
-        trades, skips, s, unders, to_day = bt.select_trades(from_date, to_date, settings, progress)
+        trades, skips, s, unders, to_day = bt.select_trades(from_date, to_date, settings, progress, asof=asof)
         return trades, skips, s, s, unders, to_day
     sec = gcp.SECTION if key == "gc" else icp.SECTION
-    trades, skips, s, coins, to_day = icbt.select_trades(from_date, to_date, settings, progress, section=sec)
+    trades, skips, s, coins, to_day = icbt.select_trades(from_date, to_date, settings, progress, section=sec,
+                                                         asof=asof)
     return trades, skips, s, icbt.sizing_settings(s, coins), coins, to_day
 
 
@@ -56,12 +62,13 @@ def strategy_from(key, from_date):
     return max(from_date, GOLD_FROM) if key == "gc" else from_date
 
 
-def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None):
+def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None, upto_now=False):
     """from/to: 'YYYY-MM-DD' (inclusive). parts: {key: {"settings": {...}, "share_pct": 1-100}} for the
     strategies to run (keys ic / fly / dp / gc; settings as each strategy's own backtest takes them, with lots_cap).
     progress(key, done, total). Returns the report (daily_premium_bt._report format plus the per-strategy
     parts: strategies, together, months[].by (trades, wins, pnl after fees, fees), equity_curve[].cum / .day_pnl,
-    trades[].strategy)."""
+    trades[].strategy). upto_now: a to_date of today runs up to now (see the module's notes)."""
+    asof = bt.asof_for(to_date) if upto_now else None
     keys = [k for k in ORDER if k in parts]
     sel, notes = {}, []
     for k in keys:
@@ -70,7 +77,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
             notes.append(f"{TITLES[k]}: no option history in this period (it starts on {GOLD_FROM}).")
             continue
         cb = (lambda done, total, k=k: progress(k, done, total)) if progress else None
-        trades, skips, shown, sizing, coins, to_day = _select(k, f, to_date, parts[k].get("settings") or {}, cb)
+        trades, skips, shown, sizing, coins, to_day = _select(k, f, to_date, parts[k].get("settings") or {}, cb, asof)
         trades = bt.drop_calm(trades, sizing, skips)
         sel[k] = {"trades": trades, "skips": skips, "shown": shown, "sizing": sizing, "coins": coins,
                   "from": f, "to": to_day, "share": float(parts[k].get("share_pct") or 100) / 100}
@@ -87,7 +94,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
     for k, p in sel.items():
         for t in p["trades"]:
             by_day.setdefault(t["day"], {}).setdefault(k, []).append(t)
-    out, month, days = [], {}, []
+    out, month, days, open_rows = [], {}, [], []
     for day in sorted(by_day):
         start_eq = equity
         rows, day_k, fees_k, counted = [], {}, {}, {}
@@ -100,6 +107,15 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
             sized, counted[k] = bt.size_day(by_day[day][k], p["sizing"], day_eq, base, p["skips"])
             if not sized:                                 # all too small for one contract
                 continue
+            if any(bt.is_open(x[0]) for x in sized):      # still running (up to now): listed apart, not counted
+                for t, cv, lots, per_lot_loss in sized:
+                    if bt.is_open(t):
+                        open_rows.append({**bt.open_row(t, cv, lots, per_lot_loss, start_eq),
+                                          "strategy": k, "sized_from": base})
+                counted[k] = [c for c, x in zip(counted[k], sized) if not bt.is_open(x[0])]   # lined up (size_day)
+                sized = [x for x in sized if not bt.is_open(x[0])]
+                if not sized:
+                    continue
             pnl_k = fee_k = 0.0
             for t, cv, lots, per_lot_loss in sized:
                 row = bt.sized_row(t, cv, lots, per_lot_loss, start_eq, 0.0)
@@ -108,6 +124,8 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
                 fee_k += row.get("fees_usd", 0)
                 rows.append(row)
             day_k[k], fees_k[k] = pnl_k, fee_k
+        if not rows and all(bt.is_open(t) for tk in by_day[day].values() for t in tk):
+            continue                                      # only open trades: nothing settled on this day yet
         rows.sort(key=lambda r: (r.get("exit_time") or day, ORDER.index(r["strategy"])))
         bal = start_eq
         for row in rows:
@@ -150,14 +168,22 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
     summary["stop_loss_exits"] = sum(1 for t in out if t["reason"] in ("STOP_LOSS", "DEFAULT_STOP"))
     summary.update(_day_stats(days))
     summary["profit_factor_usd"] = _profit_factor_usd(out)
+    if asof is not None:
+        bt.open_summary(summary, open_rows, asof)
     unders = sorted({u for p in sel.values() for u in p["coins"]})
+    strategies = {k: _strategy(k, p, out, days, start_capital) for k, p in sel.items()}
+    if asof is not None:
+        for k, v in strategies.items():
+            mine = [t for t in open_rows if t["strategy"] == k]
+            v.update(open_trades=len(mine), open_pnl=round(sum(t["pnl_usd"] for t in mine), 2))
     return {"summary": summary,
-            "strategies": {k: _strategy(k, p, out, days, start_capital) for k, p in sel.items()},
+            "strategies": strategies,
             "together": _together(days, list(sel)),
             "settings": {k: p["shown"] for k, p in sel.items()},
             "shares": {k: round(100 * p["share"], 2) for k, p in sel.items()},
             "notes": notes, "by_underlying": bt.by_underlying(out, unders), "months": months,
-            "equity_curve": curve, "trades": [bt._round(t) for t in out], "skipped": skips}
+            "equity_curve": curve, "trades": [bt._round(t) for t in out], "skipped": skips,
+            "open_trades": [bt._round(t) for t in sorted(open_rows, key=lambda r: (r["entry_time"], ORDER.index(r["strategy"])))]}
 
 
 def _day_stats(days):
