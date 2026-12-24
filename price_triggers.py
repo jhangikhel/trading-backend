@@ -305,8 +305,10 @@ def _claim(trigger_id):
 
 
 # ---------------- Execution ----------------
-def _execute(t, price):
-    """Opens the position for a fired trigger. Returns (status, result_text)."""
+def _execute(t, price, size=None):
+    """Opens the position for a fired trigger. Returns (status, result_text).
+    size: the position size in coin units chosen by hand (Ask AI's Take trade); None = sized from the risk
+    per trade (equity x risk % / stop distance)."""
     symbol, side = t["symbol"], t["side"]
     sl, tp = t["stop_loss"], t["take_profit"]
     tp2, tp3 = t.get("take_profit_2"), t.get("take_profit_3")
@@ -341,7 +343,11 @@ def _execute(t, price):
     targets_text = f"T1={tp:g} T2={tp2:g} T3={tp3:g}"
     sl_note = f" (targets moved out: T1 >= {MIN_T1_R:g}x the stop distance)" if targets_moved else ""
 
-    size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], price, sl)
+    if size is None:
+        size, risk_amount = rm.compute_position_size(equity, cfg["risk_per_trade_pct"], price, sl)
+    else:
+        size = float(size)
+        risk_amount = size * abs(price - sl)
     source = t.get("source") or SOURCE_TAG
     tags = {"source": source, "trigger_id": t["id"]}
 
@@ -406,16 +412,19 @@ def _execute(t, price):
 
 
 def trade_now(symbol, side, stop_loss, take_profit, note=None, created_by=None,
-              take_profit_2=None, take_profit_3=None, source=None):
+              take_profit_2=None, take_profit_3=None, source=None, size=None):
     """Market order NOW with the given stop and targets (the Zones chart's
     'Trade now'). Same gates, sizing and exchange orders as a fired trigger;
     kept as a trigger row (fired at once) so it shows in the trigger history.
+    size: coin units chosen by hand (None: sized from the risk per trade).
     Returns the finished row; its status is 'triggered' or 'failed'."""
     symbol = (symbol or "").upper()
     if symbol not in SYMBOLS:
         raise TriggerError(f"symbol must be one of {SYMBOLS}")
     if side not in SIDES:
         raise TriggerError("side must be 'buy' or 'sell'")
+    if size is not None and not (size > 0):
+        raise TriggerError("size must be a positive number")
     for name, v in (("stop_loss", stop_loss), ("take_profit", take_profit)):
         if v is None or v <= 0:
             raise TriggerError(f"{name} must be a positive number")
@@ -445,7 +454,7 @@ def trade_now(symbol, side, stop_loss, take_profit, note=None, created_by=None,
             )).inserted_primary_key[0]
         t = get_trigger(trigger_id)
         try:
-            status, text = _execute(t, price)
+            status, text = _execute(t, price, size=size)
         except Exception as e:
             status, text = "failed", f"Error while executing: {e}"
             app_logger.log_error("price_triggers", f"Trade now #{trigger_id} crashed: {e}",

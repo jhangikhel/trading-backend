@@ -3,6 +3,34 @@
 CREATE DATABASE IF NOT EXISTS trading CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 USE trading;
 
+CREATE TABLE IF NOT EXISTS ai_trades (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	underlying VARCHAR(8) NOT NULL, 
+	mode VARCHAR(10) NOT NULL, 
+	status VARCHAR(12) NOT NULL, 
+	structure VARCHAR(16) NOT NULL, 
+	expiry DATETIME(6) NOT NULL, 
+	lots INTEGER NOT NULL, 
+	legs LONGTEXT NOT NULL, 
+	credit FLOAT(53), 
+	width FLOAT(53), 
+	max_profit_usd FLOAT(53), 
+	max_loss_usd FLOAT(53), 
+	sl_above FLOAT(53), 
+	sl_below FLOAT(53), 
+	spot FLOAT(53), 
+	fees_usd FLOAT(53), 
+	pnl_usd FLOAT(53), 
+	note TEXT, 
+	asked_at VARCHAR(40), 
+	created_by VARCHAR(64), 
+	opened_at DATETIME(6) NOT NULL, 
+	closed_at DATETIME(6), 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_ai_trades_status ON ai_trades (status);
+
 CREATE TABLE IF NOT EXISTS app_logs (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	ts DATETIME(6) NOT NULL, 

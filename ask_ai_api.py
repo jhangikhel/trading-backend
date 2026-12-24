@@ -6,6 +6,15 @@ GET  /ask-ai/jobs/{id} the job: per coin its stage (waiting / reading the market
                        and, when done, its answer
 GET  /ask-ai/last      the last finished run (any signed-in user): kept in app_settings "ask_ai_last"
 Uses the AI saved on the AI settings page (trade_controls); one run at a time.
+
+Take trade (ask_ai_trade.py) - the site's mode (paper / live); live needs confirm + the phrase "TRADE LIVE":
+GET  /ask-ai/trade/quote?coin=&lots=&sl_above=&sl_below=  the card's option trade priced now: lots that risk the
+                       risk per trade, max profit / loss, and P&L if the coin reached T1 / T2 / T3 / the stop now
+POST /ask-ai/trade/open      {coin, lots, sl_above?, sl_below?, confirm?, phrase?}  (admin)
+GET  /ask-ai/futures/quote?coin=&lots=   the futures trade in the AI's direction: P&L at each target / the stop
+POST /ask-ai/futures/open    {coin, lots, confirm?, phrase?}  (admin): price_triggers.trade_now, source "ask_ai"
+GET  /ask-ai/trades?status=open|closed|all   the option trades (Open trades page)
+POST /ask-ai/trades/{id}/close   close every leg now (admin)
 """
 import threading
 import time
@@ -20,6 +29,7 @@ from pydantic import BaseModel
 
 import app_logger
 import ask_ai as ai
+import ask_ai_trade as at
 import trade_controls as tc
 
 router = APIRouter(prefix="/ask-ai", tags=["ask ai"])
@@ -33,6 +43,22 @@ class RunIn(BaseModel):
     coins: Dict[str, str]
     provider: Optional[str] = None
     model: Optional[str] = None
+
+
+class OptionTradeIn(BaseModel):
+    coin: str
+    lots: int
+    sl_above: Optional[str] = None     # "" = no stop above; left out = the default
+    sl_below: Optional[str] = None
+    confirm: bool = False
+    phrase: Optional[str] = None
+
+
+class FuturesTradeIn(BaseModel):
+    coin: str
+    lots: int
+    confirm: bool = False
+    phrase: Optional[str] = None
 
 
 def _now():
@@ -123,3 +149,57 @@ def last():
         running = next(({"id": j["id"], "started": j["started"]} for j in _jobs.values()
                         if j["status"] == "running"), None)
     return {"last": value or None, "running": running}
+
+
+# ---------------------------------------------------------------- Take trade
+def _user(request):
+    return (getattr(request.state, "user", None) or {}).get("username")
+
+
+def _call(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except at.TradeError as e:
+        raise HTTPException(400, str(e))
+    except ai_errors() as e:
+        raise HTTPException(502, f"Delta Exchange could not be read: {e}")
+
+
+def ai_errors():
+    import requests
+    import options_market as om
+    return (requests.RequestException, om.OptionsDataError)
+
+
+@router.get("/trade/quote", summary="The card's option trade priced now, with P&L at the targets / stop")
+def trade_quote(coin: str, lots: Optional[int] = None, sl_above: Optional[str] = None,
+                sl_below: Optional[str] = None):
+    return _call(at.quote_option, coin, lots, sl_above, sl_below)
+
+
+@router.post("/trade/open", summary="Open the card's option trade now (the site's mode)")
+def trade_open(body: OptionTradeIn, request: Request):
+    return _call(at.open_option, body.coin, body.lots, body.sl_above, body.sl_below, body.confirm, body.phrase,
+                 _user(request))
+
+
+@router.get("/futures/quote", summary="The futures trade in the AI's direction, with P&L at each target / the stop")
+def futures_quote(coin: str, lots: Optional[int] = None):
+    return _call(at.quote_futures, coin, lots)
+
+
+@router.post("/futures/open", summary="Open the futures trade now (the site's mode)")
+def futures_open(body: FuturesTradeIn, request: Request):
+    return _call(at.open_futures, body.coin, body.lots, body.confirm, body.phrase, _user(request))
+
+
+@router.get("/trades", summary="Ask AI option trades: open (default), closed or all")
+def trades(status: str = "open", limit: int = 200):
+    if status not in ("open", "closed", "all"):
+        raise HTTPException(400, "status must be open, closed or all")
+    return {"trades": at.list_trades(status, max(1, min(limit, 1000)))}
+
+
+@router.post("/trades/{trade_id}/close", summary="Close an Ask AI option trade now")
+def trade_close(trade_id: int):
+    return _call(at.close_trade, trade_id, "manual")

@@ -37,7 +37,7 @@ import app_logger
 import auth
 import contracts
 import db
-from db import (dp_trades, gc_trades, ic_trades, option_condor_events, option_condors, option_exit_plans,
+from db import (ai_trades, dp_trades, gc_trades, ic_trades, option_condor_events, option_condors, option_exit_plans,
                 option_fills, option_positions, option_triggers, positions, price_triggers, risk_config,
                 trade_controls, trades)
 
@@ -104,6 +104,8 @@ def _plan(conn, before=None):
             controls += ids(select(trade_controls.c.id).where(
                 trade_controls.c.kind == kind, trade_controls.c.trade_id.in_(out[table.name])))
     out["trade_controls"] = controls
+    out["ai_trades"] = ids(select(ai_trades.c.id).where(ai_trades.c.mode == "paper",
+                                                        *_since(ai_trades.c.opened_at, before)))
     return out
 
 
@@ -123,7 +125,7 @@ def _delete(conn, plan):
     for name, table in (("option_exit_plans", option_exit_plans), ("option_triggers", option_triggers),
                         ("price_triggers", price_triggers), ("option_condors", option_condors),
                         ("option_positions", option_positions), ("dp_trades", dp_trades),
-                        ("ic_trades", ic_trades), ("gc_trades", gc_trades)):
+                        ("ic_trades", ic_trades), ("gc_trades", gc_trades), ("ai_trades", ai_trades)):
         for chunk in _chunks(plan[name]):
             conn.execute(delete(table).where(table.c.id.in_(chunk), table.c.mode == "paper"))
     for chunk in _chunks(plan["trades"]):
@@ -253,6 +255,7 @@ LABELS = (
     ("dp_trades", "Daily premium trades (same-day, Overnight, Trend 21:30)"),
     ("ic_trades", "Iron condor trades"),
     ("gc_trades", "Gold condor trades"),
+    ("ai_trades", "Ask AI option trades"),
     ("trade_controls", "Trade SL / target settings"),
 )
 
@@ -275,6 +278,7 @@ def _open_counts(conn, plan):
         "dp_trades": n(dp_trades, plan["dp_trades"], dp_trades.c.status.in_(OPEN_TRADE)),
         "ic_trades": n(ic_trades, plan["ic_trades"], ic_trades.c.status.in_(OPEN_TRADE)),
         "gc_trades": n(gc_trades, plan["gc_trades"], gc_trades.c.status.in_(OPEN_TRADE)),
+        "ai_trades": n(ai_trades, plan["ai_trades"], ai_trades.c.status.in_(("open", "opening", "closing"))),
     }
 
 
@@ -291,6 +295,7 @@ def _live_kept(conn):
                              .where(option_triggers.c.mode != "paper")),
         "Condor manager condors": c(select(func.count()).select_from(option_condors)
                                     .where(option_condors.c.mode != "paper")),
+        "Ask AI option trades": c(select(func.count()).select_from(ai_trades).where(ai_trades.c.mode != "paper")),
     }
     live["Open futures positions"] = sum(
         1 for r in conn.execute(select(positions.c.order_ids)).all()

@@ -70,6 +70,7 @@ import paper_reset
 import pa_levels_api
 import upcoming_api
 import ask_ai_api
+import ask_ai_trade
 from trading_api import router as trading_router
 
 app = FastAPI(
@@ -409,6 +410,10 @@ def _resume_trading_scheduler():
     # Coin-price levels and the loss e-mail of DP / IC trades (trade_controls.py), same loop.
     if trade_controls.monitor_pass not in price_triggers.EXTRA_PASSES:
         price_triggers.EXTRA_PASSES.append(trade_controls.monitor_pass)
+    # Ask AI option trades (ask_ai_trade.py): the coin-price stop and the expiry settlement, same loop.
+    ask_ai_trade.recover_interrupted()
+    if ask_ai_trade.monitor_pass not in price_triggers.EXTRA_PASSES:
+        price_triggers.EXTRA_PASSES.append(ask_ai_trade.monitor_pass)
     # Liquidation guard (liq_guard.py): live positions' distance to liquidation, missing
     # stop orders, stops that did not fill, short option legs - same loop.
     if liq_guard.monitor_pass not in price_triggers.EXTRA_PASSES:

@@ -703,6 +703,37 @@ dp_trades = Table(
     Index("ix_dp_trades_status", "status"),
 )
 
+# Ask AI page "Take trade" (ask_ai_trade.py): the option trade the AI suggested on a coin's nearest expiry,
+# opened by hand from the page and then managed by the app (closed at the coin-price stop or settled at expiry).
+# Paper trades keep their own fills here (not option_positions, so they never net with Daily premium's legs)
+# and are not in the paper equity, like the condor sections; live legs are Delta orders (option_positions).
+ai_trades = Table(
+    "ai_trades", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("underlying", String(8), nullable=False),          # BTC / ETH / XAUT
+    Column("mode", String(10), nullable=False),               # paper / live
+    Column("status", String(12), nullable=False),             # opening / open / stop_loss / closed / expired / failed
+    Column("structure", String(16), nullable=False),          # call_spread / put_spread / iron_condor / iron_butterfly
+    Column("expiry", UtcDateTime, nullable=False),
+    Column("lots", Integer, nullable=False),
+    Column("legs", JSONText, nullable=False),                 # [{leg, symbol, strike, type, action, price, fee, contracts, exit_price, exit_fee, settled}]
+    Column("credit", Money, nullable=True),                   # per 1 coin, at the fill prices
+    Column("width", Money, nullable=True),
+    Column("max_profit_usd", Money, nullable=True),
+    Column("max_loss_usd", Money, nullable=True),
+    Column("sl_above", Money, nullable=True),                 # close every leg when the coin price is at / above this
+    Column("sl_below", Money, nullable=True),                 # ... at / below this
+    Column("spot", Money, nullable=True),                     # coin price at entry
+    Column("fees_usd", Money, nullable=True),                 # entry fees, then entry + exit fees
+    Column("pnl_usd", Money, nullable=True),                  # after fees, when closed
+    Column("note", Text, nullable=True),
+    Column("asked_at", String(40), nullable=True),            # the Ask AI run the trade came from (its finished time)
+    Column("created_by", String(64), nullable=True),
+    Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("closed_at", UtcDateTime, nullable=True),
+    Index("ix_ai_trades_status", "status"),
+)
+
 
 # Iron Condor section (iron_condor_paper.py): evening iron condors / butterflies on BTC/ETH, paper only.
 ic_settings = Table(

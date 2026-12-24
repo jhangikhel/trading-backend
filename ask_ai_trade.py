@@ -1,0 +1,763 @@
+"""Ask AI page: "Take trade" on a coin's card - the AI's option trade and a futures trade in its direction.
+
+Both follow the site's mode (Risk management: paper or live). A live trade needs confirm=true and the typed
+phrase LIVE_PHRASE; it places real orders on Delta Exchange.
+
+Option trade (the card's "Trade on this expiry" legs), kept in ai_trades:
+  quote_option  the saved answer's legs priced now: credit, width, max profit / loss, the lots that risk the
+                Risk management risk per trade (editable), the default coin-price stop (the AI's stop on the
+                side the structure loses on), and what the trade makes or loses if the coin reached T1 / T2 / T3
+                or the stop NOW, worked out from each leg's Greeks (delta + gamma for the move; theta shown as
+                $ per hour of waiting), held between the trade's max loss and max profit.
+  open_option   paper: filled at Delta's touch (sell at the bid, buy at the ask) with Delta's option fee, in
+                this table only - no option_positions row, so it never nets with Daily premium's legs on the
+                same strike, and it is not in the paper equity (like the condor sections). Live: Delta orders
+                through options_trading (longs first; the filled legs undone if one fails), refused while a leg's
+                option is already held live.
+  monitor_pass  every RULES_SECONDS: closes every leg when the coin price (the perp mark) is at / beyond a
+                stop, and settles each leg at Delta's settlement value from SETTLE_DELAY_MIN after expiry.
+  close_trade   by hand or at the stop: paper at the touch with fees; live by the opposite Delta orders.
+
+Futures trade: price_triggers.trade_now (source "ask_ai") with the AI's stop and T1 / T2 / T3 and the lots
+chosen in the dialog; managed like every futures position (65% / 25% / 10% at the targets, the stop to the
+entry after T1 and to T1 after T2). quote_futures shows what it makes at each target and loses at the stop.
+"""
+import math
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from sqlalchemy import select
+
+import app_logger
+import ask_ai as ai
+import contracts
+import db
+import delta_costs
+import dp_stop
+import options_market as om
+import options_trading as ot
+import price_triggers as pt
+import risk_manager as rm
+import trade_controls as tc
+import trading_scheduler as ts
+from db import ai_trades, option_positions
+from trade_rules import (MIN_T1_R, TARGET_SPLITS, default_targets, enforce_min_reward, split_contracts,
+                         validate_targets)
+
+LAST_KEY = "ask_ai_last"          # ask_ai_api's saved answer
+SOURCE = "ask_ai"
+LIVE_PHRASE = "TRADE LIVE"
+MIN_MINUTES_LEFT = 10             # no new option trade this close to expiry
+RULES_SECONDS = 5                 # stop / expiry checks at most this often
+OPEN_STATUSES = ("opening", "open", "closing")
+STOP_SIDES = {"call_spread": ("above",), "put_spread": ("below",),
+              "iron_condor": ("above", "below"), "iron_butterfly": ("above", "below")}
+
+_open_lock = threading.Lock()
+_pass_lock = threading.Lock()
+_last_pass = {"at": 0.0, "warned": 0.0}
+
+
+class TradeError(Exception):
+    pass
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _aware(dt):
+    if isinstance(dt, str):
+        dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def _saved(coin):
+    """(the saved Ask AI run, this coin's part of it) - the answer the card shows."""
+    coin = (coin or "").upper()
+    if coin not in ai.COINS:
+        raise TradeError(f"coin must be one of {list(ai.COINS)}")
+    snap, _ = tc._load_setting(LAST_KEY)
+    c = ((snap or {}).get("coins") or {}).get(coin)
+    if not c or c.get("stage") != "done" or not c.get("answer"):
+        raise TradeError(f"There is no AI answer for {om.LABELS.get(coin, coin)} yet: ask the AI first.")
+    return snap, c
+
+
+def _equity(mode):
+    equity, src = ts._current_equity(mode)
+    if equity is None:
+        raise TradeError(f"{ts.LIVE_EQUITY_MISSING.get(src, src)} - a live trade is never sized from the paper "
+                         f"amount.")
+    return float(equity)
+
+
+def _money(v, nd=2):
+    return None if v is None else round(v, nd)
+
+
+# ---------------------------------------------------------------- option trade: pricing
+def _leg_name(l):
+    return f"{'short' if l['action'] == 'sell' else 'long'}_{l['type']}"
+
+
+def _fresh_quotes(symbols):
+    """{symbol: Delta's quote now} for these options: one request each, all at the same time (a 4-leg trade
+    waits for the slowest leg, not for the 4 in a row). The first failed request raises, as om.quote."""
+    syms = list(dict.fromkeys(symbols))
+    if len(syms) <= 1:
+        return {s: om.quote(s) for s in syms}
+    with ThreadPoolExecutor(max_workers=min(4, len(syms))) as ex:
+        return dict(zip(syms, ex.map(om.quote, syms)))
+
+
+def _priced_legs(coin, ai_legs, fresh):
+    """The AI's legs with Delta's quote now (fresh: one request per leg, as before an order; else the 5-s
+    cached chain) and the price a market order fills at (sell at the bid, buy at the ask)."""
+    book = _fresh_quotes(l.get("symbol") for l in ai_legs) if fresh else om.tickers(coin)
+    legs, problems = [], []
+    for l in ai_legs:
+        sym = l.get("symbol")
+        q = book.get(sym)
+        if not q:
+            problems.append(f"{sym} is no longer listed: ask the AI again.")
+            continue
+        sell = l["action"] == "sell"
+        px = q.get("bid") if sell else q.get("ask")
+        if not px:
+            problems.append(f"No {'bid' if sell else 'offer'} on the {l['type']} {l['strike']:g} to "
+                            f"{'sell' if sell else 'buy'} right now.")
+        legs.append({"leg": _leg_name(l), "action": l["action"], "type": l["type"], "strike": float(l["strike"]),
+                     "symbol": sym, "price": px,
+                     **{k: q.get(k) for k in ("bid", "ask", "mark", "iv", "delta", "gamma", "theta", "vega")}})
+    return legs, problems
+
+
+def _width(legs):
+    sold = {l["type"]: l["strike"] for l in legs if l["action"] == "sell"}
+    bought = {l["type"]: l["strike"] for l in legs if l["action"] == "buy"}
+    widths = [abs(sold[t] - bought[t]) for t in sold if t in bought]
+    return max(widths) if widths else None
+
+
+def _sign(l):
+    return 1 if l["action"] == "sell" else -1
+
+
+def _leg_move(l, ds, years):
+    """(change of the leg's price per coin if the coin moved ds now, how): delta + gamma from Delta's Greeks;
+    Black-Scholes on its IV when Delta gives no Greeks for it; None when neither is known."""
+    d, g = _num(l.get("delta")), _num(l.get("gamma"))
+    if d is not None and g is not None:
+        return d * ds + 0.5 * g * ds * ds, "greeks"
+    iv, mark, spot = _num(l.get("iv")), _num(l.get("mark")), l.get("_spot")
+    if iv and mark is not None and spot:
+        iv = iv / 100 if iv > 5 else iv
+        call = l["type"] == "call"
+        return dp_stop.bs(spot + ds, l["strike"], years, iv, call) - dp_stop.bs(spot, l["strike"], years, iv, call), "iv"
+    return None, None
+
+
+def _if_hit(legs, level, spot, years, cv, lots, open_fees, max_profit, max_loss, products, close):
+    """P&L in USD if the coin reached `level` now: each leg at its mark moved by delta x move + gamma x move^2 / 2
+    (Delta's Greeks), the whole held between -max_loss and +max_profit (what the strikes allow), less the entry
+    fees. close=True (the stop: the trade is closed there) also pays half each leg's bid/ask spread and
+    Delta's fee on the closing orders."""
+    ds = level - spot
+    gross, close_fees, how = 0.0, 0.0, set()
+    for l in legs:
+        mark = _num(l.get("mark"))
+        if mark is None or l.get("price") is None:
+            return None
+        move, src = _leg_move({**l, "_spot": spot}, ds, years)
+        if move is None:
+            return None
+        how.add(src)
+        value = max(0.0, mark + move)
+        if close:
+            bid, ask = _num(l.get("bid")), _num(l.get("ask"))
+            half = (ask - bid) / 2 if bid and ask and ask > bid else 0.0
+            value = value + half if l["action"] == "sell" else max(0.0, value - half)
+            close_fees += ot.estimate_fee(products[l["symbol"]], value, lots, level)
+        gross += _sign(l) * (l["price"] - value) * cv * lots
+    gross = max(-max_loss, min(max_profit, gross))   # what the strikes allow (before fees)
+    return {"pnl": _money(gross - open_fees - close_fees), "close_fees": _money(close_fees, 4),
+            "how": "greeks" if how == {"greeks"} else "iv" if "greeks" not in how else "greeks+iv"}
+
+
+def _default_stops(structure, levels, spot):
+    """(sl_above, sl_below, note): the AI's stop when it is on a side the structure loses on."""
+    sides = STOP_SIDES.get(structure, ())
+    sl, d = _num(levels.get("stop_loss")), levels.get("direction")
+    if sl is None or d is None:
+        return None, None, "The AI gave no stop-loss: the trade is held to expiry unless you set one."
+    side = "below" if sl < spot else "above"
+    if side not in sides:
+        return None, None, (f"The AI's stop {sl:g} is {side} the price, where this {structure.replace('_', ' ')} "
+                            f"does not lose: the trade is held to expiry unless you set a stop.")
+    return (sl, None, None) if side == "above" else (None, sl, None)
+
+
+def _stop_arg(v, default):
+    """A stop sent by the dialog: None (not sent) = the default, "" = no stop, else the number."""
+    if v is None:
+        return default
+    if isinstance(v, str):
+        v = v.strip()
+        if v == "":
+            return None
+    f = _num(v)
+    if f is None or f <= 0:
+        raise TradeError(f"A stop must be a positive number (got {v!r}).")
+    return f
+
+
+def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False):
+    """The option trade the card shows, priced now, for `lots` (default: the suggested lots). problems lists
+    what stops it from being opened."""
+    snap, c = _saved(coin)
+    coin = coin.upper()
+    a, m = c["answer"], c.get("market") or {}
+    tr = a.get("trade") or {}
+    st = tr.get("structure")
+    out = {"coin": coin, "kind": "option", "asked_at": snap.get("finished"), "timeframe": c.get("timeframe"),
+           "structure": st, "problems": [], "notes": []}
+    if st not in STOP_SIDES or not tr.get("legs"):
+        out["problems"].append("The AI suggested no option trade on this expiry.")
+        return out
+    expiry = _aware(m["expiry"])
+    out["expiry"] = expiry.isoformat()
+    left = (expiry - _now()).total_seconds()
+    if left < MIN_MINUTES_LEFT * 60:
+        out["problems"].append(f"This expiry {'has ended' if left <= 0 else 'ends in under %d minutes' % MIN_MINUTES_LEFT}"
+                               f": ask the AI again for the next one.")
+        return out
+    legs, probs = _priced_legs(coin, tr["legs"], fresh)
+    out["problems"] += probs
+    spot = om.spot(coin)
+    out["spot"] = spot
+    shape = ai._shape_problem(st, legs, spot) if len(legs) == len(tr["legs"]) else None
+    if shape:
+        out["problems"].append(shape)
+    products = {l["symbol"]: om.product(l["symbol"]) for l in legs}
+    for l in legs:
+        l["cv"] = float(products[l["symbol"]]["contract_value"] or 0)
+    cv = legs[0]["cv"] if legs else float(m.get("contract_value") or 0)
+    if any(l["cv"] != cv for l in legs):
+        out["problems"].append("The legs have different contract sizes.")
+    out.update(legs=legs, contract_value=cv)
+    if out["problems"] or not cv:
+        if not cv:
+            out["problems"].append("Unknown contract size.")
+        return out
+    credit = sum(_sign(l) * l["price"] for l in legs)
+    width = _width(legs)
+    out.update(credit=round(credit, 4), width=width)
+    if credit <= 0:
+        out["problems"].append("No net credit at the current bid/ask.")
+        return out
+    loss_per_lot = (width - credit) * cv
+    mode, cfg = rm.get_mode(), rm.get_config()
+    out["mode"] = mode
+    try:
+        equity = _equity(mode)
+    except TradeError as e:
+        out["problems"].append(str(e))
+        return out
+    risk_pct = float(cfg["risk_per_trade_pct"])
+    cap = int(cfg.get("max_option_contracts", 10))
+    risk_usd = equity * risk_pct / 100
+    suggested = int(risk_usd // loss_per_lot) if loss_per_lot > 0 else 1
+    if suggested < 1:
+        suggested = 1
+        out["notes"].append(f"1 lot can lose ${loss_per_lot:.2f}, more than your {risk_pct:g}% risk per trade "
+                            f"(${risk_usd:.2f}).")
+    if suggested > cap:
+        out["notes"].append(f"Suggested lots held to {cap}, Risk management's max option contracts (the "
+                            f"{risk_pct:g}% risk per trade would allow {suggested}).")
+        suggested = cap
+    out.update(equity=round(equity, 2), risk_pct=risk_pct, risk_usd=round(risk_usd, 2), max_lots=cap,
+               suggested_lots=suggested, credit_per_lot=round(credit * cv, 4), max_loss_per_lot=round(loss_per_lot, 4))
+    n = suggested if lots in (None, "") else int(lots)
+    if n < 1:
+        out["problems"].append("Lots must be at least 1.")
+        return out
+    if n > cap:
+        out["problems"].append(f"At most {cap} lots (Risk management's max option contracts).")
+    out["lots"] = n
+
+    d_above, d_below, note = _default_stops(st, a.get("levels") or {}, spot)
+    out["default_sl_above"], out["default_sl_below"] = d_above, d_below
+    if note:
+        out["notes"].append(note)
+    try:
+        sa, sb = _stop_arg(sl_above, d_above), _stop_arg(sl_below, d_below)
+    except TradeError as e:
+        out["problems"].append(str(e))
+        sa = sb = None
+    if sa is not None and sa <= spot:
+        out["problems"].append(f"The stop above ({sa:g}) must be above the price ({spot:g}).")
+    if sb is not None and sb >= spot:
+        out["problems"].append(f"The stop below ({sb:g}) must be below the price ({spot:g}).")
+    out["sl_above"], out["sl_below"] = sa, sb
+
+    open_fees = sum(ot.estimate_fee(products[l["symbol"]], l["price"], n, spot) for l in legs)
+    max_profit = credit * cv * n
+    max_loss = (width - credit) * cv * n
+    years = left / (365 * 86400)
+    out.update(open_fees=round(open_fees, 4), max_profit_usd=_money(max_profit - open_fees),
+               max_loss_usd=_money(max_loss + open_fees),
+               break_even_up=next((round(l["strike"] + credit, 2) for l in legs
+                                   if l["action"] == "sell" and l["type"] == "call"), None),
+               break_even_down=next((round(l["strike"] - credit, 2) for l in legs
+                                     if l["action"] == "sell" and l["type"] == "put"), None))
+    greeks = {}
+    for g in ("delta", "gamma", "theta", "vega"):
+        vals = [_num(l.get(g)) for l in legs]
+        if all(v is not None for v in vals):
+            greeks[g] = sum(-_sign(l) * v for l, v in zip(legs, vals)) * cv * n   # the position, in USD
+    out["greeks"] = {"delta_usd_per_1": _money(greeks.get("delta"), 6), "gamma": _money(greeks.get("gamma"), 8),
+                     "theta_usd_per_hour": _money(greeks["theta"] / 24, 4) if "theta" in greeks else None,
+                     "theta_usd_per_day": _money(greeks.get("theta"), 4),
+                     "vega_usd_per_iv_point": _money(greeks.get("vega"), 4)}
+    lv = a.get("levels") or {}
+    scen = []
+    for k in ("t1", "t2", "t3"):
+        lvl = _num(lv.get(k))
+        if lvl is not None:
+            r = _if_hit(legs, lvl, spot, years, cv, n, open_fees, max_profit, max_loss, products, close=False)
+            scen.append({"name": k.upper(), "price": lvl, "move": round(lvl - spot, 2),
+                         **(r or {"pnl": None}), "closes": False})
+    for name, lvl in (("SL above", sa), ("SL below", sb)):
+        if lvl is not None:
+            r = _if_hit(legs, lvl, spot, years, cv, n, open_fees, max_profit, max_loss, products, close=True)
+            scen.append({"name": name, "price": lvl, "move": round(lvl - spot, 2), **(r or {"pnl": None}),
+                         "closes": True})
+    out["scenarios"] = scen
+    out["hours_left"] = round(left / 3600, 2)
+    return out
+
+
+# ---------------------------------------------------------------- option trade: open / close / settle
+def _row_view(r):
+    d = dict(r._mapping)
+    for k in ("expiry", "opened_at", "closed_at"):
+        d[k] = db.iso(d.get(k))
+    d["perp"] = om.UNDERLYINGS.get(d["underlying"])
+    d["contract_value"] = next((l.get("cv") for l in (d.get("legs") or []) if l.get("cv")), None)
+    return d
+
+
+def _get(tid):
+    with db.begin() as conn:
+        r = conn.execute(select(ai_trades).where(ai_trades.c.id == tid)).first()
+    if r is None:
+        raise TradeError(f"Ask AI trade #{tid} not found.")
+    return r
+
+
+def _update(tid, **kw):
+    with db.begin() as conn:
+        conn.execute(ai_trades.update().where(ai_trades.c.id == tid).values(**kw))
+
+
+def _live_held(symbols):
+    with db.begin() as conn:
+        rows = conn.execute(select(option_positions.c.product_symbol).where(
+            option_positions.c.mode == "live", option_positions.c.status == "open",
+            option_positions.c.product_symbol.in_(list(symbols)))).all()
+    return sorted({r.product_symbol for r in rows})
+
+
+def _check_live(confirm, phrase):
+    if not confirm or (phrase or "").strip().upper() != LIVE_PHRASE:
+        raise TradeError(f"The site is in LIVE mode: this places real orders on Delta Exchange. Tick the "
+                         f"confirmation and type {LIVE_PHRASE} to go ahead.")
+
+
+def _legs_text(legs):
+    return ", ".join(f"{l['action']} {l['strike']:g}{'C' if l['type'] == 'call' else 'P'}" for l in legs)
+
+
+def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=None, user=None):
+    """Opens the card's option trade now. Returns the trade row."""
+    if not _open_lock.acquire(blocking=False):
+        raise TradeError("Another Ask AI trade is being placed - wait a moment.")
+    try:
+        q = quote_option(coin, lots, sl_above, sl_below, fresh=True)
+        if q["problems"]:
+            raise TradeError(" ".join(q["problems"]))
+        coin, mode, n, cv = q["coin"], q["mode"], q["lots"], q["contract_value"]
+        legs = sorted(q["legs"], key=lambda l: l["action"] != "buy")   # longs first: a short is never held uncovered
+        if mode == "live":
+            _check_live(confirm, phrase)
+            held = _live_held(l["symbol"] for l in legs)
+            if held:
+                raise TradeError(f"Already held live: {', '.join(held)}. Delta nets one position per option, so "
+                                 f"this trade would mix with it - close that first.")
+        base = {k: q[k] for k in ("structure", "width", "spot")}
+        with db.begin() as conn:
+            tid = conn.execute(ai_trades.insert().values(
+                underlying=coin, mode=mode, status="opening", expiry=_aware(q["expiry"]), lots=n,
+                legs=[_leg_keep(l) for l in legs],
+                sl_above=q["sl_above"], sl_below=q["sl_below"], asked_at=q.get("asked_at"),
+                created_by=user, opened_at=db.now_utc(), **base)).inserted_primary_key[0]
+        filled, failure = [], None
+        if mode == "paper":
+            products = {l["symbol"]: om.product(l["symbol"]) for l in legs}
+            for l in legs:
+                filled.append({**_leg_keep(l), "price": l["price"], "contracts": n,
+                               "fee": ot.estimate_fee(products[l["symbol"]], l["price"], n, q["spot"])})
+        else:
+            for l in legs:
+                try:
+                    r = ot.place_order(l["symbol"], l["action"], n, source=SOURCE, mode="live",
+                                       note=f"Ask AI #{tid} {coin} {l['leg']}", skip_confirmation=True,
+                                       slippage_pct=10)
+                except ot.OptionsError as e:
+                    failure = f"{l['leg']} {l['symbol']}: {e}"
+                    break
+                f = r.get("fill") or {}
+                got = int(f.get("contracts") or 0)
+                if got:
+                    filled.append({**_leg_keep(l), "price": f.get("price"), "contracts": got,
+                                   "fee": f.get("fee") or 0.0})
+                if got < n:
+                    failure = f"{l['leg']} {l['symbol']}: {got} of {n} filled"
+                    break
+        if failure is not None:
+            errs = []
+            for l in reversed(filled):
+                _, err = _live_close_leg(l, tid, "undo")
+                if err:
+                    errs.append(err)
+            text = (f"Ask AI {coin} option trade not opened - {failure}. Undid {len(filled) - len(errs)} leg(s)."
+                    + (f" COULD NOT UNDO: {'; '.join(errs)} - close these on the Options page." if errs else ""))
+            _update(tid, status="failed", legs=filled, note=text, closed_at=db.now_utc())
+            rm.log_decision(coin, "ASK_AI_FAILED", text, {"trade_id": tid}, strategy=SOURCE)
+            (app_logger.log_error if errs else app_logger.log_warning)("ask_ai", text)
+            raise TradeError(text)
+        credit = sum(_sign(l) * l["price"] for l in filled)
+        fees = sum(l["fee"] or 0.0 for l in filled)
+        _update(tid, status="open", legs=filled, credit=credit, fees_usd=fees,
+                max_profit_usd=credit * cv * n - fees, max_loss_usd=(q["width"] - credit) * cv * n + fees)
+        stops = " ".join(x for x in (f"stop above {q['sl_above']:g}" if q["sl_above"] else "",
+                                     f"stop below {q['sl_below']:g}" if q["sl_below"] else "") if x) or "no stop"
+        text = (f"{mode.upper()} Ask AI {coin} {q['structure'].replace('_', ' ')} x{n}: {_legs_text(filled)} "
+                f"(expires {q['expiry']}) - credit {credit * cv * n:.2f} USD, fees {fees:.2f}, "
+                f"max loss {(q['width'] - credit) * cv * n + fees:.2f} USD, {stops}")
+        rm.log_decision(coin, "ASK_AI_OPENED", text, {"trade_id": tid, "quote": _brief(q)}, strategy=SOURCE)
+        app_logger.log_info("ask_ai", text)
+        return _row_view(_get(tid))
+    finally:
+        _open_lock.release()
+
+
+def _leg_keep(l):
+    return {k: l[k] for k in ("leg", "symbol", "strike", "type", "action", "cv")}
+
+
+def _brief(q):
+    return {k: q.get(k) for k in ("structure", "expiry", "spot", "credit", "width", "lots", "sl_above", "sl_below",
+                                  "max_profit_usd", "max_loss_usd", "open_fees", "asked_at")}
+
+
+def _live_close_leg(l, tid, why):
+    """Closes this trade's contracts of a live leg with the opposite Delta order: (fill or None, error or None).
+    Only what is still held on that side is closed (another trade may have closed the netted position)."""
+    n = int(l.get("contracts") or 0)
+    if n <= 0:
+        return None, None
+    with db.begin() as conn:
+        pos = conn.execute(select(option_positions).where(
+            option_positions.c.mode == "live", option_positions.c.status == "open",
+            option_positions.c.product_symbol == l["symbol"])).first()
+    want = "short" if l["action"] == "sell" else "long"
+    if pos is None or pos.side != want:
+        return None, f"{l['symbol']}: no live {want} position left to close"
+    n = min(n, int(pos.contracts))
+    back = "buy" if l["action"] == "sell" else "sell"
+    try:
+        r = ot.place_order(l["symbol"], back, n, source=SOURCE, mode="live", skip_confirmation=True,
+                           note=f"Ask AI #{tid} {why} {l['leg']}", slippage_pct=20)
+    except ot.OptionsError as e:
+        return None, f"{l['symbol']}: {e}"
+    f = r.get("fill")
+    if not (f or {}).get("contracts"):
+        return None, f"{l['symbol']}: {r.get('message')}"
+    return f, None
+
+
+def _pnl(legs):
+    """(P&L after fees, fees) of legs that all have an exit price."""
+    gross = sum(_sign(l) * (l["price"] - l["exit_price"]) * l["cv"] * int(l.get("contracts") or 0) for l in legs)
+    fees = sum((l.get("fee") or 0.0) + (l.get("exit_fee") or 0.0) for l in legs)
+    return gross - fees, fees
+
+
+def _claim(tid):
+    with db.begin() as conn:
+        return conn.execute(ai_trades.update().where(ai_trades.c.id == tid, ai_trades.c.status == "open")
+                            .values(status="closing")).rowcount == 1
+
+
+def close_trade(tid, why="manual", spot=None):
+    """Closes every leg still open now: paper at Delta's touch (buy back at the ask, sell at the bid) with its
+    fee, live with the opposite Delta orders (shorts first). why: manual / stop_loss."""
+    if not _claim(tid):
+        r = _get(tid)
+        raise TradeError(f"Ask AI trade #{tid} is {r.status}, not open.")
+    r = _get(tid)
+    legs = [dict(l) for l in (r.legs or [])]
+    errs = []
+    try:
+        spot = spot or om.spot(r.underlying)
+        quotes = (_fresh_quotes(l["symbol"] for l in legs if l.get("exit_price") is None)
+                  if r.mode == "paper" else {})
+        for l in sorted(legs, key=lambda l: l["action"] != "sell"):   # shorts first: a short is never left uncovered
+            if l.get("exit_price") is not None:
+                continue
+            if r.mode == "paper":
+                q = quotes[l["symbol"]]
+                if l["action"] == "sell":
+                    px = q.get("ask") or q.get("mark")
+                    if px is None:
+                        errs.append(f"{l['symbol']}: no offer to buy it back")
+                        continue
+                else:
+                    px = q.get("bid") or 0.0          # no bid: worth nothing to sell
+                l.update(exit_price=px, exit_fee=ot.estimate_fee(om.product(l["symbol"]), px, l["contracts"], spot))
+            else:
+                f, err = _live_close_leg(l, tid, why)
+                if err:
+                    errs.append(err)
+                    continue
+                l.update(exit_price=f.get("price"), exit_fee=f.get("fee") or 0.0)
+    except Exception as e:
+        errs.append(f"{type(e).__name__}: {e}")
+    if errs:
+        text = f"Ask AI #{tid} {r.underlying}: could not close every leg - {'; '.join(errs)}"
+        _update(tid, status="open", legs=legs, note=text)
+        rm.log_decision(r.underlying, "ASK_AI_CLOSE_FAILED", text, {"trade_id": tid}, strategy=SOURCE)
+        app_logger.log_warning("ask_ai", text)
+        raise TradeError(text)
+    pnl, fees = _pnl(legs)
+    status = "stop_loss" if why == "stop_loss" else "closed"
+    _update(tid, status=status, legs=legs, pnl_usd=pnl, fees_usd=fees, closed_at=db.now_utc())
+    text = (f"{r.mode.upper()} Ask AI #{tid} {r.underlying} {r.structure.replace('_', ' ')} closed "
+            f"{'at the stop' if why == 'stop_loss' else 'by hand'} (coin {spot:g}): P&L {pnl:+.2f} USD after "
+            f"{fees:.2f} fees")
+    rm.log_decision(r.underlying, "ASK_AI_STOP" if why == "stop_loss" else "ASK_AI_CLOSED", text,
+                    {"trade_id": tid}, strategy=SOURCE)
+    app_logger.log_info("ask_ai", text)
+    return _row_view(_get(tid))
+
+
+def _settle(r, now):
+    """Each open leg at Delta's settlement value (options_trading._settlement); the trade closes when all have
+    one. Delta itself settles live positions (options_trading.settle_expired books them)."""
+    legs = [dict(l) for l in (r.legs or [])]
+    for l in legs:
+        if l.get("exit_price") is not None:
+            continue
+        got = ot._settlement(SimpleNamespace(expiry=r.expiry, product_symbol=l["symbol"], strike=l["strike"],
+                                             option_type=l["type"], underlying=r.underlying), now)
+        if got is None:
+            return False                   # not published yet
+        value, price, src = got
+        l.update(exit_price=value, exit_fee=0.0, settled=src, settle_price=price)
+    pnl, fees = _pnl(legs)
+    with db.begin() as conn:
+        done = conn.execute(ai_trades.update().where(ai_trades.c.id == r.id, ai_trades.c.status == "open").values(
+            status="expired", legs=legs, pnl_usd=pnl, fees_usd=fees, closed_at=db.now_utc())).rowcount
+    if done:
+        text = (f"{r.mode.upper()} Ask AI #{r.id} {r.underlying} {r.structure.replace('_', ' ')} settled at expiry: "
+                f"P&L {pnl:+.2f} USD after {fees:.2f} fees")
+        rm.log_decision(r.underlying, "ASK_AI_EXPIRED", text, {"trade_id": r.id}, strategy=SOURCE)
+        app_logger.log_info("ask_ai", text)
+    return True
+
+
+def monitor_pass(mark_prices=None):
+    """Price-monitor pass (price_triggers.EXTRA_PASSES): the coin-price stops, then the expiry settlement."""
+    if not _pass_lock.acquire(blocking=False):
+        return
+    try:
+        if time.time() - _last_pass["at"] < RULES_SECONDS:
+            return
+        _last_pass["at"] = time.time()
+        with db.begin() as conn:
+            rows = conn.execute(select(ai_trades).where(ai_trades.c.status == "open")).all()
+        if not rows:
+            return
+        now = db.now_utc()
+        spots = {}
+        for r in rows:
+            try:
+                exp = _aware(r.expiry)
+                if now >= exp:
+                    if now >= exp + timedelta(minutes=ot.SETTLE_DELAY_MIN):
+                        _settle(r, now)
+                    continue
+                if r.sl_above is None and r.sl_below is None:
+                    continue
+                if r.underlying not in spots:
+                    spots[r.underlying] = om.spot(r.underlying)
+                s = spots[r.underlying]
+                if (r.sl_above is not None and s >= r.sl_above) or (r.sl_below is not None and s <= r.sl_below):
+                    close_trade(r.id, "stop_loss", spot=s)
+            except Exception as e:
+                if time.time() - _last_pass["warned"] > 60:
+                    _last_pass["warned"] = time.time()
+                    app_logger.log_warning("ask_ai", f"Ask AI #{r.id}: stop / expiry check failed: {e}",
+                                           {"traceback": traceback.format_exc()})
+    finally:
+        _pass_lock.release()
+
+
+def recover_interrupted():
+    """A restart during a close leaves 'closing': back to 'open' so the monitor and the Close button retry."""
+    with db.begin() as conn:
+        conn.execute(ai_trades.update().where(ai_trades.c.status == "closing").values(status="open"))
+
+
+def list_trades(status="open", limit=200):
+    with db.begin() as conn:
+        q = select(ai_trades)
+        q = q.where(ai_trades.c.status.in_(OPEN_STATUSES)) if status == "open" else \
+            q.where(ai_trades.c.status.notin_(OPEN_STATUSES)) if status == "closed" else q
+        rows = conn.execute(q.order_by(ai_trades.c.id.desc()).limit(limit)).all()
+    return [_row_view(r) for r in rows]
+
+
+# ---------------------------------------------------------------- futures trade
+def _futures_plan(coin, c, price):
+    """(side, stop, t1, t2, t3, problems): the AI's levels as trade_now uses them (T2 / T3 filled in when
+    missing, T1 moved out to 1.5x the stop distance)."""
+    lv = (c["answer"].get("levels") or {})
+    d, sl = lv.get("direction"), _num(lv.get("stop_loss"))
+    t1, t2, t3 = (_num(lv.get(k)) for k in ("t1", "t2", "t3"))
+    if d not in ("up", "down"):
+        return None, None, None, None, None, ["The AI gave no direction for a futures trade."]
+    if sl is None or t1 is None:
+        return None, None, None, None, None, ["The AI's stop-loss and T1 are both needed for a futures trade."]
+    side = "buy" if d == "up" else "sell"
+    err = pt.validate_levels(side, price, sl, t1)
+    if err:
+        return side, sl, t1, t2, t3, [f"The price ({price:g}) is already past the AI's levels: {err}"]
+    d2, d3 = default_targets(side, price, t1)
+    t2 = t2 or d2
+    t3 = t3 or (d3 if t2 == d2 else t2 + (t2 - t1))
+    err = validate_targets(side, price, t1, t2, t3)
+    return side, sl, t1, t2, t3, ([err] if err else [])
+
+
+def quote_futures(coin, lots=None):
+    """The futures trade in the AI's direction for `lots` contracts (default: the risk per trade), with what it
+    makes at each target and loses at the stop (Delta's fee rates; funding left out)."""
+    snap, c = _saved(coin)
+    coin = coin.upper()
+    symbol = om.UNDERLYINGS[coin]
+    out = {"coin": coin, "kind": "futures", "symbol": symbol, "asked_at": snap.get("finished"),
+           "timeframe": c.get("timeframe"), "problems": [], "notes": []}
+    price = pt.mark_price(symbol)
+    side, sl, t1, t2, t3, probs = _futures_plan(coin, c, price)
+    out.update(price=price, side=side, stop_loss=sl, ai_targets=[t1, t2, t3])
+    out["problems"] += probs
+    if probs:
+        return out
+    tp1, tp2, tp3, moved = enforce_min_reward(side, price, sl, t1, t2, t3)
+    out["targets"] = [tp1, tp2, tp3]
+    if moved:
+        out["notes"].append(f"Targets moved out: T1 must be at least {MIN_T1_R:g}x the stop distance from the "
+                            f"price ({abs(price - sl):g}).")
+    mode, cfg = rm.get_mode(), rm.get_config()
+    out["mode"] = mode
+    allowed, why = rm.can_open_new_position(symbol, mode)
+    if not allowed:
+        out["problems"].append(why)
+    try:
+        equity = _equity(mode)
+    except TradeError as e:
+        out["problems"].append(str(e))
+        return out
+    cv = float(contracts.contract_value(symbol))
+    risk_pct = float(cfg["risk_per_trade_pct"])
+    size, risk_usd = rm.compute_position_size(equity, risk_pct, price, sl)
+    suggested = max(1, round(size / cv))
+    n = suggested if lots in (None, "") else int(lots)
+    if n < 1:
+        out["problems"].append("Lots must be at least 1.")
+        return out
+    units = n * cv
+    dist = abs(price - sl)
+    out.update(equity=round(equity, 2), risk_pct=risk_pct, risk_usd=round(risk_usd, 2), contract_value=cv,
+               suggested_lots=suggested, lots=n, units=units, risk_at_stop=_money(units * dist),
+               risk_pct_of_equity=round(units * dist / equity * 100, 2) if equity else None,
+               notional=_money(units * price))
+    if units * dist > risk_usd * 1.0001 and n > suggested:
+        out["notes"].append(f"{n} lots risk ${units * dist:.2f} at the stop, more than your {risk_pct:g}% risk "
+                            f"per trade (${risk_usd:.2f}).")
+    # The exits: paper splits the size exactly 65 / 25 / 10; live whole contracts (split_contracts).
+    parts = [units * x for x in TARGET_SPLITS] if mode == "paper" else [k * cv for k in split_contracts(n)]
+    dirn = 1 if side == "buy" else -1
+    gain = lambda px, u: (px - price) * dirn * u
+    fee = lambda u, px, reason=None: delta_costs.futures_fee(symbol, u, px, reason) if u > 0 else 0.0
+    entry_fee = fee(units, price)
+    a, b, rest = parts
+    scen = [
+        {"name": "SL", "price": sl, "how": "the whole position at the stop (before T1)",
+         "pnl": gain(sl, units), "fees": entry_fee + fee(units, sl, "SL")},
+        {"name": "T1", "price": tp1, "how": "65% at T1, the rest back at the entry (the stop moves there)",
+         "pnl": gain(tp1, a), "fees": entry_fee + fee(a, tp1, "T1") + fee(b + rest, price, "SL")},
+        {"name": "T2", "price": tp2, "how": "65% at T1, 25% at T2, the rest back at T1 (the stop moves there)",
+         "pnl": gain(tp1, a) + gain(tp2, b) + gain(tp1, rest),
+         "fees": entry_fee + fee(a, tp1, "T1") + fee(b, tp2, "T2") + fee(rest, tp1, "SL")},
+        {"name": "T3", "price": tp3, "how": "65% at T1, 25% at T2, 10% at T3: every target",
+         "pnl": gain(tp1, a) + gain(tp2, b) + gain(tp3, rest),
+         "fees": entry_fee + fee(a, tp1, "T1") + fee(b, tp2, "T2") + fee(rest, tp3, "T3")},
+    ]
+    for s in scen:
+        s["pnl"] = _money(s["pnl"] - s["fees"])
+        s["fees"] = _money(s["fees"], 4)
+        s["move"] = round(s["price"] - price, 2)
+    out["parts_lots"] = [round(x / cv, 6) for x in parts]
+    out["scenarios"] = scen
+    out["max_profit_usd"] = scen[3]["pnl"]
+    out["max_loss_usd"] = _money(-scen[0]["pnl"])
+    return out
+
+
+def open_futures(coin, lots, confirm=False, phrase=None, user=None):
+    """The futures trade now through price_triggers.trade_now. Returns {ok, status, message, trigger}."""
+    if not _open_lock.acquire(blocking=False):
+        raise TradeError("Another Ask AI trade is being placed - wait a moment.")
+    try:
+        q = quote_futures(coin, lots)
+        if q["problems"]:
+            raise TradeError(" ".join(q["problems"]))
+        if q["mode"] == "live":
+            _check_live(confirm, phrase)
+        t1, t2, t3 = q["ai_targets"]
+        try:
+            row = pt.trade_now(q["symbol"], q["side"], q["stop_loss"], t1, note=f"Ask AI {q['coin']} ({q['timeframe']})",
+                               created_by=user, take_profit_2=t2, take_profit_3=t3, source=SOURCE,
+                               size=q["units"])
+        except pt.TriggerError as e:
+            raise TradeError(str(e))
+        ok = row.get("status") == "triggered"
+        return {"ok": ok, "status": row.get("status"), "message": row.get("result"), "trigger": row}
+    finally:
+        _open_lock.release()
