@@ -7,7 +7,9 @@ GET  /ask-ai/jobs/{id} the job: per coin its stage (waiting / reading the market
 GET  /ask-ai/last      the last finished run (any signed-in user): kept in app_settings "ask_ai_last"
 Uses the AI saved on the AI settings page (trade_controls); one run at a time.
 
-Take trade (ask_ai_trade.py) - the site's mode (paper / live); live needs confirm + the phrase "TRADE LIVE":
+Take trade (ask_ai_trade.py) - the site's mode (paper / live); live needs confirm + the phrase "TRADE LIVE"; the
+two opens are refused (400) outside 12:00-16:30 IST, and both quotes carry take_window (open, from, to, now,
+closes_at / opens_at):
 GET  /ask-ai/trade/quote?coin=&lots=&sl_above=&sl_below=  the card's option trade priced now: lots that risk the
                        risk per trade, max profit / loss, and P&L if the coin reached T1 / T2 / T3 / the stop now
 POST /ask-ai/trade/open      {coin, lots, sl_above?, sl_below?, confirm?, phrase?}  (admin)
