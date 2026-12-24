@@ -34,6 +34,7 @@ targets not hit yet (live: their limit orders are replaced, same sizes).
 """
 import json
 import threading
+import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
@@ -44,6 +45,7 @@ import delta_costs
 import risk_manager as rm
 from delta_broker import DeltaBroker, DeltaBrokerError
 import strategy_bu
+import trail_rules
 from trade_rules import (EXIT_REASONS, TARGET_SPLITS, past_level, split_contracts, split_units, stop_reason,
                          trailing_stop)
 
@@ -175,7 +177,7 @@ def _manage_by_price(pos, price, paper):
 
         if _stop_hit(side, price, stop):
             reason = "LOCK_STOP" if hit == 0 and _lock_of(pos) and stop != (pos.get("initial_stop_loss") or stop) \
-                else stop_reason(hit)
+                else stop_reason(hit, _trailed(pos))
             # Paper: a stop-market order fills at the market - Delta's best bid (long) / ask (short)
             # now, so a gap past the stop costs the gap. Legacy live bookkeeping keeps the stop level.
             fill, src = delta_costs.touch(symbol, _closing_side(side), fallback=price) if paper else (stop, "stop")
@@ -268,7 +270,7 @@ def _manage_live(pos, broker, price=None):
         fill, fee = delta_costs.order_fill(None, stop_state)
         price = fill or float(pos["stop_loss"])
         _cancel_targets(broker, product_id, ids, hit)
-        reason = stop_reason(hit)
+        reason = stop_reason(hit, _trailed(pos))
         pnl = rm.close_position(symbol, price, reason, is_paper=False, exit_fee=fee)
         if pnl is not None:
             events.append(_event(symbol, "CLOSE", reason, f"LIVE stop filled @ {price:g} ({reason}), P&L {pnl:.2f}", pnl))
@@ -340,6 +342,106 @@ def _manage_live(pos, broker, price=None):
     return events
 
 
+# ---------------------------------------------------------------- trailing stop-loss
+# Optional per strategy (trail_rules.py, taken at the entry: positions.trail_atr / trail_tf). After T1, at each close
+# of the strategy's candle (1H; Build-up break 4H) the stop moves to close -/+ trail_atr x ATR(14) when that is
+# tighter, as the backtest does at the same close (strategy_core.step_exits). The steps (entry after T1, T1 after T2)
+# stay. trail_at = the close time of the last candle applied: set to the moment T1 is booked (the check right after
+# the target, in the same pass), so the first candle applied is the one T1 was hit in, as in the backtest.
+CANDLE_RETRY_SEC = 20       # a candle Delta has not served yet is asked for again after this long
+CANDLES_KEPT = 40           # candles read for the ATR (14 needed)
+_candles = {}               # (symbol, tf) -> {"df": closed candles, "upto": newest close (epoch s), "tried": monotonic}
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _trailed(pos):
+    """The current stop is the one the ATR trail set (the stop hit is then TRAIL_STOP)."""
+    ts_ = pos.get("trail_stop")
+    return ts_ is not None and pos.get("stop_loss") is not None and abs(float(pos["stop_loss"]) - float(ts_)) <= \
+        1e-9 * max(1.0, abs(float(ts_)))
+
+
+def _closed_candles(symbol, tf, now):
+    """The symbol's tf candles that have closed by `now`, oldest first (datetime = the candle's open, UTC).
+    Cached: Delta is asked again only once a newer candle has closed (at most every CANDLE_RETRY_SEC until it
+    serves it). None when never read."""
+    sec = trail_rules.TF_SECONDS[tf]
+    due = int(now.timestamp()) // sec * sec            # close time of the newest candle that has closed
+    c = _candles.get((symbol, tf))
+    if c and (c["upto"] >= due or time.monotonic() - c["tried"] < CANDLE_RETRY_SEC):
+        return c["df"]
+    import fetch_data
+    tried = time.monotonic()
+    try:
+        df = fetch_data.fetch_candles(symbol, tf, sec * CANDLES_KEPT)
+    except Exception as e:
+        app_logger.log_warning("exits", f"{symbol}: {tf} candles for the trailing stop not read ({e})")
+        _candles[(symbol, tf)] = {"df": c["df"] if c else None, "upto": c["upto"] if c else 0, "tried": tried}
+        return c["df"] if c else None
+    ends = df["datetime"].map(lambda d: int(d.timestamp()) + sec)
+    df = df[ends <= int(now.timestamp())].reset_index(drop=True)   # the forming candle is not closed
+    upto = int(df["datetime"].iloc[-1].timestamp()) + sec if len(df) else 0
+    _candles[(symbol, tf)] = {"df": df, "upto": upto, "tried": tried}
+    return df
+
+
+def _atr_trail(pos, price, broker):
+    """Moves the stop of a position with the trailing stop-loss on, once per closed candle after T1. Returns events."""
+    symbol, side = pos["symbol"], pos["side"]
+    hit = int(pos.get("targets_hit") or 0)
+    if hit < 1 or hit >= 3 or not pos.get("trail_atr"):
+        return []
+    now = _now()
+    if pos.get("trail_at") is None:          # T1 was just booked: candles closing from now on apply
+        rm.update_position(symbol, trail_at=now)
+        return []
+    tf = pos.get("trail_tf") or "1h"
+    if tf not in trail_rules.TF_SECONDS:
+        return []
+    df = _closed_candles(symbol, tf, now)
+    if df is None or len(df) < trail_rules.ATR_N + 1:
+        return []
+    sec = trail_rules.TF_SECONDS[tf]
+    last = df.iloc[-1]
+    closed_at = last["datetime"].to_pydatetime() + timedelta(seconds=sec)
+    trail_at = pos["trail_at"]
+    if trail_at.tzinfo is None:
+        trail_at = trail_at.replace(tzinfo=timezone.utc)
+    if closed_at <= trail_at:
+        return []
+    close = float(last["close"])
+    atr = trail_rules.atr_of(df)[-1]
+    x = float(pos["trail_atr"])
+    stop = float(pos["stop_loss"])
+    new = trail_rules.atr_stop(side == "buy", close, atr, stop, x)
+    if atr is None or new == stop:
+        rm.update_position(symbol, trail_at=closed_at)
+        return []
+    what = (f"trailing stop: the {tf.upper()} candle closed {close:g} (ATR(14) {atr:g}) - stop moved {stop:g} -> "
+            f"{new:g} (close {'-' if side == 'buy' else '+'} {x:g} x ATR)")
+    if broker is None:                       # paper (and legacy live bookkeeping): the stop is ours
+        rm.update_position(symbol, stop_loss=new, trail_at=closed_at, trail_stop=new)
+        return [_event(symbol, "TRAIL", "ATR", what[0].upper() + what[1:], None, new_stop=new, atr=atr, close=close)]
+    ids = _ids(pos)
+    try:
+        new_order = broker.replace_stop(ids.get("product_id"), (ids.get("stop_loss") or {}).get("id"),
+                                        int(pos["size"]), side, new)
+    except DeltaBrokerError as e:
+        # replace_stop already closed the rest at market (a live position is never left without a stop).
+        _cancel_targets(broker, ids.get("product_id"), ids, hit)
+        close_px, close_fee = delta_costs.order_fill(broker, getattr(e, "close_order", None))
+        pnl = rm.close_position(symbol, close_px or price or stop, "STOP_MOVE_FAILED", is_paper=False,
+                                exit_fee=close_fee)
+        app_logger.log_error("exits", f"{symbol}: trailing stop move failed: {e}")
+        return [_event(symbol, "CLOSE", "STOP_MOVE_FAILED", str(e), pnl)]
+    ids["stop_loss"] = new_order
+    rm.update_position(symbol, stop_loss=new, order_ids=ids, trail_at=closed_at, trail_stop=new)
+    return [_event(symbol, "TRAIL", "ATR", "LIVE " + what, None, new_stop=new, atr=atr, close=close)]
+
+
 # ---------------------------------------------------------------- entry points
 def manage_position(pos, price, broker=None):
     """Applies the exit rules to one open position. Returns a list of events."""
@@ -351,7 +453,8 @@ def manage_position(pos, price, broker=None):
             return []
         paper = _paper(pos)
         ids = _ids(pos)
-        if not paper and ids.get("multi_target"):
+        live = not paper and ids.get("multi_target")
+        if live:
             if broker is None:
                 creds = cs.load_credentials()
                 if not creds:
@@ -363,6 +466,13 @@ def manage_position(pos, price, broker=None):
         else:
             events = _manage_by_price(pos, price, paper)
         pos = rm.get_open_position(pos["symbol"])
+        if pos is not None and pos.get("trail_atr"):
+            try:
+                events += _atr_trail(pos, price, broker if live else None)
+            except Exception as e:   # never stops the other exits; tried again on the next check
+                app_logger.log_error("exits", f"{pos['symbol']}: trailing stop-loss check failed: {e}",
+                                     {"trace": traceback.format_exc()[-1500:]})
+            pos = rm.get_open_position(pos["symbol"])
         if pos is not None and price is not None and _expired(pos):
             events += _time_exit(pos, price, paper, ids, broker)
         return events

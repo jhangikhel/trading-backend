@@ -42,6 +42,7 @@ import delta_costs
 import exit_manager
 import liq_guard
 import strategy_core
+import trail_rules
 from smc import SMC
 from strategy_pa import PriceAction
 from strategy_bo import Breakout
@@ -299,7 +300,7 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
         fill, src = delta_costs.touch(symbol, side, fallback=price)
         rm.open_position(symbol, side, fill, sl, t1, size, order_ids={"paper": True, **tags},
                          take_profit_2=t2, take_profit_3=t3, strategy=strategy.name, leverage=leverage,
-                         profit_lock=filled.get("profit_lock"))
+                         profit_lock=filled.get("profit_lock"), trail=trail_rules.futures_trail(strategy.name, cfg))
         guard = liq_guard.after_paper_entry(symbol, cfg)
         text = (f"[{strategy.label}] PAPER {side.upper()} {symbol} @ {fill:.4f} (Delta's {src}; mark {price:.4f}) "
                 f"{levels} size={size:.6f} "
@@ -331,7 +332,8 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
     entry = fill or price
     rm.open_position(symbol, side, entry, sl, t1, lots, order_ids=order_resp, take_profit_2=t2, take_profit_3=t3,
                      strategy=strategy.name, leverage=leverage, profit_lock=filled.get("profit_lock"),
-                     entry_fee=fee, fee_src="delta" if fee is not None else None)
+                     entry_fee=fee, fee_src="delta" if fee is not None else None,
+                     trail=trail_rules.futures_trail(strategy.name, cfg))
     guard = liq_guard.verify_after_fill(broker, symbol, cfg)
     at = f"{entry:.4f} (Delta's fill; mark {price:.4f})" if fill else f"~{price:.4f} (mark; Delta reported no fill yet)"
     text = (f"[{strategy.label}] LIVE {side.upper()} {symbol} @ {at} {levels} lots={lots} "

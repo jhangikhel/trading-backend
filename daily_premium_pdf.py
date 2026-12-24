@@ -114,8 +114,8 @@ def _example_table(r, P):
     cv = bt.CONTRACT_VALUE[r["underlying"]]
     lots = r["lots"]
     entry = datetime.fromisoformat(r["entry_time"]).astimezone(IST).strftime("%d %b %Y %H:%M IST")
-    if r["reason"] == "TAKE_PROFIT":
-        res = (f"take profit at {datetime.fromisoformat(r['exit_time']).astimezone(IST).strftime('%H:%M IST')}: "
+    if r["reason"] in ("TAKE_PROFIT", "PROFIT_LOCK"):
+        res = (f"{'take profit' if r['reason'] == 'TAKE_PROFIT' else 'profit lock'} at {datetime.fromisoformat(r['exit_time']).astimezone(IST).strftime('%H:%M IST')}: "
                f"bought back for {r['exit_cost']:.2f} (incl. fees)")
     else:
         res = f"held to 17:30, settled at {r['settle']:,.1f}: paid {r['exit_cost']:.2f} of the {r['width']:g} width"
@@ -364,7 +364,8 @@ def build_pdf(report, path=None):
     for tr in trades:
         entry_t = datetime.fromisoformat(tr["entry_time"]).astimezone(IST).strftime("%H:%M")
         exit_t = datetime.fromisoformat(tr["exit_time"]).astimezone(IST).strftime("%H:%M")
-        tag = {"TAKE_PROFIT": "TP", "STOP_LOSS": "SL", "DEFAULT_STOP": "SL", "EXPIRY": "exp", "DAILY_STOP": "DS"}.get(tr["reason"], "")
+        tag = {"TAKE_PROFIT": "TP", "STOP_LOSS": "SL", "DEFAULT_STOP": "SL", "EXPIRY": "exp", "DAILY_STOP": "DS",
+               "PROFIT_LOCK": "PL"}.get(tr["reason"], "")
         fl = tr.get("fills") or []
         short = next((f for f in fl if f["action"] == "sell"), None)
         long_ = next((f for f in fl if f["action"] == "buy"), None)

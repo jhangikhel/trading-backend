@@ -103,6 +103,7 @@ import daily_premium_bt as bt
 import db
 import options_market as om
 import risk_manager as rm
+import trail_rules
 from db import ic_settings, ic_trades
 
 COINS = ("BTC", "ETH")
@@ -719,6 +720,7 @@ class CondorSection:
                 legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
                 max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), adjustments=0, note=note,
                 capital_usd=p.get("capital"),
+                plock=trail_rules.enabled(self.key) if status == "open" else None,
                 opened_at=db.now_utc(), closed_at=None if status == "open" else db.now_utc()))
             return r.inserted_primary_key[0]
 
@@ -833,11 +835,28 @@ class CondorSection:
                          f"Take profit: the profit reached {tp:.0%} of the credit.")
         elif sl and pnl <= -sl * t.credit:
             self._finish(t, "stop_loss", spot, _exit_prices(t, open_names), f"Stop-loss: the loss reached {sl:g} x the credit.")
+        elif tp and sl and t.plock and self._profit_lock(t, pnl):
+            pass                          # closed by the profit lock
         elif s["adjust"] == "close" and (exp - now).total_seconds() > LAST_HOUR:
             side = tested_side(t.structure or "ic", t.legs, spot, t.expected_move, float(s["trigger"]))
             if side:
                 self._adjust(t, side, spot)
         self._checked[t.id] = bar
+
+    def _profit_lock(self, t, pnl):
+        """The optional profit lock (trail_rules.py) on this 5-minute candle: keeps the best profit on the trade
+        and closes it (True) once the profit falls LOCK_GIVEBACK of the credit below that best."""
+        best, close = trail_rules.lock_check(pnl, t.credit, t.plock_best)
+        if best != t.plock_best:
+            T = self.trades_t
+            with db.begin() as conn:
+                conn.execute(update(T).where(T.c.id == t.id, T.c.status == "open").values(plock_best=best))
+        if not close:
+            return False
+        open_names = {l["leg"] for l in _open_legs(t)}
+        self._finish(t, "take_profit", om.spot(t.underlying), _exit_prices(t, open_names),
+                     trail_rules.lock_text(best, pnl / t.credit if t.credit else 0.0) + ".")
+        return True
 
     def close_trade(self, tid, why="Closed by hand."):
         """Close an open paper trade at the live bid/ask."""
@@ -859,7 +878,8 @@ class CondorSection:
         rules = {k: s.get(k) for k in self.defaults
                  if k not in ("enabled", "pause_days", "capital_pct", "account_usd", "max_lots") + IV_KEYS}
         return (day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
-                + str(bt.liq_close_at()))   # the backtest's paper liquidation estimate
+                + str(bt.liq_close_at())    # the backtest's paper liquidation estimate
+                + str(trail_rules.enabled(self.key)))   # the optional profit lock
 
     def pause_window(self, entry):
         """(last expiry day 'YYYY-MM-DD' the pause for an entry at `entry` measures, when it can be worked out).

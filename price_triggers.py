@@ -63,6 +63,7 @@ from delta_broker import DeltaBroker, DeltaBrokerError
 from trade_rules import MIN_T1_R, default_targets, enforce_min_reward, split_contracts, validate_targets
 import exit_manager
 import liq_guard
+import trail_rules
 
 CHECK_SECONDS = 15
 SYMBOLS = list(fetch_data.ASSETS.keys())
@@ -361,7 +362,8 @@ def _execute(t, price, size=None):
         # A market order: filled at Delta's best ask (buy) / bid (sell) now (the mark if Delta has no quote).
         fill, src = delta_costs.touch(symbol, side, fallback=price)
         rm.open_position(symbol, side, fill, sl, tp, size, order_ids={"paper": True, **tags},
-                         take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=leverage)
+                         take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=leverage,
+                         trail=trail_rules.futures_trail(source, cfg))
         guard = liq_guard.after_paper_entry(symbol, cfg)
         text = (f"PAPER {side.upper()} {symbol} @ {fill:g} (Delta's {src}; mark {price:g}) "
                 f"(trigger {t['condition']} {t['trigger_price']:g}) "
@@ -399,7 +401,8 @@ def _execute(t, price, size=None):
     entry = fill or price
     rm.open_position(symbol, side, entry, sl, tp, lots, order_ids={**order_resp, **tags},
                      take_profit_2=tp2, take_profit_3=tp3, strategy=source, leverage=leverage,
-                     entry_fee=fee, fee_src="delta" if fee is not None else None)
+                     entry_fee=fee, fee_src="delta" if fee is not None else None,
+                     trail=trail_rules.futures_trail(source, cfg))
     guard = liq_guard.verify_after_fill(broker, symbol, cfg)
     at = f"{entry:g} (Delta's fill; mark {price:g})" if fill else f"~{price:g} (mark; Delta reported no fill yet)"
     text = (f"LIVE {side.upper()} {symbol} @ {at} (trigger {t['condition']} {t['trigger_price']:g}) "

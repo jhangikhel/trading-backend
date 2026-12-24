@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS ai_trades (
 	margin_usd FLOAT(53), 
 	margin_src VARCHAR(8), 
 	margin_at DATETIME(6), 
+	plock BOOL, 
+	plock_best FLOAT, 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -143,6 +145,8 @@ CREATE TABLE IF NOT EXISTS dp_trades (
 	margin_usd FLOAT(53), 
 	margin_src VARCHAR(8), 
 	margin_at DATETIME(6), 
+	plock BOOL, 
+	plock_best FLOAT, 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -182,6 +186,8 @@ CREATE TABLE IF NOT EXISTS gc_trades (
 	margin_usd FLOAT(53), 
 	margin_src VARCHAR(8), 
 	margin_at DATETIME(6), 
+	plock BOOL, 
+	plock_best FLOAT, 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -221,6 +227,8 @@ CREATE TABLE IF NOT EXISTS ic_trades (
 	margin_usd FLOAT(53), 
 	margin_src VARCHAR(8), 
 	margin_at DATETIME(6), 
+	plock BOOL, 
+	plock_best FLOAT, 
 	PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -501,6 +509,10 @@ CREATE TABLE IF NOT EXISTS positions (
 	entry_fee FLOAT(53), 
 	fee_src VARCHAR(8), 
 	funding_since DATETIME(6), 
+	trail_atr FLOAT(53), 
+	trail_tf VARCHAR(4), 
+	trail_at DATETIME(6), 
+	trail_stop FLOAT(53), 
 	PRIMARY KEY (symbol)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

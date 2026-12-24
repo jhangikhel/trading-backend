@@ -32,6 +32,7 @@ import pandas as pd
 
 import analysis_store
 import plan_cache
+import trail_rules
 from analyze import compute_rsi, compute_volume_ma, ema, find_swings
 from fetch_data_range import DATA_BACKTEST_ROOT, fetch_range_for_backtest, to_unix
 from trade_rules import (EXIT_REASONS, GST, TARGET_SPLITS, enforce_min_reward, stop_reason, trade_fees,
@@ -345,8 +346,11 @@ def lock_stop(side_buy, entry, initial_sl, lock, current_stop, best_price):
 GAP_FILLS = True   # a stop gapped past fills at the bar's open (False: at the stop, the old model; for comparisons)
 
 
-def step_exits(trade, bar, i, now, hold_bars=MAX_HOLD_BARS):
+def step_exits(trade, bar, i, now, hold_bars=MAX_HOLD_BARS, trail=None):
     """Applies one 1H bar to an open backtest trade. True when it's done.
+    trail: (close, ATR(14)) of the strategy candle that closes with this bar, for a trade with the optional
+    trailing stop-loss (trade["trail_atr"], trail_rules.py): after T1 the stop moves to close -/+ trail_atr x ATR
+    at that close when tighter, in force from the next bar (live: exit_manager._atr_trail at the same close).
     The stop is checked first (conservative); a profit lock reached in this bar
     takes effect from the next bar. A bar that OPENS past the stop fills it at
     the open (a stop-market order fills at the market after a gap); if that
@@ -366,7 +370,8 @@ def step_exits(trade, bar, i, now, hold_bars=MAX_HOLD_BARS):
         else:
             if fill != stop:
                 trade["gap_fill"] = True
-            _exit_part(trade, "LOCK_STOP" if locked else stop_reason(trade["targets_hit"]), fill,
+            trailed = trade.get("trail_stop") is not None and stop == trade["trail_stop"]
+            _exit_part(trade, "LOCK_STOP" if locked else stop_reason(trade["targets_hit"], trailed), fill,
                        trade["remaining"], now)
     else:
         levels = (trade["t1"], trade["t2"], trade["t3"])
@@ -382,6 +387,12 @@ def step_exits(trade, bar, i, now, hold_bars=MAX_HOLD_BARS):
         if trade.get("profit_lock") and trade["targets_hit"] == 0 and trade["remaining"] > 1e-12:
             trade["current_sl"] = lock_stop(up, trade["entry_price"], trade["sl"], trade["profit_lock"],
                                             trade["current_sl"], bar["high"] if up else bar["low"])
+        if trail is not None and trade.get("trail_atr") and 1 <= trade["targets_hit"] < 3 \
+                and trade["remaining"] > 1e-12:
+            new = trail_rules.atr_stop(up, trail[0], trail[1], trade["current_sl"], trade["trail_atr"])
+            if new != trade["current_sl"]:
+                trade["current_sl"] = trade["trail_stop"] = new
+                trade["trail_moves"] = trade.get("trail_moves", 0) + 1
     if trade["remaining"] > 1e-12 and bars_held >= hold_bars:
         _exit_part(trade, "TIME", bar["close"], trade["remaining"], now)
     if trade["remaining"] <= 1e-12:
@@ -445,7 +456,8 @@ def cooldown_until(strategy, closed):
     return until
 
 
-def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h", entry="market", min_stop_pct=None):
+def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h", entry="market", min_stop_pct=None,
+                    trail_atr=None):
     """Walk-forward replay of one symbol. Returns (trades, rejected_by_filters,
     decisions): decisions has one row per evaluated bar (decide()) plus one per
     partial/final exit, worded like the live decision log.
@@ -454,7 +466,9 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h",
     (4H + 1D) - df_1h / df_4h then hold that pair. entry: "market" (live: at
     the confirming candle's close) or "limit" (research: a limit order at the
     signal level - setup["limit_price"], else its entry level - that fills if
-    the price comes back to it within LIMIT_BARS candles; maker fee)."""
+    the price comes back to it within LIMIT_BARS candles; maker fee).
+    trail_atr: the optional trailing stop-loss (trail_rules.py), the ATR multiple, None = off: after T1 the stop
+    follows trail_atr x ATR(14) of the bars (1H; 4H for "4h") at each bar close."""
     if hasattr(strategy, "set_ltf"):
         strategy.set_ltf(df_15m)
     win = _Windows(df_1h, df_4h, TIMEFRAMES[timeframe]["htf_len"])
@@ -468,10 +482,18 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h",
     # each 15m candle of the hour; entry at the first confirmed candle's close.
     by_hour = (prepare_15m(df_15m) if timeframe == "1h" and getattr(strategy, "entry_tf", "1h") == "15m"
                and df_15m is not None else None)
+    atrs = trail_rules.atr_of(win.df_1h) if trail_atr else None
+
+    def trail_at(i):
+        """(close, ATR) of bar i for the trailing stop (None when off)."""
+        return (float(win.df_1h["close"].iloc[i]), atrs[i]) if atrs is not None else None
 
     def opened(setup, when, i, order="market"):
-        return {"symbol": symbol, "strategy": strategy.name, "entry_time": str(when), "entry_bar": i, **setup,
-                "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0, "exits": [], "entry_order": order}
+        t = {"symbol": symbol, "strategy": strategy.name, "entry_time": str(when), "entry_bar": i, **setup,
+             "current_sl": setup["sl"], "remaining": 1.0, "targets_hit": 0, "exits": [], "entry_order": order}
+        if trail_atr:
+            t["trail_atr"] = float(trail_atr)
+        return t
 
     def closed_now():
         nonlocal open_trade, pause_until
@@ -484,7 +506,7 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h",
         now = bar["datetime"]
         if open_trade is not None:
             before = len(open_trade["exits"])
-            closed = step_exits(open_trade, bar, i, now)
+            closed = step_exits(open_trade, bar, i, now, trail=trail_at(i))
             for ex in open_trade["exits"][before:]:
                 decisions.append({"bar_time": str(now), "symbol": symbol, "strategy": strategy.name,
                                   "action": f"CLOSE_{ex['reason']}", "side": open_trade["side"], "price": ex["price"],
@@ -551,7 +573,8 @@ def simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m=None, timeframe="1h",
                     open_trade = opened(setup, sub["datetime"], i)
                     if subs is not None:            # rest of the entry hour on its 15m candles
                         for later in subs[subs.index(sub) + 1:]:
-                            if step_exits(open_trade, later, i, later["datetime"]):
+                            if step_exits(open_trade, later, i, later["datetime"],
+                                          trail=trail_at(i) if later is subs[-1] else None):
                                 closed_now()
                                 break
                     break
@@ -570,7 +593,7 @@ def load_ltf(data_dir, symbol):
 
 
 def _simulate_job(job):
-    strategy, symbol, data_dir, timeframe, entry, min_stop_pct = job
+    strategy, symbol, data_dir, timeframe, entry, min_stop_pct, trail_atr = job
     try:
         df_1h, df_4h = _load_pair(data_dir, symbol, timeframe)
     except FileNotFoundError:
@@ -579,7 +602,7 @@ def _simulate_job(job):
         return [], 0, []
     df_15m = (load_ltf(data_dir, symbol) if timeframe == "1h" and getattr(strategy, "needs_ltf", False) else None)
     return simulate_symbol(strategy, symbol, df_1h, df_4h, df_15m, timeframe=timeframe, entry=entry,
-                           min_stop_pct=min_stop_pct)
+                           min_stop_pct=min_stop_pct, trail_atr=trail_atr)
 
 
 def _pct(rate):
@@ -600,11 +623,12 @@ def fees_note(limit, symbols):
             f" - {rates}.")
 
 
-def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entry="market"):
+def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entry="market", trail="saved"):
     """Fetches history, simulates every symbol, applies compounding sizing and
     stores the run (analysis_store). Returns (summary, trades, equity_curve, dir).
     timeframe: "1h" (live) / "15m" / "4h" - see TIMEFRAMES. entry: "market"
-    (live) or "limit" (research)."""
+    (live) or "limit" (research). trail: the optional trailing stop-loss - "saved" = the strategy's setting
+    (Settings -> Risk management, as live), True / False = on (1 x ATR) / off, or an ATR multiple."""
     if timeframe not in TIMEFRAMES:
         raise ValueError(f"timeframe must be one of {list(TIMEFRAMES)}")
     if run_id is None:
@@ -623,7 +647,13 @@ def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entr
         min_stop = float(rm.get_config().get("min_stop_pct") or 0)
     except Exception:
         min_stop = 0.0
-    jobs = [(strategy, symbol, data_dir, timeframe, entry, min_stop) for symbol in SYMBOLS]
+    if trail == "saved":
+        trail_atr = trail_rules.futures_trail(strategy.name)[0]
+    elif trail is True:
+        trail_atr = trail_rules.ATR_X
+    else:
+        trail_atr = float(trail) if trail else None
+    jobs = [(strategy, symbol, data_dir, timeframe, entry, min_stop, trail_atr) for symbol in SYMBOLS]
     workers = max(1, min(len(jobs), os.cpu_count() or 1))
     results = None
     if workers > 1:
@@ -671,6 +701,10 @@ def run_backtest(strategy, from_date, to_date, run_id=None, timeframe="1h", entr
     summary.update({"run_id": run_id, "from_date": from_date, "to_date": to_date,
                     "timeframe": timeframe, "timeframe_label": TIMEFRAMES[timeframe]["label"], "entry_type": entry,
                     "min_stop_pct": min_stop,
+                    "trailing_sl": ({"atr_x": trail_atr, "atr_n": trail_rules.ATR_N,
+                                     "trail_stops": sum(1 for t in all_trades if t.get("final_exit") == "TRAIL_STOP"),
+                                     "moves": sum(t.get("trail_moves", 0) for t in all_trades)}
+                                    if trail_atr else None),
                     "signals_rejected_by_filters": rejected,
                     "total_fees": round(sum(t.get("fees", 0) for t in all_trades), 2),
                     "fees_note": fees_note(entry == "limit", sorted({t.get("symbol") for t in all_trades if t.get("symbol")}))})

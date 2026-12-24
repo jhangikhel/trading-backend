@@ -52,6 +52,7 @@ import price_triggers as pt
 import risk_manager as rm
 import trade_controls as tc
 import trading_scheduler as ts
+import trail_rules
 from db import ai_trades, option_positions
 from trade_rules import (MIN_T1_R, TARGET_SPLITS, default_targets, enforce_min_reward, split_contracts,
                          validate_targets)
@@ -68,6 +69,7 @@ STOP_SIDES = {"call_spread": ("above",), "put_spread": ("below",),
 _open_lock = threading.Lock()
 _pass_lock = threading.Lock()
 _last_pass = {"at": 0.0, "warned": 0.0}
+_plock_bar = {}                   # {trade id: 5-minute candle of the last profit-lock check}
 
 
 class TradeError(Exception):
@@ -533,7 +535,8 @@ def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=
         _update(tid, status="open", legs=filled, credit=credit, fees_usd=fees,
                 max_profit_usd=credit * cv * n - fees, max_loss_usd=(q["width"] - credit) * cv * n + fees,
                 capital_usd=q.get("equity"), margin_usd=mg, margin_src="estimate" if mg is not None else None,
-                margin_at=db.now_utc() if mg is not None else None)
+                margin_at=db.now_utc() if mg is not None else None,
+                plock=trail_rules.enabled("ask_ai_options"))   # the optional profit lock, kept by the trade
         stops = (", ".join(x for x in (f"stop above {q['sl_above']:g}" if q["sl_above"] else "",
                                        f"stop below {q['sl_below']:g}" if q["sl_below"] else "") if x) or "no stop")
         stops += ", " + (", ".join(x for x in (f"target above {q['tp_above']:g}" if q["tp_above"] else "",
@@ -599,7 +602,8 @@ def _claim(tid):
 
 def close_trade(tid, why="manual", spot=None):
     """Closes every leg still open now: paper at Delta's touch (buy back at the ask, sell at the bid) with its
-    fee, live with the opposite Delta orders (shorts first). why: manual / stop_loss / take_profit."""
+    fee, live with the opposite Delta orders (shorts first). why: manual / stop_loss / take_profit /
+    profit_lock (booked as take_profit)."""
     if not _claim(tid):
         r = _get(tid)
         raise TradeError(f"Ask AI trade #{tid} is {r.status}, not open.")
@@ -638,12 +642,14 @@ def close_trade(tid, why="manual", spot=None):
         app_logger.log_warning("ask_ai", text)
         raise TradeError(text)
     pnl, fees = _pnl(legs)
-    status = why if why in ("stop_loss", "take_profit") else "closed"
+    status = "take_profit" if why == "profit_lock" else why if why in ("stop_loss", "take_profit") else "closed"
     _update(tid, status=status, legs=legs, pnl_usd=pnl, fees_usd=fees, closed_at=db.now_utc())
-    how = {"stop_loss": "at the stop", "take_profit": "at the target"}.get(why, "by hand")
+    how = {"stop_loss": "at the stop", "take_profit": "at the target",
+           "profit_lock": "by the profit lock"}.get(why, "by hand")
     text = (f"{r.mode.upper()} Ask AI #{tid} {r.underlying} {r.structure.replace('_', ' ')} closed {how} "
             f"(coin {spot:g}): P&L {pnl:+.2f} USD after {fees:.2f} fees")
-    kind = {"stop_loss": "ASK_AI_STOP", "take_profit": "ASK_AI_TARGET"}.get(why, "ASK_AI_CLOSED")
+    kind = {"stop_loss": "ASK_AI_STOP", "take_profit": "ASK_AI_TARGET",
+            "profit_lock": "ASK_AI_PROFIT_LOCK"}.get(why, "ASK_AI_CLOSED")
     rm.log_decision(r.underlying, kind, text, {"trade_id": tid}, strategy=SOURCE)
     app_logger.log_info("ask_ai", text)
     return _row_view(_get(tid))
@@ -705,6 +711,8 @@ def monitor_pass(mark_prices=None):
                     close_trade(r.id, "stop_loss", spot=s)
                 elif (r.tp_above is not None and s >= r.tp_above) or (r.tp_below is not None and s <= r.tp_below):
                     close_trade(r.id, "take_profit", spot=s)
+                elif _profit_lock(r, now):
+                    close_trade(r.id, "profit_lock", spot=s)
             except Exception as e:
                 if time.time() - _last_pass["warned"] > 60:
                     _last_pass["warned"] = time.time()
@@ -712,6 +720,41 @@ def monitor_pass(mark_prices=None):
                                            {"traceback": traceback.format_exc()})
     finally:
         _pass_lock.release()
+
+
+def _profit_lock(r, now):
+    """The optional profit lock (trail_rules.py) of an option trade with a stop and a target: once per 5-minute
+    candle, the profit if closed now at Delta's touch (shorts bought back at the ask, longs sold at the bid; fees
+    of the open), as a share of the max profit; the best share is kept on the trade. True: close it now."""
+    if not getattr(r, "plock", None) or (r.structure or "") == "futures":
+        return False
+    if (r.sl_above is None and r.sl_below is None) or (r.tp_above is None and r.tp_below is None):
+        return False
+    if not r.max_profit_usd or r.max_profit_usd <= 0:
+        return False
+    bar = int(now.timestamp()) // trail_rules.BAR_SEC
+    if _plock_bar.get(r.id) == bar:
+        return False
+    q = om.tickers(r.underlying)
+    gross = 0.0
+    for l in r.legs or []:
+        px = l.get("exit_price")
+        if px is None:
+            t = q.get(l["symbol"]) or {}
+            px = (t.get("ask") or t.get("mark")) if l["action"] == "sell" else (t.get("bid") or 0.0)
+            if px is None:
+                return False              # no price: tried again on the next pass
+        gross += _sign(l) * (l["price"] - px) * l["cv"] * int(l.get("contracts") or 0)
+    profit = gross - sum(l.get("fee") or 0.0 for l in r.legs or [])
+    _plock_bar[r.id] = bar
+    best, close = trail_rules.lock_check(profit, r.max_profit_usd, r.plock_best)
+    if best != r.plock_best:
+        _update(r.id, plock_best=best)
+    if close:
+        text = (f"Ask AI #{r.id} {r.underlying}: "
+                + trail_rules.lock_text(best, profit / r.max_profit_usd).replace("the credit", "the max profit"))
+        rm.log_decision(r.underlying, "ASK_AI_PROFIT_LOCK", text, {"trade_id": r.id}, strategy=SOURCE)
+    return close
 
 
 LEVELS = ("sl_above", "sl_below", "tp_above", "tp_below")

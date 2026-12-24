@@ -104,6 +104,8 @@ class ConfigIn(BaseModel):
     breakout_vol_mult: float | None = Field(None, ge=0.0, le=5.0,
                                             description="Breakout candle volume >= this x average (0 = off)")
     buildup_enabled: bool | None = Field(None, description="Build-up break strategy (4H) on/off (paper only)")
+    trailing_sl: dict[str, bool] | None = Field(None, description="Trailing stop-loss per strategy, {key: on} "
+                                                "(trail_rules.KEYS; keys left out keep their setting). New trades only")
 
 
 # ---------------- Credentials ----------------
@@ -286,6 +288,17 @@ def get_config():
     return rm.get_config()
 
 
+@router.get("/trailing-sl", summary="Trailing stop-loss: each strategy's setting, labels and the rules")
+def get_trailing_sl():
+    import trail_rules as tr
+    on = tr.settings()
+    return {"futures": [{"key": k, "label": v, "on": on[k], "timeframe": tr.STRATEGY_TF.get(k, "1h")}
+                        for k, v in tr.FUTURES_KEYS.items()],
+            "options": [{"key": k, "label": v, "on": on[k]} for k, v in tr.OPTION_KEYS.items()],
+            "rules": {"atr_x": tr.ATR_X, "atr_n": tr.ATR_N, "lock_at": tr.LOCK_AT, "lock_giveback": tr.LOCK_GIVEBACK,
+                      "check_minutes": tr.BAR_SEC // 60}}
+
+
 @router.post("/config", summary="Update risk-management configuration")
 def set_config(body: ConfigIn):
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
@@ -296,6 +309,13 @@ def set_config(body: ConfigIn):
     end = updates.get("pa_entry_window_end_ist", cur.get("pa_entry_window_end_ist"))
     if start and start == end:
         raise HTTPException(400, "The entry window's start and end must differ.")
+    if "trailing_sl" in updates:
+        import trail_rules
+        unknown = set(updates["trailing_sl"]) - set(trail_rules.KEYS)
+        if unknown:
+            raise HTTPException(400, f"Unknown trailing stop-loss keys: {sorted(unknown)} "
+                                     f"(known: {', '.join(trail_rules.KEYS)})")
+        updates["trailing_sl"] = {**trail_rules.clean(cur.get("trailing_sl")), **updates["trailing_sl"]}
     rm.set_config(updates)
     bad = set(updates.get("breakout_signals") or []) - {"trendline", "level", "range", "ma200", "pattern"}
     if bad:

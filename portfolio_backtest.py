@@ -111,14 +111,18 @@ def _build(job):
     bar - from strategy_core.bars_and_plans (plan_cache), like every backtest.
     A strategy on its own candles (own_timeframe) goes in `own` instead:
     {index of the portfolio bar that closes with its candle: (that candle, the
-    plan to test it)}."""
+    plan to test it)}.
+    trails: the optional trailing stop-loss's (close, ATR(14)) at each candle close, by portfolio bar index:
+    "_" = the portfolio's candles, a strategy on its own candles under its name (only the bars its candle
+    closes with)."""
+    import trail_rules
     symbol, data_dir, timeframe, strategies = job
     try:
         df_1h, df_4h = sc._load_pair(data_dir, symbol, timeframe)
     except FileNotFoundError:
-        return symbol, {}, {}, {}
+        return symbol, {}, {}, {}, {}
     if len(df_1h) < 50 or len(df_4h) < 20:
-        return symbol, {}, {}, {}
+        return symbol, {}, {}, {}, {}
     bars, plans, own = {}, {}, {}
     for s in strategies:
         if own_timeframe(s, timeframe):
@@ -132,12 +136,15 @@ def _build(job):
         for i in range(min(sc.TRAIL_WINDOW_1H, len(rows) - 1), len(rows)):
             bars[pd.Timestamp(rows[i]["datetime"])] = (i, rows[i])
     index_at = {t: i for t, (i, _) in bars.items()}
+    atr = trail_rules.atr_of(df_1h.reset_index(drop=True))
+    trails = {"_": {i: (float(bar["close"]), atr[i]) for i, bar in bars.values()}}
     step = sc.LTF_LEN[sc.TIMEFRAMES[timeframe]["ltf"]]
     for s in strategies:
         tf = own_timeframe(s, timeframe)
         if not tf:
             continue
         own[s.name] = {}
+        trails[s.name] = {}
         try:
             df_e, df_t = sc._load_pair(data_dir, symbol, tf)
         except FileNotFoundError:
@@ -146,6 +153,11 @@ def _build(job):
             continue
         span = sc.LTF_LEN[sc.TIMEFRAMES[tf]["ltf"]]
         analysed = sc.bars_and_plans(s, symbol, df_e, df_t, timeframe=tf)
+        atr_e = trail_rules.atr_of(df_e.reset_index(drop=True))
+        for j, (cbar, _) in analysed.items():    # every own candle's close, for the trail of an open trade
+            i = index_at.get(pd.Timestamp(cbar["datetime"]) + span - step)
+            if i is not None:
+                trails[s.name][i] = (float(cbar["close"]), atr_e[j])
         for j, (_, plan) in analysed.items():
             tested = analysed.get(j + 1)         # the candle this plan tests
             if tested is None:
@@ -153,12 +165,13 @@ def _build(job):
             i = index_at.get(pd.Timestamp(tested[0]["datetime"]) + span - step)
             if i is not None:
                 own[s.name][i] = (tested[0], plan)
-    return symbol, bars, plans, own
+    return symbol, bars, plans, own, trails
 
 
 def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_loss_pct, start_equity, symbols,
-             min_stop_pct=0.0, liq_cfg=None, strategies=None, timeframe="1h"):
+             min_stop_pct=0.0, liq_cfg=None, strategies=None, timeframe="1h", trail_by=None):
     """Hour-by-hour replay. Returns (trades, decisions, curve, equity, max_dd).
+    trail_by: {strategy name: ATR multiple} of the strategies with the optional trailing stop-loss on.
     liq_cfg: the risk config whose leverage / leverage_stocks / liq_buffer_x /
     max_margin_pct the liquidation guard applies (None: no margin model).
     strategies: the ones _build analysed (default: live_strategies())."""
@@ -169,7 +182,8 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
         max_margin_pct = liq_guard.settings(liq_cfg)["max_margin_pct"]
     start = pd.Timestamp(from_date, tz="UTC")
     end = pd.Timestamp(to_unix(to_date, end_of_day=True), unit="s", tz="UTC")
-    times = sorted({t for _, bars, _, _ in symbol_data.values() for t in bars})
+    trail_by = trail_by or {}
+    times = sorted({t for _, bars, *_ in symbol_data.values() for t in bars})
     equity = peak = float(start_equity)
     max_dd = 0.0
     open_trades, trades, decisions = {}, [], []
@@ -204,7 +218,11 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                 continue
             i, bar = bars[t]
             before = len(trade["exits"])
-            done = sc.step_exits(trade, bar, i, t, hold_bars=holds.get(trade["strategy"], sc.MAX_HOLD_BARS))
+            trails = symbol_data[symbol][4]
+            trail = (trails.get(trade["strategy"]) if trade["strategy"] in trails else trails.get("_", {})).get(i) \
+                if trade.get("trail_atr") else None
+            done = sc.step_exits(trade, bar, i, t, hold_bars=holds.get(trade["strategy"], sc.MAX_HOLD_BARS),
+                                 trail=trail)
             book(trade, before, closed_at)
             if done:
                 trade["pnl"] = round(trade["pnl"], 2)
@@ -217,7 +235,7 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
         # 2. entries (live order)
         day = days.setdefault(closed_at.date(), [equity, 0.0])
         for symbol in symbols:
-            _, bars, plans, own = symbol_data[symbol]
+            _, bars, plans, own, _ = symbol_data[symbol]
             if symbol in open_trades or t not in bars:
                 continue
             i, bar = bars[t]
@@ -277,6 +295,8 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                     "equity_before": round(equity + entry_fee, 2), "pnl": -entry_fee, "fees": entry_fee,
                     **guard,
                 }
+                if trail_by.get(s.name):
+                    open_trades[symbol]["trail_atr"] = float(trail_by[s.name])
                 decisions.append({**row, "action": "ENTRY", "side": setup["side"], "price": setup["entry_price"],
                                   "reason": d["reason"].replace(f"@ {d['setup']['entry_price']:g}",
                                                                 f"@ {setup['entry_price']:g} (market at the close)")})
@@ -312,10 +332,12 @@ def guard_summary(trades, decisions):
 
 
 def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_positions=None,
-                           daily_loss_pct=None, start_equity=None, symbols=None, timeframe="1h"):
+                           daily_loss_pct=None, start_equity=None, symbols=None, timeframe="1h", trail="saved"):
     """Fetches history, replays the live portfolio and stores the run like the
     other backtests. Settings default to the live Risk Config.
-    Returns (summary, trades, equity_curve, data_dir)."""
+    trail: the optional trailing stop-loss - "saved" = each strategy's setting (as live), True / False = on / off
+    for every strategy. Returns (summary, trades, equity_curve, data_dir)."""
+    import trail_rules
     import liq_guard
     import risk_manager as rm
     cfg = rm.get_config()
@@ -336,6 +358,12 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
         "time_exit_hours": {s.name: round(hold_bars(s, timeframe) * hours, 2) for s in strategies},
         "symbols": list(symbols or sc.SYMBOLS),
     }
+    if trail == "saved":
+        trail_by = {s.name: trail_rules.futures_trail(s.name, cfg)[0] for s in strategies}
+    else:
+        trail_by = {s.name: trail_rules.ATR_X if trail else None for s in strategies}
+    trail_by = {k: v for k, v in trail_by.items() if v}
+    settings["trailing_sl"] = trail_by        # {strategy: ATR multiple} with the trailing stop-loss on
     symbols = settings["symbols"]
     portfolio = Portfolio(strategies, settings)
     if run_id is None:
@@ -354,11 +382,11 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
             built = list(pool.map(_build, jobs))
     except Exception:
         built = [_build(j) for j in jobs]
-    symbol_data = {sym: (sym, bars, plans, own) for sym, bars, plans, own in built}
+    symbol_data = {sym: (sym, bars, plans, own, trails) for sym, bars, plans, own, trails in built}
     trades, decisions, curve, equity, max_dd = simulate(
         symbol_data, from_date, to_date, settings["risk_per_trade_pct"], settings["max_concurrent_positions"],
         settings["max_daily_loss_pct"], settings["start_equity"], symbols, settings["min_stop_pct"], liq_cfg=cfg,
-        strategies=strategies, timeframe=timeframe)
+        strategies=strategies, timeframe=timeframe, trail_by=trail_by)
     summary = sc.per_hour(sc.summarize(portfolio, trades, equity, max_dd), timeframe)
     start_eq = settings["start_equity"]
     by_strategy = {}

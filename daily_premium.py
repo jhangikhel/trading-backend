@@ -58,6 +58,7 @@ import db
 import options_market as om
 import options_trading as ot
 import risk_manager as rm
+import trail_rules
 from db import dp_settings, dp_trades, option_positions
 from delta_broker import DeltaBroker
 
@@ -429,7 +430,8 @@ def _insert_trade(u, day, mode, status, p, note=None, hour=None):
             expiry=datetime.fromisoformat(p["expiry"].replace("Z", "+00:00")) if p.get("expiry") else None,
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs"), credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
-            max_profit_usd=p.get("max_profit_usd"), capital_usd=p.get("capital"), note=note, opened_at=db.now_utc()))
+            max_profit_usd=p.get("max_profit_usd"), capital_usd=p.get("capital"), note=note, opened_at=db.now_utc(),
+            plock=trail_rules.enabled("daily_premium")))
         return r.inserted_primary_key[0]
 
 
@@ -550,7 +552,7 @@ def close_trade(tid, why="manual"):
     done, errs = _close_legs(legs, t.mode, why)
     text = f"Daily Premium {t.underlying} #{tid} {why}: closed {len(done)} leg(s)" + (f"; errors: {'; '.join(errs)}" if errs else "")
     rm.log_decision(t.underlying, "DAILY_PREMIUM_CLOSE", text, {"trade_id": tid, "why": why}, strategy="daily_premium")
-    _finish_if_done(tid, "take_profit" if why == "take profit" else "closed")
+    _finish_if_done(tid, "take_profit" if why in ("take profit", "profit lock") else "closed")
     return {"ok": not errs, "message": text}
 
 
@@ -584,6 +586,27 @@ def _cost_to_close(t):
     return cost
 
 
+# ---------------------------------------------------------------- profit lock (optional, trail_rules.py)
+_plock_bar = {}     # trade id -> the 5-minute candle the lock last checked
+
+
+def _profit_lock(t, cost):
+    """The optional profit lock of a same-day trade (t.plock, taken at the entry), checked once per 5-minute
+    candle, after the take-profit, as the backtest (daily_premium_bt.simulate_day) checks it at each candle close:
+    profit = credit - the cost to close now. Keeps the best share in plock_best. Returns the note when the trade
+    must close now, else None."""
+    if not getattr(t, "plock", None) or cost is None or not t.credit:
+        return None
+    bar = int(time.time()) // trail_rules.BAR_SEC
+    if _plock_bar.get(t.id) == bar:
+        return None
+    _plock_bar[t.id] = bar
+    best, close = trail_rules.lock_check(t.credit - cost, t.credit, t.plock_best)
+    if best != t.plock_best:
+        _update_trade(t.id, plock_best=best)
+    return trail_rules.lock_text(best, (t.credit - cost) / t.credit) if close else None
+
+
 # ---------------------------------------------------------------- losing-streak pause
 _pause = {"key": None, "state": None, "running": False, "error_at": 0.0}
 
@@ -591,7 +614,8 @@ _pause = {"key": None, "state": None, "running": False, "error_at": 0.0}
 def _pause_key(s, day):
     keep = {k: s.get(k) for k in bt.DEFAULTS if k != "pause_below_avg_days"}
     return (day + json.dumps(keep, sort_keys=True, default=str) + str(s.get("pause_below_avg_days"))
-            + str(bt.liq_close_at()))   # the backtest's paper liquidation estimate
+            + str(bt.liq_close_at())    # the backtest's paper liquidation estimate
+            + str(trail_rules.enabled("daily_premium")))   # and the optional profit lock
 
 
 def _compute_pause(s, day, key):
@@ -693,6 +717,11 @@ def _pass():
         tp = float(s.get("tp") or 0)
         if tp and cost is not None and t.credit and cost <= (1 - tp) * t.credit:
             close_trade(t.id, "take profit")
+            continue
+        locked = _profit_lock(t, cost)
+        if locked:
+            _update_trade(t.id, note=f"{t.note or ''} {locked}.".strip())
+            close_trade(t.id, "profit lock")
     _follow_tracking(s)
     if not s["enabled"]:
         return
@@ -753,6 +782,8 @@ def _follow_tracking(s):
             cost = _cost_to_close(t)
             if tp and cost is not None and t.credit and cost <= (1 - tp) * t.credit:
                 why = "would have taken profit"
+            elif _profit_lock(t, cost):
+                why = "would have locked profit (profit lock)"
         if why:
             end_tracking(t, why)
 

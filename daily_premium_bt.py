@@ -66,6 +66,7 @@ import requests
 
 import delta_costs
 import dp_stop
+import trail_rules
 
 BASE = "https://api.india.delta.exchange/v2"
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_backtest", "daily_premium")
@@ -746,6 +747,8 @@ def simulate_day(u, day, s, asof=None):
         dsl_x = float(s.get("default_sl_atr") or 0)
         dsl = DefaultStop(u, day, d, legs[0], credit, te, texp, em, dsl_x) if dsl_x > 0 and len(legs) == 1 else None
         stop, stop_fill = None, None
+        # the optional profit lock (trail_rules.py, s["profit_lock"]): best profit as a share of the credit so far
+        plock, lock_best = bool(s.get("profit_lock")), None
 
         def close_at(t):
             """(buy-back cost, its fees, its half spreads) of the legs at the close of the candle starting at t,
@@ -789,6 +792,13 @@ def simulate_day(u, day, s, asof=None):
                 exit_fees, spread_out = cfees, cspread
                 exit_t = t
                 break
+            if plock:   # after the take-profit, as live (daily_premium._profit_lock), on the same candle close
+                lock_best, locked = trail_rules.lock_check(credit - cost, credit, lock_best)
+                if locked:
+                    exit_cost, reason, xt = cost + cfees, "PROFIT_LOCK", t + BAR
+                    exit_fees, spread_out = cfees, cspread
+                    exit_t = t
+                    break
             if sl_x and cost >= sl_x * credit:
                 hits += 1
                 if hits >= sl_confirm:
@@ -844,7 +854,8 @@ def simulate_day(u, day, s, asof=None):
                 "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees,
                 "exit_fees": exit_fees, "spread_cost": spread_in + spread_out, "fills": fills, "exit_cost": exit_cost, "width": width,
                 "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason,
-                "atm_iv": annual_iv(em_mkt, spot, (texp - te0) / 3600), "path": path, "default_stop": stop} \
+                "atm_iv": annual_iv(em_mkt, spot, (texp - te0) / 3600), "path": path, "default_stop": stop,
+                "profit_lock_best": lock_best if plock else None} \
             | ({"mark_time": mark_time} if mark_time else {})
     finally:
         d.save()
@@ -901,6 +912,8 @@ def select_trades(from_date, to_date, settings=None, progress=None, asof=None):
     s = {**DEFAULTS, **(settings or {})}
     if s.get("liq_close_at") is None:
         s["liq_close_at"] = liq_close_at()   # the paper liquidation estimate, from the risk settings
+    if s.get("profit_lock") is None:         # the optional profit lock: the saved setting, as live
+        s["profit_lock"] = trail_rules.enabled("daily_premium")
     unders = [u for u in s["underlyings"] if u in UNDERLYINGS] or list(UNDERLYINGS)
     d0 = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     d1, days = backtest_days(d0, to_date, [expiry_hour(x) for x in unders], asof)
@@ -1334,6 +1347,7 @@ def summarize(out, months, n_skips, start_capital, equity, max_dd, from_date, to
         "expiry_exits": sum(1 for t in out if t["reason"] == "EXPIRY"),
         "liq_guard_exits": sum(1 for t in out if t["reason"] == "LIQ_GUARD"),
         "default_stop_exits": sum(1 for t in out if t["reason"] == "DEFAULT_STOP"),
+        "profit_lock_exits": sum(1 for t in out if t["reason"] == "PROFIT_LOCK"),
         "worst_trade_pct": round(100 * min((t["pnl_usd"] / t["equity_before"] for t in out if t["equity_before"] > 0), default=0), 2),
         "skipped_days": n_skips,
         "total_fees": round(sum(t.get("fees_usd", 0) for t in out), 2),

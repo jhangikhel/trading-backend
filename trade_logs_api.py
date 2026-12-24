@@ -75,7 +75,7 @@ _EXIT_WHY = {
     "T1": "target T1", "T2": "target T2", "T3": "target T3", "SL": "stop-loss", "BE_STOP": "break-even stop",
     "T1_STOP": "trailing stop (at T1)", "TIME": "max holding time", "MANUAL": "manual close",
     "KILL_SWITCH": "kill switch", "STOP_MOVE_FAILED": "stop could not be moved",
-    "LOCK_STOP": "profit-lock stop",
+    "LOCK_STOP": "profit-lock stop", "TRAIL_STOP": "trailing stop (ATR)",
 }
 
 _TITLES = {
@@ -99,6 +99,7 @@ _TITLES = {
     "KILL_SWITCH_OPTIONS": "Kill switch - options closed",
     "CLOSE_STOP_MOVE_FAILED": "Stop could not be moved",
     "LOCK_PROFIT_LOCK": "Profit locked - stop moved into profit",
+    "TRAIL_ATR": "Trailing stop moved (ATR, after T1)",
 }
 
 

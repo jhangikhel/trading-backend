@@ -162,8 +162,11 @@ def trailing_stop(side, targets_hit, entry, t1, current_stop):
     return max(current_stop, new) if side == "buy" else min(current_stop, new)
 
 
-def stop_reason(targets_hit):
-    """Exit reason when the (trailing) stop is hit after N targets."""
+def stop_reason(targets_hit, trailed=False):
+    """Exit reason when the (trailing) stop is hit after N targets. trailed: the stop is the one the optional
+    ATR trailing stop-loss set (trail_rules.py) -> TRAIL_STOP."""
+    if trailed and targets_hit >= 1:
+        return "TRAIL_STOP"
     return {0: "SL", 1: "BE_STOP"}.get(targets_hit, "T1_STOP")
 
 

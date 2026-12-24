@@ -92,6 +92,10 @@ DEFAULT_CONFIG = {
     # until they are set on the Strategies page.
     "price_action_mode": "paper",
     "smc_mode": "paper",
+    # Trailing stop-loss per strategy (trail_rules.py; Settings -> Risk management, user request 2026-12-24):
+    # {key: true}, a key left out = off. Futures: after T1 the stop follows 1 x ATR(14) at each candle close;
+    # options: the profit lock (50% of the credit reached, closed 25% below its best). New trades only.
+    "trailing_sl": {},
 }
 
 # Scheduler strategy name -> its Off / Paper / Live config key. Breakout and Build-up break are
@@ -385,12 +389,14 @@ def last_close_time(symbol):
 
 def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order_ids=None,
                   take_profit_2=None, take_profit_3=None, strategy=None, leverage=None, profit_lock=None,
-                  entry_fee=None, fee_src=None):
+                  entry_fee=None, fee_src=None, trail=None):
     """take_profit is T1; with T2/T3 the position exits in three parts
     (exit_manager.py / trade_rules.py). Without them it's a single target.
     entry_fee: the entry's exchange fee in USD - live the commission Delta charged
     (fee_src "delta"); left out, it is Delta's taker rate for the symbol x the entry
-    value (fee_src "estimate")."""
+    value (fee_src "estimate").
+    trail: (ATR multiple, timeframe) of the trailing stop-loss (trail_rules.futures_trail), None / (None, None) = off."""
+    trail_atr, trail_tf = trail or (None, None)
     if entry_fee is None:
         paper = contracts.is_paper_position(order_ids, default=get_mode() == "paper")
         units = size if paper else size * contracts.contract_value(symbol)
@@ -403,7 +409,7 @@ def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order
             initial_stop_loss=stop_loss, targets_hit=0, strategy=strategy,
             leverage=leverage if leverage is not None else get_leverage(),
             lock_trigger_r=(profit_lock or {}).get("trigger_r"), lock_r=(profit_lock or {}).get("lock_r"),
-            entry_fee=entry_fee, fee_src=fee_src or "estimate"))
+            entry_fee=entry_fee, fee_src=fee_src or "estimate", trail_atr=trail_atr, trail_tf=trail_tf))
 
 
 def _part_margin(pos, paper, contract_value, leverage_now):

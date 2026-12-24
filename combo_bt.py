@@ -227,6 +227,7 @@ def _strategy(k, p, out, days, start_capital):
             "fees": round(sum(t.get("fees_usd", 0) for t in rows), 2),
             "spread_cost": round(sum(t.get("spread_usd", 0) for t in rows), 2),
             "take_profit_exits": sum(1 for t in rows if t["reason"] == "TAKE_PROFIT"),
+            "profit_lock_exits": sum(1 for t in rows if t["reason"] == "PROFIT_LOCK"),
             "stop_loss_exits": sum(1 for t in rows if t["reason"] in ("STOP_LOSS", "DEFAULT_STOP")),
             "default_stop_exits": sum(1 for t in rows if t["reason"] == "DEFAULT_STOP"),
             "expiry_exits": sum(1 for t in rows if t["reason"] == "EXPIRY"),

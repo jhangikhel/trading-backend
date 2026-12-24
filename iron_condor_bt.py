@@ -47,6 +47,7 @@ from datetime import datetime, timedelta, timezone
 import daily_premium_bt as bt
 import delta_costs
 import iron_condor_paper as icp
+import trail_rules
 from iron_condor_paper import IV_RANK_DAYS, LAST_HOUR, RV_HOURS, atm_iv, iv_rank, iv_size_rule, market_filters, quiet_range
 from iron_condor_paper import PAUSE_LOOKBACK_DAYS, PAUSE_LOOKBACK_MAX_DAYS, delta_settlement, index_settlement, price_from_settled
 
@@ -258,6 +259,8 @@ def simulate(bk, s, te, em, atm, up=None):
     tp, sl = float(s["tp"] or 0), float(s["sl"] or 0)
     keep = min(max(float(s.get("sl_keep") or 0), 0.0), 1.0) if sl else 0.0
     adjust = s["adjust"] == "close"
+    # the optional profit lock (trail_rules.py), only with both a take-profit and a stop, as live
+    plock, lock_best = bool(s.get("profit_lock") and tp and sl), None
     exits = {}                     # (typ, strike) -> exit price
     adj_note, reason, t_exit = None, "EXPIRY", texp
     held = []                      # bought options (typ, strike) kept after the stop, `keep` of a contract each
@@ -280,6 +283,10 @@ def simulate(bk, s, te, em, atm, up=None):
         last_ok = t
         pnl = cash - sum(c[0] for c in cc)
         hit = "TAKE_PROFIT" if tp and pnl >= tp * credit else "STOP_LOSS" if sl and pnl <= -sl * credit else None
+        if not hit and plock:      # after the take-profit and the stop, as live (CondorSection._manage)
+            lock_best, locked = trail_rules.lock_check(pnl, credit, lock_best)
+            if locked:
+                hit = "PROFIT_LOCK"
         if not hit and liq_levels and any(bk.opt(x[0], x[1]).get(t, 0.0) >= liq_levels.get((x[0], x[1]), math.inf)
                                           for x in sides):
             hit = "LIQ_GUARD"
@@ -474,6 +481,8 @@ def _section(settings, section):
     s = {**sec.defaults, **(settings or {})}
     if s.get("liq_close_at") is None:
         s["liq_close_at"] = bt.liq_close_at()   # the paper liquidation estimate, from the risk settings
+    if s.get("profit_lock") is None:           # the optional profit lock: the saved setting, as live
+        s["profit_lock"] = trail_rules.enabled(sec.key)
     return sec, s, [u for u in s["coins"] if u in sec.coins] or list(sec.coins)
 
 
@@ -534,6 +543,7 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
     sm = rep["summary"]
     sm["stop_loss_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "STOP_LOSS")
     sm["liq_guard_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "LIQ_GUARD")
+    sm["profit_lock_exits"] = sum(1 for t in rep["trades"] if t["reason"] == "PROFIT_LOCK")
     sm["adjusted_trades"] = sum(1 for t in rep["trades"] if t.get("adjusted"))
     sm["iv_sized_trades"] = sum(1 for t in rep["trades"] if t.get("size_mult", 1) < 1)
     sm["settled_on_index"] = sum(1 for t in rep["trades"] if t.get("settle_source") in ("index", "perp"))

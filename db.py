@@ -208,6 +208,14 @@ positions = Table(
     # Funding is booked up to here (null = opened_at): each closing part books what was paid or
     # received since, live from Delta's wallet, paper from Delta's funding rate (delta_costs.py).
     Column("funding_since", UtcDateTime, nullable=True),
+    # Trailing stop-loss (trail_rules.py, optional per strategy, taken at entry): after T1 the stop also follows the
+    # price at trail_atr x ATR(14) of the trail_tf candles, moved at each candle close. Null = off.
+    # trail_at: the close time of the last candle applied (first set when T1 is hit); trail_stop: the last stop the
+    # trail set (the stop hit is TRAIL_STOP while stop_loss still equals it).
+    Column("trail_atr", Money, nullable=True),
+    Column("trail_tf", String(4), nullable=True),
+    Column("trail_at", UtcDateTime, nullable=True),
+    Column("trail_stop", Money, nullable=True),
 )
 
 trades = Table(
@@ -699,6 +707,10 @@ dp_trades = Table(
     Column("margin_usd", Money, nullable=True),
     Column("margin_src", String(8), nullable=True),           # delta (read from Delta) / estimate (Delta's rates)
     Column("margin_at", UtcDateTime, nullable=True),          # when it was read / worked out
+    # Profit lock (trail_rules.py, optional per strategy, taken at entry): once the profit reached 50% of the
+    # credit, closed when it falls 25% of the credit below its best (plock_best: the best as a share of the credit).
+    Column("plock", Boolean, nullable=True),
+    Column("plock_best", Float, nullable=True),
     Index("ix_dp_trades_day", "underlying", "trade_day", "mode"),
     Index("ix_dp_trades_status", "status"),
 )
@@ -739,6 +751,10 @@ ai_trades = Table(
     Column("margin_usd", Money, nullable=True),
     Column("margin_src", String(8), nullable=True),           # delta (read from Delta) / estimate (Delta's rates)
     Column("margin_at", UtcDateTime, nullable=True),          # when it was read / worked out
+    # Profit lock (trail_rules.py, optional per strategy, taken at entry): once the profit reached 50% of the
+    # credit, closed when it falls 25% of the credit below its best (plock_best: the best as a share of the credit).
+    Column("plock", Boolean, nullable=True),
+    Column("plock_best", Float, nullable=True),
     Index("ix_ai_trades_status", "status"),
 )
 
@@ -780,6 +796,10 @@ ic_trades = Table(
     Column("margin_usd", Money, nullable=True),
     Column("margin_src", String(8), nullable=True),           # delta (read from Delta) / estimate (Delta's rates)
     Column("margin_at", UtcDateTime, nullable=True),          # when it was read / worked out
+    # Profit lock (trail_rules.py, optional per strategy, taken at entry): once the profit reached 50% of the
+    # credit, closed when it falls 25% of the credit below its best (plock_best: the best as a share of the credit).
+    Column("plock", Boolean, nullable=True),
+    Column("plock_best", Float, nullable=True),
     Index("ix_ic_trades_day", "underlying", "trade_day"),
     Index("ix_ic_trades_status", "status"),
 )
@@ -823,6 +843,10 @@ gc_trades = Table(
     Column("margin_usd", Money, nullable=True),
     Column("margin_src", String(8), nullable=True),           # delta (read from Delta) / estimate (Delta's rates)
     Column("margin_at", UtcDateTime, nullable=True),          # when it was read / worked out
+    # Profit lock (trail_rules.py, optional per strategy, taken at entry): once the profit reached 50% of the
+    # credit, closed when it falls 25% of the credit below its best (plock_best: the best as a share of the credit).
+    Column("plock", Boolean, nullable=True),
+    Column("plock_best", Float, nullable=True),
     Index("ix_gc_trades_day", "underlying", "trade_day"),
     Index("ix_gc_trades_status", "status"),
 )
