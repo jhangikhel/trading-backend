@@ -14,6 +14,10 @@ Build-up break (strategy_bu.py). On each tick, for every symbol:
      itself) - once per bar. The first strategy with a
      signal opens the position at market (one position per symbol), sized
      by the Risk Management risk %, with T1 at least 1.5x the stop distance.
+     As in the portfolio backtest, a bar is decided only at its close: not
+     if a position was open on the symbol when it closed, not once an
+     earlier strategy's entry or risk-gate skip took the symbol's turn, and
+     not when first seen long after its close (FRESH_FOR).
   4. Every decision - trade or skip, and why - goes to the decision log.
 
 SAFETY: this module NEVER places a live order unless the strategy's own mode
@@ -63,6 +67,12 @@ INTERVAL_MINUTES = 10
 # 23, ... of every hour, and a bar counts as closed only SETTLE after its close.
 SETTLE = timedelta(minutes=3)
 CYCLE_MINUTES = "3,13,23,33,43,53"
+# A closed candle is decided only while it is fresh: by the cycle 3 minutes
+# after its close, or one of the next two if those failed. A candle first seen
+# later (the scheduler stopped or the backend down for a while, a strategy just
+# switched on) is left undecided: the backtest decides a candle at its close
+# and fills at that price, not hours later.
+FRESH_FOR = timedelta(minutes=25)
 RSI_NEUTRAL = 50.0
 VOLUME_MULT = 1.0
 
@@ -220,6 +230,42 @@ def _signal(strategy, symbol, df_1h, df_4h, now):
     return strategy_core.live_signal(strategy, symbol, df_1h, df_4h, now=now)
 
 
+def _utc(t):
+    """pd.Timestamp in UTC (a naive time is UTC)."""
+    t = pd.Timestamp(t)
+    return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+
+
+def _bar_close(strategy, bar_time):
+    """When the strategy's candle that opened at bar_time closed (1H; Build-up break 4H)."""
+    tf = strategy_core.TIMEFRAMES[getattr(strategy, "timeframe", "1h")]
+    return _utc(bar_time) + strategy_core.LTF_LEN[tf["ltf"]]
+
+
+def _ago(delta):
+    minutes = int(delta.total_seconds() // 60)
+    return f"{minutes // 60}h {minutes % 60:02d}m" if minutes >= 60 else f"{minutes} min"
+
+
+def _not_to_decide(strategy, symbol, bar_time, last_close):
+    """Why the strategy must not decide this newly seen closed candle; None: decide
+    it, "" : it was decided already (the decision log has it, e.g. from before a
+    restart). The portfolio backtest decides a symbol's candle once, at its close,
+    and only if no position was open on the symbol then. last_close: when a
+    position on the symbol was last closed (rm.last_close_time)."""
+    if rm.bar_decided(symbol, strategy.name, bar_time):
+        return ""
+    close = _bar_close(strategy, bar_time)
+    late = pd.Timestamp(datetime.now(timezone.utc)) - close
+    if late > FRESH_FOR:
+        return (f"not checked: first seen {_ago(late)} after its close, too late to trade "
+                f"(the backtest decides a candle at its close)")
+    if last_close is not None and _utc(last_close) >= close:
+        return (f"not checked: a position was open on {symbol} when it closed (closed "
+                f"{_utc(last_close):%Y-%m-%d %H:%M} UTC); the backtest doesn't decide such a candle either")
+    return None
+
+
 def _mark_price(symbol):
     return float(fetch_data.fetch_ticker(symbol)["mark_price"])
 
@@ -302,7 +348,10 @@ def run_cycle():
     Exits: every open position goes through exit_manager (targets, trailing
     stop, time exit) - the price monitor also does this every 15 s.
     Entries: each strategy is evaluated ONCE per newly closed 1H bar (4H for
-    Build-up break), with exactly the backtest's rules (strategy_core.live_signal)."""
+    Build-up break), with exactly the backtest's rules (strategy_core.live_signal),
+    and only when the portfolio backtest would decide that bar (_not_to_decide;
+    an entry or risk-gate skip ends the symbol's turn on the bar for the
+    strategies after it)."""
     global _last_run
     results = []
     refresh_strategies()  # picks up the entry-window setting (header button)
@@ -360,7 +409,34 @@ def run_cycle():
             snap = _symbol_snapshots.get(symbol) or {}
             last_bars = dict(snap.get("last_bars") or {})
             decided = False
-            for strategy in STRATEGIES:
+            noted = False        # this cycle put a decision on the symbol's snapshot
+            not_checked = []     # candles left undecided this cycle, and why
+            last_close = []      # when a position on the symbol was last closed (read once, when needed)
+
+            def mark(name, bar_time):
+                last_bars[name] = bar_time
+                _symbol_snapshots[symbol] = {**(_symbol_snapshots.get(symbol) or {}), "last_bars": last_bars}
+
+            def end_turn(k, bar_time, how):
+                """An entry or risk-gate skip took the symbol's turn: the strategies after
+                it don't decide their candle that closed at the same time later either
+                (the backtest doesn't decide it). Build-up break's 4H candle closes with
+                every 4th 1H one."""
+                close = _bar_close(STRATEGIES[k], bar_time)
+                for later in STRATEGIES[k + 1:]:
+                    try:
+                        s2 = _signal(later, symbol, df_1h, df_4h, datetime.now(timezone.utc) - SETTLE)
+                        t2 = s2 and s2["bar_time"]
+                        if t2 and last_bars.get(later.name) != t2 and _bar_close(later, t2) >= close:
+                            mark(later.name, t2)
+                            why = f"not checked: {how} took {symbol}'s turn on it"
+                            not_checked.append(f"[{later.label}] {t2}: {why}")
+                            results.append({"symbol": symbol, "action": "not_checked", "strategy": later.name,
+                                            "reason": why})
+                    except Exception as e:   # never undoes the decision just made
+                        app_logger.log_warning("scheduler", f"{symbol}: {later.label}'s candle not marked: {e}")
+
+            for k, strategy in enumerate(STRATEGIES):
                 sig = _signal(strategy, symbol, df_1h, df_4h, datetime.now(timezone.utc) - SETTLE)
                 if sig is None:
                     continue
@@ -369,8 +445,21 @@ def run_cycle():
                 bias = plan.get("bias")
                 if bar_time is None or last_bars.get(strategy.name) == bar_time:
                     continue  # this closed bar was already evaluated for this strategy
-                last_bars[strategy.name] = bar_time
-                _symbol_snapshots[symbol] = {**(_symbol_snapshots.get(symbol) or {}), "last_bars": last_bars}
+                mark(strategy.name, bar_time)
+                try:
+                    if not last_close:
+                        last_close.append(rm.last_close_time(symbol))
+                    why_not = _not_to_decide(strategy, symbol, bar_time, last_close[0])
+                except Exception as e:   # the log / trades can't be read: decide it, as before
+                    why_not = None
+                    app_logger.log_warning("scheduler", f"{symbol}: could not check whether {strategy.label} may decide "
+                                                        f"{bar_time}, deciding it: {e}")
+                if why_not is not None:
+                    if why_not:
+                        not_checked.append(f"[{strategy.label}] {bar_time}: {why_not}")
+                        results.append({"symbol": symbol, "action": "not_checked", "strategy": strategy.name,
+                                        "reason": why_not})
+                    continue
                 if not sig["setup"]:
                     why = ("touched the level but failed the confirmation filters" if sig["rejected"]
                            else "no level touch on the closed bar")
@@ -378,6 +467,7 @@ def run_cycle():
                                     strategy=strategy.name, bar_time=bar_time)
                     results.append({"symbol": symbol, "action": "no_signal", "strategy": strategy.name})
                     _snapshot(symbol, "NO_SIGNAL", f"[{strategy.label}] {why}", float(sig["bar"]["close"]), bias)
+                    noted = True
                     continue
                 # The strategy's own mode (Strategies page); Breakout and Build-up break are paper only.
                 mode = "paper" if strategy.name in rm.PAPER_ONLY else rm.strategy_mode(strategy.name, cfg)
@@ -391,7 +481,8 @@ def run_cycle():
                                     strategy=strategy.name, bar_time=bar_time)
                     results.append({"symbol": symbol, "action": "skip", "reason": deny_reason})
                     _snapshot(symbol, "SKIP", deny_reason, None, bias)
-                    decided = True
+                    noted = decided = True
+                    end_turn(k, bar_time, f"{strategy.label}'s risk-gate skip")
                     break
                 try:
                     equity, equity_source = equity_for(mode)
@@ -404,10 +495,16 @@ def run_cycle():
                     rm.log_decision(symbol, action.upper(), text, {"strategy": strategy.name}, bar_time=bar_time)
                 results.append({"symbol": symbol, "action": action, "strategy": strategy.name})
                 _snapshot(symbol, action.upper(), text, None, bias)
+                noted = True
                 if action in ("paper_entry", "live_entry"):
                     decided = True
+                    end_turn(k, bar_time, f"{strategy.label}'s entry")
                     break
-            if not decided and symbol not in _symbol_snapshots:
+            if not_checked:
+                app_logger.log_info("scheduler", f"{symbol}: " + "; ".join(not_checked))
+                if not noted:
+                    _snapshot(symbol, "WAIT", "; ".join(not_checked))
+            elif not decided and not (_symbol_snapshots.get(symbol) or {}).get("last_action"):
                 _snapshot(symbol, "WAIT", "Waiting for the next closed 1H bar.")
 
         except Exception as e:

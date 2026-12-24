@@ -376,6 +376,13 @@ def get_all_open_positions():
     return [_position_dict(r) for r in rows]
 
 
+def last_close_time(symbol):
+    """When a position on the symbol was last closed (the newest closed_at of its
+    trades, a part close included; aware UTC), None if it never had one."""
+    with _begin() as conn:
+        return conn.execute(select(func.max(trades.c.closed_at)).where(trades.c.symbol == symbol)).scalar()
+
+
 def open_position(symbol, side, entry_price, stop_loss, take_profit, size, order_ids=None,
                   take_profit_2=None, take_profit_3=None, strategy=None, leverage=None, profit_lock=None,
                   entry_fee=None, fee_src=None):
@@ -590,6 +597,15 @@ def log_decision(symbol, action, reason, details=None, strategy=None, bar_time=N
         conn.execute(decisions.insert().values(ts=db.now_utc(), symbol=symbol, action=action,
                                                reason=reason, details=details,
                                                strategy=strategy, bar_time=None if bar_time is None else str(bar_time)[:40]))
+
+
+def bar_decided(symbol, strategy, bar_time):
+    """True if the decision log already holds this strategy's decision on this
+    closed bar (log_decision's strategy + bar_time), e.g. from before a restart."""
+    with _begin() as conn:
+        return conn.execute(select(decisions.c.id).where(
+            decisions.c.symbol == symbol, decisions.c.bar_time == str(bar_time)[:40],
+            decisions.c.strategy == strategy).limit(1)).first() is not None
 
 
 def get_recent_decisions(limit=50):
