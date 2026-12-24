@@ -1,6 +1,7 @@
 """
 Live-portfolio backtest endpoints (portfolio_backtest.py): Price Action + SMC
-together with the live scheduler's rules - the backtest that matches live
+(+ Breakout and Build-up break when they are on, Build-up break on its own 4H
+candles) together with the live scheduler's rules - the backtest that matches live
 trading trade for trade (compare it on the Backtest page's Live vs Backtest).
 
   GET /portfolio/backtest/data?from_date=&to_date=        run it (JSON, stored; the

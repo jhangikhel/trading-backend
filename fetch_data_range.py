@@ -85,10 +85,12 @@ WARMUP_BY_RES = {"15m": 5, "1h": WARMUP_DAYS, "4h": WARMUP_DAYS_4H, "1d": 320}
 PAIRS = {"15m": ("1h", "15m"), "1h": ("4h", "1h"), "4h": ("1d", "4h")}
 
 
-def fetch_range_for_backtest(from_date, to_date, run_id, with_15m=False, timeframe="1h"):
+def fetch_range_for_backtest(from_date, to_date, run_id, with_15m=False, timeframe="1h", extra=()):
     """Fetch 1H and 4H candles for [from_date - WARMUP_DAYS, to_date] for all
     5 symbols, writing CSVs into data_backtest/<run_id>/. Returns the output
-    directory path."""
+    directory path. extra: more resolutions to fetch (each with its
+    WARMUP_BY_RES warm-up), e.g. the 4H + 1D a 4H strategy needs in the 1H
+    portfolio backtest."""
     out_dir = os.path.join(DATA_BACKTEST_ROOT, run_id)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -100,8 +102,9 @@ def fetch_range_for_backtest(from_date, to_date, run_id, with_15m=False, timefra
         # 15m only for strategies that confirm entries on it (e.g. SMC "ltf"):
         # same warm-up as 1H (a 15m bar is only ever read for its own hour).
         resolutions = list(PAIRS[timeframe]) + (["15m"] if with_15m and timeframe == "1h" else [])
+        resolutions += [r for r in extra if r not in resolutions]
         for res in resolutions:
-            if timeframe == "1h":
+            if timeframe == "1h" and res in ("15m", "1h", "4h"):
                 start = warm_start_4h if res == "4h" else warm_start_unix
             else:
                 start = to_unix(from_date) - WARMUP_BY_RES[res] * 86400

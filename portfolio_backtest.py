@@ -1,17 +1,23 @@
 """
-Live-portfolio backtest: both strategies together, with the live scheduler's rules
-==================================================================================
+Live-portfolio backtest: the live strategies together, with the live scheduler's rules
+=====================================================================================
 The per-strategy backtests (strategy_core.run_backtest) replay ONE strategy on
 every symbol with no limits. Live trading (trading_scheduler.run_cycle) runs
-Price Action and SMC TOGETHER under portfolio rules, so it takes fewer and
-different trades. This replays exactly that, hour by hour across all symbols:
+Price Action, SMC and, when they are switched on, Breakout and Build-up break
+TOGETHER under portfolio rules, so it takes fewer and different trades. This
+replays exactly that, hour by hour across all symbols:
 
   1. exits first: every open position runs through the same exit rules as
-     the engine (65/25/10, trailing stop, 72h time exit); each part is booked
-     to equity and to the day's realized P&L when it happens
+     the engine (65/25/10, trailing stop, 72h time exit; Build-up break 12
+     days, as exit_manager.max_hold); each part is booked to equity and to
+     the day's realized P&L when it happens
   2. then entries, symbol by symbol (live order): a symbol with an open
-     position is not evaluated; strategies in live order (Price Action, then
-     SMC) - the same decide() and market_entry() as live:
+     position is not evaluated; strategies in live order (Price Action, SMC,
+     Breakout, Build-up break) - the same decide() and market_entry() as live.
+     A 4H strategy (Build-up break) is decided on its own candles, 4H with the
+     daily trend, as the scheduler runs it: only on the bar whose close is a
+     4H candle's close, with that 4H candle; its trade's exits then run on the
+     portfolio's bars like every other trade:
        - no signal -> NO_SIGNAL, next strategy
        - signal but a risk gate blocks it (max open positions, daily loss
          circuit breaker) -> SKIP, and the symbol's turn ends (as live)
@@ -43,25 +49,47 @@ import analysis_store
 import strategy_core as sc
 from trade_rules import bankruptcy_price, exit_fee_rate, liquidation_price, margin_verdict, taker_fee
 from fetch_data_range import fetch_range_for_backtest, to_unix
+from fetch_data_range import PAIRS
 from smc import SMC
+from strategy_bu import BuildUp
 from strategy_pa import PriceAction
 
 
 def live_strategies():
-    """The strategies the scheduler trades, in its order (trading_scheduler.STRATEGIES):
-    a strategy set to Off on the Strategies page is left out; the Breakout strategy
-    only when it is switched on."""
+    """The strategies the scheduler trades, in its order (trading_scheduler.refresh_strategies):
+    a strategy set to Off on the Strategies page is left out; Breakout and Build-up break
+    only when they are switched on."""
     out = [PriceAction(), SMC()]
     try:
         import risk_manager as rm
-        from strategy_bo import Breakout
         cfg = rm.get_config()
+    except Exception:
+        return out
+    try:
         out = [s for s in out if rm.strategy_mode(s.name, cfg) != "off"]
         if cfg.get("breakout_enabled"):
+            from strategy_bo import Breakout
             out.append(Breakout.configured())
     except Exception:
         pass
+    if cfg.get("buildup_enabled"):
+        out.append(BuildUp())
     return out
+
+
+def own_timeframe(strategy, timeframe):
+    """'4h' for a 4H strategy (Build-up break: 4H entries, daily trend) in a 15m / 1h portfolio: it is
+    decided on its own candles, as the scheduler runs it. None: it uses the portfolio's candles."""
+    return "4h" if getattr(strategy, "timeframe", None) == "4h" and timeframe != "4h" else None
+
+
+def hold_bars(strategy, timeframe):
+    """The time exit in candles of the portfolio's timeframe: the strategy's own hold_hours (Build-up
+    break: 288h, exit_manager.max_hold) or strategy_core.MAX_HOLD_BARS."""
+    hours = getattr(strategy, "hold_hours", None)
+    if not hours:
+        return sc.MAX_HOLD_BARS
+    return max(1, round(pd.Timedelta(hours=hours) / sc.LTF_LEN[sc.TIMEFRAMES[timeframe]["ltf"]]))
 
 
 class Portfolio:
@@ -80,35 +108,68 @@ class Portfolio:
 
 def _build(job):
     """One symbol: closed 1H bars and, per strategy, the plan used to test each
-    bar - from strategy_core.bars_and_plans (plan_cache), like every backtest."""
-    symbol, data_dir, timeframe = job
+    bar - from strategy_core.bars_and_plans (plan_cache), like every backtest.
+    A strategy on its own candles (own_timeframe) goes in `own` instead:
+    {index of the portfolio bar that closes with its candle: (that candle, the
+    plan to test it)}."""
+    symbol, data_dir, timeframe, strategies = job
     try:
         df_1h, df_4h = sc._load_pair(data_dir, symbol, timeframe)
     except FileNotFoundError:
-        return symbol, {}, {}
+        return symbol, {}, {}, {}
     if len(df_1h) < 50 or len(df_4h) < 20:
-        return symbol, {}, {}
-    bars, plans = {}, {}
-    for s in live_strategies():
+        return symbol, {}, {}, {}
+    bars, plans, own = {}, {}, {}
+    for s in strategies:
+        if own_timeframe(s, timeframe):
+            continue
         analysed = sc.bars_and_plans(s, symbol, df_1h, df_4h, timeframe=timeframe)
         plans[s.name] = {i + 1: plan for i, (_, plan) in analysed.items()}
         for i, (bar, _) in analysed.items():
             bars.setdefault(pd.Timestamp(bar["datetime"]), (i, bar))
-    return symbol, bars, plans
+    if not bars:                                 # only strategies on their own candles: plain bars for the exits
+        rows = df_1h.reset_index(drop=True).to_dict("records")
+        for i in range(min(sc.TRAIL_WINDOW_1H, len(rows) - 1), len(rows)):
+            bars[pd.Timestamp(rows[i]["datetime"])] = (i, rows[i])
+    index_at = {t: i for t, (i, _) in bars.items()}
+    step = sc.LTF_LEN[sc.TIMEFRAMES[timeframe]["ltf"]]
+    for s in strategies:
+        tf = own_timeframe(s, timeframe)
+        if not tf:
+            continue
+        own[s.name] = {}
+        try:
+            df_e, df_t = sc._load_pair(data_dir, symbol, tf)
+        except FileNotFoundError:
+            continue
+        if len(df_e) < 50 or len(df_t) < 20:
+            continue
+        span = sc.LTF_LEN[sc.TIMEFRAMES[tf]["ltf"]]
+        analysed = sc.bars_and_plans(s, symbol, df_e, df_t, timeframe=tf)
+        for j, (_, plan) in analysed.items():
+            tested = analysed.get(j + 1)         # the candle this plan tests
+            if tested is None:
+                continue
+            i = index_at.get(pd.Timestamp(tested[0]["datetime"]) + span - step)
+            if i is not None:
+                own[s.name][i] = (tested[0], plan)
+    return symbol, bars, plans, own
 
 
 def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_loss_pct, start_equity, symbols,
-             min_stop_pct=0.0, liq_cfg=None):
+             min_stop_pct=0.0, liq_cfg=None, strategies=None, timeframe="1h"):
     """Hour-by-hour replay. Returns (trades, decisions, curve, equity, max_dd).
     liq_cfg: the risk config whose leverage / leverage_stocks / liq_buffer_x /
-    max_margin_pct the liquidation guard applies (None: no margin model)."""
-    strategies = live_strategies()
+    max_margin_pct the liquidation guard applies (None: no margin model).
+    strategies: the ones _build analysed (default: live_strategies())."""
+    strategies = live_strategies() if strategies is None else strategies
+    holds = {s.name: hold_bars(s, timeframe) for s in strategies}
     if liq_cfg is not None:
         import liq_guard          # local: it pulls in the broker / database modules
         max_margin_pct = liq_guard.settings(liq_cfg)["max_margin_pct"]
     start = pd.Timestamp(from_date, tz="UTC")
     end = pd.Timestamp(to_unix(to_date, end_of_day=True), unit="s", tz="UTC")
-    times = sorted({t for _, bars, _ in symbol_data.values() for t in bars})
+    times = sorted({t for _, bars, _, _ in symbol_data.values() for t in bars})
     equity = peak = float(start_equity)
     max_dd = 0.0
     open_trades, trades, decisions = {}, [], []
@@ -143,7 +204,7 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                 continue
             i, bar = bars[t]
             before = len(trade["exits"])
-            done = sc.step_exits(trade, bar, i, t)
+            done = sc.step_exits(trade, bar, i, t, hold_bars=holds.get(trade["strategy"], sc.MAX_HOLD_BARS))
             book(trade, before, closed_at)
             if done:
                 trade["pnl"] = round(trade["pnl"], 2)
@@ -156,17 +217,20 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
         # 2. entries (live order)
         day = days.setdefault(closed_at.date(), [equity, 0.0])
         for symbol in symbols:
-            bars, plans = symbol_data[symbol][1], symbol_data[symbol][2]
+            _, bars, plans, own = symbol_data[symbol]
             if symbol in open_trades or t not in bars:
                 continue
             i, bar = bars[t]
             for s in strategies:
-                plan = plans[s.name].get(i)
+                if s.name in own:                    # a 4H strategy: only when its candle closes, on that candle
+                    sbar, plan = own[s.name].get(i, (None, None))
+                else:
+                    sbar, plan = bar, plans.get(s.name, {}).get(i)
                 if plan is None:
                     continue
-                d = sc.decide(s, plan, bar)
+                d = sc.decide(s, plan, sbar)
                 row = {"bar_time": d["bar_time"], "symbol": symbol, "strategy": s.name, "side": None,
-                       "price": float(bar["close"])}
+                       "price": float(sbar["close"])}
                 if not d["setup"]:
                     decisions.append({**row, "action": "NO_SIGNAL", "reason": d["reason"]})
                     continue
@@ -178,7 +242,7 @@ def simulate(symbol_data, from_date, to_date, risk_pct, max_positions, daily_los
                 if gate:
                     decisions.append({**row, "action": "SKIP", "reason": f"[{s.label}] {d['bar_time']}: signal, but {gate}"})
                     break
-                setup, why_not = sc.market_entry(d["setup"], float(bar["close"]), min_stop_pct=min_stop_pct)
+                setup, why_not = sc.market_entry(d["setup"], float(sbar["close"]), min_stop_pct=min_stop_pct)
                 if setup is None:
                     decisions.append({**row, "action": "SKIP",
                                       "reason": f"[{s.label}] {d['bar_time']}: signal on the closed bar, but {why_not}"})
@@ -256,6 +320,8 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
     import risk_manager as rm
     cfg = rm.get_config()
     guard = liq_guard.settings(cfg)
+    strategies = live_strategies()
+    hours = sc.LTF_LEN[sc.TIMEFRAMES[timeframe]["ltf"]] / pd.Timedelta(hours=1)
     settings = {
         "risk_per_trade_pct": float(risk_pct if risk_pct is not None else cfg.get("risk_per_trade_pct", 2.0)),
         "max_concurrent_positions": int(max_positions if max_positions is not None else cfg.get("max_concurrent_positions", 3)),
@@ -264,27 +330,35 @@ def run_portfolio_backtest(from_date, to_date, run_id=None, risk_pct=None, max_p
         "min_stop_pct": float(cfg.get("min_stop_pct") or 0),
         "max_leverage": guard["max_leverage"], "max_leverage_stocks": guard["max_leverage_stocks"],
         "liq_buffer_x": guard["buffer_x"], "max_margin_pct": guard["max_margin_pct"],
-        "strategies": [s.name for s in live_strategies()],
+        "strategies": [s.name for s in strategies],
+        # each strategy's candles (a 4H strategy keeps its own) and time exit in hours
+        "strategy_timeframes": {s.name: own_timeframe(s, timeframe) or timeframe for s in strategies},
+        "time_exit_hours": {s.name: round(hold_bars(s, timeframe) * hours, 2) for s in strategies},
         "symbols": list(symbols or sc.SYMBOLS),
     }
     symbols = settings["symbols"]
-    portfolio = Portfolio(live_strategies(), settings)
+    portfolio = Portfolio(strategies, settings)
     if run_id is None:
         tag = "" if timeframe == "1h" else f"{timeframe}_"
         run_id = f"{portfolio.run_prefix}{tag}{from_date}_{to_date}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-    data_dir = fetch_range_for_backtest(from_date, to_date, run_id, timeframe=timeframe)
-    sc.warm_cache(live_strategies(), symbols, data_dir, timeframe=timeframe)
-    jobs = [(s, data_dir, timeframe) for s in symbols]
+    own_tfs = sorted({own_timeframe(s, timeframe) for s in strategies} - {None})
+    data_dir = fetch_range_for_backtest(from_date, to_date, run_id, timeframe=timeframe,
+                                        extra=tuple(r for tf in own_tfs for r in PAIRS[tf]))
+    sc.warm_cache([s for s in strategies if not own_timeframe(s, timeframe)], symbols, data_dir, timeframe=timeframe)
+    for tf in own_tfs:
+        sc.warm_cache([s for s in strategies if own_timeframe(s, timeframe) == tf], symbols, data_dir, timeframe=tf)
+    jobs = [(s, data_dir, timeframe, strategies) for s in symbols]
     try:
         with ProcessPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 1)),
                                  initializer=sc.low_priority) as pool:
             built = list(pool.map(_build, jobs))
     except Exception:
         built = [_build(j) for j in jobs]
-    symbol_data = {sym: (sym, bars, plans) for sym, bars, plans in built}
+    symbol_data = {sym: (sym, bars, plans, own) for sym, bars, plans, own in built}
     trades, decisions, curve, equity, max_dd = simulate(
         symbol_data, from_date, to_date, settings["risk_per_trade_pct"], settings["max_concurrent_positions"],
-        settings["max_daily_loss_pct"], settings["start_equity"], symbols, settings["min_stop_pct"], liq_cfg=cfg)
+        settings["max_daily_loss_pct"], settings["start_equity"], symbols, settings["min_stop_pct"], liq_cfg=cfg,
+        strategies=strategies, timeframe=timeframe)
     summary = sc.per_hour(sc.summarize(portfolio, trades, equity, max_dd), timeframe)
     start_eq = settings["start_equity"]
     by_strategy = {}

@@ -213,6 +213,27 @@ def build_trade_log_table(trades):
     return tbl
 
 
+PORTFOLIO_NAMES = {"price_action": "Price Action", "smc": "SMC", "breakout": "Breakout", "buildup": "Build-up break"}
+
+
+def _portfolio_texts(rules, summary):
+    """The portfolio PDF's strategy wording from the run's own settings: (names in live order, extra
+    entry text for a strategy on its own 4H candles, extra exit text for its own time exit)."""
+    order = rules.get("strategies") or ["price_action", "smc"]
+    names = [PORTFOLIO_NAMES.get(n, n.replace("_", " ").title()) for n in order]
+    tfs = rules.get("strategy_timeframes") or {}
+    base = summary.get("timeframe", "1h")
+    own = [PORTFOLIO_NAMES.get(n, n) for n in order if tfs.get(n, base) != base]
+    entry = (f" {' and '.join(own)} is decided on its own 4-Hour candles with the trend from daily candles, as the "
+             "live scheduler runs it: only when a 4-Hour candle closes, checked after the other strategies, and the "
+             "trade opens at that candle's close." if own else "")
+    hold = rules.get("time_exit_hours") or {}
+    usual = summary.get("max_hold_bars", 72) * {"15m": 0.25, "1h": 1, "4h": 4}.get(base, 1)
+    longer = [f"{PORTFOLIO_NAMES.get(n, n)} after {hold[n]:g}h ({hold[n] / 24:g} days)" for n in order
+              if hold.get(n) and abs(hold[n] - usual) > 1e-9]
+    return names, entry, longer
+
+
 EXIT_TEXT = (
     "<b>Exits (same as live):</b> three targets - 65% of the position exits at T1, 25% at T2 and the rest at "
     "T3. T1 is at least 1.5x the stop-loss distance. After T1 the stop moves to breakeven, after T2 it moves "
@@ -415,7 +436,7 @@ def main(run_id):
     story.append(Spacer(1, 30 * mm))
     story.append(Paragraph("Strategy Backtest Report", styles["TitleBig"]))
     label = summary.get("strategy_label") or "MTF-TASR Price-Action Strategy"
-    story.append(Paragraph(f"{label} &middot; " + ("14 symbols: crypto, metals and US stocks" if is_bo or is_bu
+    story.append(Paragraph(f"{label} &middot; " + ("14 symbols: crypto, metals and US stocks" if is_bo or is_bu or is_portfolio
                            else "BTC, ETH, Gold, Silver, SOL"), styles["SubTitle"]))
     story.append(Paragraph(f"Period Tested: {summary['from_date']} to {summary['to_date']}", styles["SubTitle"]))
     story.append(Paragraph(f"Timeframe: {summary.get('timeframe_label') or '1 hour (trend: 4 hours)'}", styles["SubTitle"]))
@@ -424,12 +445,14 @@ def main(run_id):
     story.append(HRFlowable(width="80%", thickness=1, color=colors.HexColor("#cccccc"), hAlign="CENTER"))
     story.append(Spacer(1, 6 * mm))
     if is_portfolio:
+        p_names, p_entry, p_hold = _portfolio_texts(summary.get("portfolio_rules") or {}, summary)
         story.append(Paragraph(
-            "This backtest replays LIVE TRADING as a whole: Price Action and SMC together, hour by hour across all "
-            "symbols, with the live scheduler's own rules - exits first, then entries symbol by symbol (Price Action "
-            "before SMC), one position per symbol, the maximum number of open positions, the daily loss limit and the "
-            "risk per trade from the Risk Config. Entries fill at market when the confirmation bar closes, exactly as "
-            "live. Results are hypothetical, based on historical data, and are not a guarantee of future performance.",
+            f"This backtest replays LIVE TRADING as a whole: {', '.join(p_names[:-1]) + ' and ' if len(p_names) > 1 else ''}"
+            f"{p_names[-1]} together, hour by hour across all symbols, with the live scheduler's own rules - exits "
+            f"first, then entries symbol by symbol (in this order: {', '.join(p_names)}), one position per symbol, the "
+            "maximum number of open positions, the daily loss limit and the risk per trade from the Risk Config. "
+            f"Entries fill at market when the confirmation bar closes, exactly as live.{p_entry} Results are "
+            "hypothetical, based on historical data, and are not a guarantee of future performance.",
             ParagraphStyle(name="disc", parent=styles["Body"], alignment=TA_CENTER, fontSize=9,
                            textColor=colors.HexColor("#555555"))))
     elif is_bo:
@@ -490,7 +513,7 @@ def main(run_id):
         story.append(Paragraph("Breakdown by Strategy", styles["SectionHeading"]))
         data = [["Strategy", "Trades", "Wins", "Losses", "Win Rate", "Total P&L"]]
         for name, st in (summary.get("by_strategy") or {}).items():
-            data.append([name.replace("_", " ").title(), str(st["trades"]), str(st["wins"]), str(st["losses"]),
+            data.append([PORTFOLIO_NAMES.get(name, name.replace("_", " ").title()), str(st["trades"]), str(st["wins"]), str(st["losses"]),
                          f"{st['win_rate']:.1f}%", f"${st['total_pnl']:,.2f}"])
         tbl = Table(data, colWidths=[40 * mm, 22 * mm, 22 * mm, 22 * mm, 24 * mm, 30 * mm], hAlign="LEFT")
         tbl.setStyle(TableStyle([
@@ -505,16 +528,17 @@ def main(run_id):
             f"<b>Capital &amp; sizing:</b> starts at ${rules.get('start_equity', 0):,.0f}; each trade risks "
             f"{rules.get('risk_per_trade_pct', 0):g}% of the CURRENT equity, sized by the stop distance.",
             f"<b>Portfolio rules (as live):</b> at most {rules.get('max_concurrent_positions', '-')} open positions; "
-            f"one position per symbol, shared by both strategies (Price Action is checked first); new entries stop "
+            f"one position per symbol, shared by the strategies (checked in this order: {', '.join(p_names)}); new entries stop "
             f"for the rest of the UTC day once the day's realized loss reaches {rules.get('max_daily_loss_pct', '-')}% "
             f"of the start-of-day equity.",
             "<b>Entries:</b> the same signals as the live scheduler; a signal is known when its 1-Hour bar closes, "
             "so the trade opens at market at that close - no trade if the price is already past the stop or T1, "
-            "and T1 is re-checked (&gt;= 1.5x the stop distance) at that price.",
+            "and T1 is re-checked (&gt;= 1.5x the stop distance) at that price." + p_entry,
             f"<b>Signals skipped:</b> {summary.get('skipped_by_risk_gates', 0)} by the risk gates (max positions / "
             f"daily loss limit), {summary.get('skipped_past_levels', 0)} because the price was already past the "
             f"stop or T1, {summary.get('signals_rejected_by_filters', 0)} touches failed the confirmation filters.",
-            EXIT_TEXT.format(bars=summary["max_hold_bars"]),
+            EXIT_TEXT.format(bars=summary["max_hold_bars"])
+            + (f" Own time exits, as live: {'; '.join(p_hold)}." if p_hold else ""),
             "<b>Not modeled:</b> manual price-trigger positions (they also count toward the open-position limit "
             "live), funding and slippage; live enters at the mark price a few minutes after the close.",
             "<b>Fees (included):</b> every trade's P&amp;L is after exchange fees at Delta Exchange's own rates for each symbol - taker on the entry and on stop / time exits, maker on target exits (BTC / ETH / SOL 0.05% / 0.02%, XAUT / SLVON 0.01% / 0.01%, stock perps 0.02% / 0.02%), plus 18% GST on every fee, as Delta charges it. No funding.",
