@@ -1203,6 +1203,36 @@ def close_leg(kind, tid, name, why="Closed by hand"):
     return _close_dp_sameday(t, leg["action"], label, why, names={name})
 
 
+def close_one_leg(kind, tid, name, why="Closed by hand"):
+    """Close one leg by hand (Open trades: Exit on a leg row), then cancel the
+    Delta SL / target orders of legs that are no longer open."""
+    try:
+        return close_leg(kind, tid, name, why)
+    finally:
+        _tidy_leg_orders(kind, tid)
+
+
+def levels_of(keys):
+    """The levels set on several trades at once (Open trades rows): keys =
+    [(kind, trade id)] -> [{kind, trade_id, rules, leg_levels, triggered}] for
+    the ones that have a controls row. No prices, no exchange calls."""
+    keys = {(k, int(i)) for k, i in keys if k in KINDS}
+    if not keys:
+        return []
+    ids = sorted({i for _, i in keys})
+    with db.begin() as conn:
+        rows = conn.execute(select(trade_controls).where(trade_controls.c.trade_id.in_(ids))).all()
+    out = []
+    for r in rows:
+        if (r.kind, r.trade_id) not in keys:
+            continue
+        legs = {n: {k: e.get(k) for k in ("action", "sl", "tp", "status", "note")}
+                for n, e in ((getattr(r, "leg_levels", None) or {}).items()) if isinstance(e, dict)}
+        out.append({"kind": r.kind, "trade_id": r.trade_id, "rules": r.rules or {}, "leg_levels": legs,
+                    "triggered": r.triggered})
+    return out
+
+
 def _tidy_leg_orders(kind, tid):
     """After a close: cancel the Delta orders of legs that are no longer open."""
     try:

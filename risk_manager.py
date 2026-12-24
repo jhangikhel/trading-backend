@@ -394,10 +394,12 @@ def _part_margin(pos, paper, contract_value, leverage_now):
 
 
 def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expected_targets_hit,
-                  new_stop_loss=None, order_ids=None):
+                  new_stop_loss=None, order_ids=None, count_target=True):
     """Closes `close_size` of an open position at `exit_price` (one transaction):
     books its P&L as a trade row, shrinks the position, sets targets_hit to
     expected_targets_hit + 1 and the stop to `new_stop_loss` (trailing).
+    count_target=False (a part closed by hand, exit_manager.close_part):
+    targets_hit stays as it is.
 
     Compare-and-set on targets_hit: returns None (and changes nothing) if the
     position is gone or another caller already booked this target - so the
@@ -426,7 +428,7 @@ def partial_close(symbol, close_size, exit_price, exit_reason, is_paper, expecte
         if remaining <= max(1e-12, abs(pos.size) * 1e-9):
             conn.execute(positions.delete().where(positions.c.symbol == symbol))
         else:
-            values = {"size": remaining, "targets_hit": expected_targets_hit + 1}
+            values = {"size": remaining, "targets_hit": expected_targets_hit + (1 if count_target else 0)}
             if new_stop_loss is not None:
                 values["stop_loss"] = new_stop_loss
             if order_ids is not None:

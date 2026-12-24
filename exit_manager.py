@@ -20,6 +20,11 @@ position is closed at market rather than left unprotected).
 
 Positions opened before three targets existed (no take_profit_2/3) keep the
 old behaviour: one exit at T1 or the stop.
+
+By hand (Open trades page): close_manual closes the whole position,
+close_part closes a part of it (not a target hit: the targets left shrink by
+the same share, live target and stop orders are resized) and move_stop sets
+a new stop (or the entry: breakeven).
 """
 import json
 import threading
@@ -31,7 +36,8 @@ import contracts
 import credential_store as cs
 import risk_manager as rm
 from delta_broker import DeltaBroker, DeltaBrokerError
-from trade_rules import EXIT_REASONS, past_level, split_contracts, split_units, stop_reason, trailing_stop
+from trade_rules import (EXIT_REASONS, TARGET_SPLITS, past_level, split_contracts, split_units, stop_reason,
+                         trailing_stop)
 
 # Same as the backtest (strategy_core.MAX_HOLD_BARS x 1H): whatever is still
 # open after this long is closed at the current price ("TIME").
@@ -190,6 +196,11 @@ def _manage_by_price(pos, price, paper):
         initial = pos.get("initial_size") or pos["size"]
         parts = split_units(initial) if paper else split_contracts(initial)
         part = min(parts[hit], pos["size"])
+        if paper:
+            # A part closed by hand (close_part) shrinks each target left by the same share.
+            expected = initial - sum(parts[:hit])
+            if expected > 0 and pos["size"] < expected * (1 - 1e-9):
+                part = parts[hit] * pos["size"] / expected
         new_stop = trailing_stop(side, hit + 1, entry, tps[0], stop)
         pnl = rm.partial_close(symbol, part, level, reason, is_paper=paper, expected_targets_hit=hit,
                                new_stop_loss=new_stop)
@@ -417,3 +428,236 @@ def close_manual(symbol, price, broker=None, reason="MANUAL"):
             return None
         return _event(symbol, "CLOSE", reason, f"Closed manually at {exit_price:g}, P&L {pnl:.2f}", pnl,
                       exit_price=exit_price, mode="paper" if paper else "live", strategy=pos.get("strategy"))
+
+
+# ---------------------------------------------------------------- by hand: close a part, move the stop
+class ManualError(ValueError):
+    """A by-hand change that can't be made as asked; nothing was changed."""
+
+
+def _live_broker(broker):
+    if broker is not None:
+        return broker
+    creds = cs.load_credentials()
+    if not creds:
+        raise DeltaBrokerError("No Delta Exchange credentials are saved - can't change a live position.")
+    return DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
+
+
+def part_size(pos, size=None, fraction=None):
+    """The amount a part close takes: `size` as given (paper: coin units, live:
+    whole contracts) or `fraction` of the position (live: rounded to whole
+    contracts, at least 1, never all). Raises ManualError if it is nothing or
+    the whole position (that is a full close)."""
+    paper = _paper(pos)
+    have = float(pos["size"])
+    if size is None and fraction is None:
+        raise ManualError("Say how much to close (size or fraction).")
+    if paper:
+        q = float(size) if size is not None else have * float(fraction)
+        if q <= 0:
+            raise ManualError("The part to close must be more than 0.")
+        if q >= have * (1 - 1e-9):
+            raise ManualError(f"{q:g} is the whole position ({have:g}) - close it in full instead.")
+        return q
+    n = int(have)
+    if n < 2:
+        raise ManualError(f"{pos['symbol']} is {n} contract - it can only be closed in full.")
+    if size is not None:
+        if float(size) != int(float(size)):
+            raise ManualError("A live position closes in whole contracts.")
+        q = int(float(size))
+        if q < 1:
+            raise ManualError("The part to close must be at least 1 contract.")
+        if q >= n:
+            raise ManualError(f"{q} contracts is the whole position ({n}) - close it in full instead.")
+        return q
+    return max(1, min(n - 1, int(n * float(fraction) + 0.5)))
+
+
+def _left_parts(hit, n):
+    """Whole contracts of the targets left (T{hit+1}..T3) for `n` contracts, in the
+    T1 / T2 / T3 proportions (rounded on the running total, earlier targets first)."""
+    w = TARGET_SPLITS[hit:]
+    total = sum(w)
+    out, run = [], 0
+    for k in range(len(w) - 1):
+        cum = int(n * sum(w[:k + 1]) / total + 0.5)
+        part = max(0, min(n - run, cum - run))
+        if k == 0 and n > 0:
+            part = max(1, part)
+        out.append(part)
+        run += part
+    out.append(n - run)
+    return out
+
+
+def _place_targets(broker, product_id, side, ids, hit, sizes):
+    """Reduce-only limit orders for the targets left; a target that can't be
+    placed is reported in its entry (the stop protects the position)."""
+    opposite = "sell" if side == "buy" else "buy"
+    targets = list(ids.get("targets") or [])
+    for k, lots in zip(range(hit, len(targets)), sizes):
+        price = targets[k].get("price")
+        if not lots or price is None:
+            targets[k] = {"price": price, "size": 0, "order": None}
+            continue
+        try:
+            resp = broker.place_order(product_id=product_id, size=int(lots), side=opposite,
+                                      order_type="limit_order", limit_price=price, reduce_only=True)
+        except DeltaBrokerError as e:
+            resp = {"error": str(e)}
+        targets[k] = {"price": price, "size": int(lots), "order": resp}
+    return targets
+
+
+def _check_orders(broker, ids, hit):
+    """A stop or target that filled (or partly filled) a moment ago: the exit
+    manager books it first. Raises ManualError then."""
+    if _filled(_order_state(broker, ids.get("stop_loss"))):
+        raise ManualError("The stop-loss order just filled on Delta - refresh in a moment.")
+    for k, t in enumerate((ids.get("targets") or [])[hit:3], start=hit):
+        if not isinstance(t, dict) or not t.get("size"):
+            continue
+        state = _order_state(broker, t.get("order"))
+        if not state:
+            continue
+        if _filled(state) or float(state.get("unfilled_size") or t["size"]) < float(t["size"]):
+            raise ManualError(f"{EXIT_REASONS[k]} is filling on Delta right now - refresh in a moment and try again.")
+
+
+def close_part(symbol, price, size=None, fraction=None, broker=None):
+    """Closes a part of an open futures position now (Open trades: Close part).
+    Not a target hit: targets_hit and the stop stay, the targets left shrink by
+    the same share. Paper: booked at `price` (the mark). Live (three-target
+    positions): the target orders are taken off, a reduce-only market order
+    closes the part, the stop order is resized to what is left and the target
+    orders are placed again for it, split T1/T2/T3 as before. Returns the event,
+    None if there was no position. Raises ManualError (nothing changed) or
+    DeltaBrokerError (the market order failed: the position is as it was)."""
+    with _lock:
+        pos = rm.get_open_position(symbol)
+        if pos is None:
+            return None
+        paper = _paper(pos)
+        q = part_size(pos, size, fraction)
+        hit = int(pos.get("targets_hit") or 0)
+        side = pos["side"]
+        if paper:
+            pnl = rm.partial_close(symbol, q, price, "MANUAL", is_paper=True, expected_targets_hit=hit,
+                                   count_target=False)
+            if pnl is None:
+                return None
+            left = float(pos["size"]) - q
+            return _event(symbol, "PARTIAL", "MANUAL", f"Closed {q:g} of {float(pos['size']):g} by hand at {price:g} "
+                          f"({left:g} left, stop {float(pos['stop_loss']):g}), P&L {pnl:.2f}", pnl, exit_price=price,
+                          closed_size=q, size_left=left, mode="paper", strategy=pos.get("strategy"))
+
+        ids = _ids(pos)
+        if not ids.get("multi_target"):
+            raise ManualError(f"{symbol} is an older live position without separate stop / target orders - "
+                              f"it can only be closed in full.")
+        broker = _live_broker(broker)
+        product_id = ids.get("product_id") or broker.get_product(symbol)["id"]
+        have = int(pos["size"])
+        left = have - q
+        opposite = "sell" if side == "buy" else "buy"
+        _check_orders(broker, ids, hit)
+        old_sizes = [(t or {}).get("size") or 0 for t in (ids.get("targets") or [])[hit:]]
+        _cancel_targets(broker, product_id, ids, hit)
+        try:
+            resp = broker.place_order(product_id=product_id, size=q, side=opposite,
+                                      order_type="market_order", reduce_only=True)
+        except DeltaBrokerError:
+            ids["targets"] = _place_targets(broker, product_id, side, ids, hit, old_sizes)   # put them back
+            rm.update_position(symbol, order_ids=ids)
+            raise
+        try:
+            fill = float((resp or {}).get("average_fill_price") or price)
+        except (TypeError, ValueError):
+            fill = price
+        stop = float(pos["stop_loss"])
+        try:
+            ids["stop_loss"] = broker.replace_stop(product_id, (ids.get("stop_loss") or {}).get("id"), left, side, stop)
+        except DeltaBrokerError as e:
+            # replace_stop closed the rest at market: book the part, then the rest.
+            pnl = rm.partial_close(symbol, q, fill, "MANUAL", is_paper=False, expected_targets_hit=hit,
+                                   count_target=False) or 0.0
+            pnl += rm.close_position(symbol, fill, "STOP_MOVE_FAILED", is_paper=False) or 0.0
+            app_logger.log_error("exits", f"{symbol}: {e}")
+            return _event(symbol, "CLOSE", "STOP_MOVE_FAILED", f"Closed {q} contract(s) by hand, then the stop could "
+                          f"not be resized, so the rest was closed at market: {e}", pnl, exit_price=fill,
+                          closed_size=have, size_left=0, mode="live", strategy=pos.get("strategy"))
+        ids["targets"] = _place_targets(broker, product_id, side, ids, hit, _left_parts(hit, left))
+        pnl = rm.partial_close(symbol, q, fill, "MANUAL", is_paper=False, expected_targets_hit=hit,
+                               order_ids=ids, count_target=False)
+        if pnl is None:
+            return None
+        failed = [EXIT_REASONS[k] for k, t in enumerate(ids["targets"]) if k >= hit and isinstance(t, dict)
+                  and isinstance(t.get("order"), dict) and t["order"].get("error")]
+        return _event(symbol, "PARTIAL", "MANUAL", f"LIVE: closed {q} of {have} contract(s) by hand at {fill:g} "
+                      f"({left} left, stop order resized at {stop:g}"
+                      + (f"; could not place {', '.join(failed)} again" if failed else "") + f"), P&L {pnl:.2f}",
+                      pnl, exit_price=fill, closed_size=q, size_left=left, mode="live", strategy=pos.get("strategy"))
+
+
+def _tick(broker, symbol, price):
+    """`price` on the product's tick (live stop orders); as given if the tick is unknown."""
+    try:
+        tick = float((broker.get_product(symbol) or {}).get("tick_size") or 0)
+    except (DeltaBrokerError, TypeError, ValueError):
+        tick = 0
+    return round(round(price / tick) * tick, 10) if tick > 0 else price
+
+
+def move_stop(symbol, new_stop, price, broker=None):
+    """Sets the stop of an open futures position by hand (Open trades: Edit
+    stop / Move to breakeven). `price` is the mark: the stop must be on the
+    losing side of it (below for a long, above for a short), or it would fire
+    at once. Paper: the new stop is used from the next check. Live (three-
+    target positions): the Delta stop order is replaced (if the new one can't
+    be placed the rest is closed at market - replace_stop). Returns the event,
+    None if there was no position. Raises ManualError (nothing changed)."""
+    with _lock:
+        pos = rm.get_open_position(symbol)
+        if pos is None:
+            return None
+        side, old = pos["side"], float(pos["stop_loss"])
+        paper = _paper(pos)
+        new_stop = float(new_stop)
+        if not paper:
+            ids = _ids(pos)
+            if not ids.get("multi_target"):
+                raise ManualError(f"{symbol} is an older live position - its stop can't be moved here.")
+            broker = _live_broker(broker)
+            new_stop = _tick(broker, symbol, new_stop)
+        if new_stop <= 0:
+            raise ManualError("The stop must be a positive price.")
+        if price is not None and (new_stop >= price if side == "buy" else new_stop <= price):
+            raise ManualError(f"The stop of a {'long' if side == 'buy' else 'short'} must be "
+                              f"{'below' if side == 'buy' else 'above'} the price now ({price:g}), or it would "
+                              f"close the trade at once.")
+        if abs(new_stop - old) <= abs(old) * 1e-12:
+            raise ManualError(f"The stop is already {old:g}.")
+        if paper:
+            rm.update_position(symbol, stop_loss=new_stop)
+        else:
+            product_id = ids.get("product_id") or broker.get_product(symbol)["id"]
+            if _filled(_order_state(broker, ids.get("stop_loss"))):
+                raise ManualError("The stop-loss order just filled on Delta - refresh in a moment.")
+            try:
+                ids["stop_loss"] = broker.replace_stop(product_id, (ids.get("stop_loss") or {}).get("id"),
+                                                       int(pos["size"]), side, new_stop)
+            except DeltaBrokerError as e:
+                _cancel_targets(broker, product_id, ids, int(pos.get("targets_hit") or 0))
+                at = price if price is not None else old
+                pnl = rm.close_position(symbol, at, "STOP_MOVE_FAILED", is_paper=False)
+                app_logger.log_error("exits", f"{symbol}: {e}")
+                return _event(symbol, "CLOSE", "STOP_MOVE_FAILED", str(e), pnl, closed=True, mode="live",
+                              strategy=pos.get("strategy"))
+            rm.update_position(symbol, stop_loss=new_stop, order_ids=ids)
+        entry = float(pos["entry_price"])
+        what = "breakeven (the entry)" if abs(new_stop - entry) <= abs(entry) * 1e-12 else f"{new_stop:g}"
+        return _event(symbol, "STOP", "MANUAL", f"{'' if paper else 'LIVE: '}stop moved by hand {old:g} -> {what}",
+                      None, old_stop=old, new_stop=new_stop, mode="paper" if paper else "live",
+                      strategy=pos.get("strategy"))

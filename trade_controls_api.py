@@ -3,7 +3,9 @@ Trade controls, AI settings and loss e-mail endpoints (trade_controls.py)
 
   GET  /trade-controls/{kind}/{id}            levels, last AI suggestion, alert state (kind = dp / ic / gc)
   PUT  /trade-controls/{kind}/{id}/rules      set the coin-price levels (stop-loss, target, trailing stop)
+  GET  /trade-controls/levels?keys=dp:12,ic:3  the levels and leg levels set on several trades (Open trades rows)
   POST /trade-controls/{kind}/{id}/close      close the sold legs, the bought legs or all (body: which, confirm)
+  POST /trade-controls/{kind}/{id}/close-leg  close one leg by its name (body: leg, confirm)
   GET  /trade-controls/{kind}/{id}/leg-levels  option-premium stop-loss / target per leg (with marks)
   PUT  /trade-controls/{kind}/{id}/leg-levels  set them (live Daily Premium legs: reduce-only orders on Delta)
   POST /trade-controls/{kind}/{id}/ai-suggest ask the AI for levels from a timeframe's candles (nothing applied)
@@ -64,6 +66,11 @@ class CloseIn(BaseModel):
     confirm: bool = False
 
 
+class CloseLegIn(BaseModel):
+    leg: str = Field(..., min_length=1, max_length=40)       # the leg's name in the trade (e.g. short_call)
+    confirm: bool = False
+
+
 class LegLevelIn(BaseModel):
     sl: Optional[float] = Field(None, ge=0)
     tp: Optional[float] = Field(None, ge=0)
@@ -107,6 +114,19 @@ class EmailIn(BaseModel):
     clear_password: bool = False
 
 
+@router.get("/trade-controls/levels")
+def levels(keys: str = ""):
+    """keys = dp:12,ic:3 - the levels set on those trades (rows that have none are left out)."""
+    pairs = []
+    for part in keys.split(","):
+        kind, _, tid = part.strip().partition(":")
+        if kind in tc.KINDS and tid.isdigit():
+            pairs.append((kind, int(tid)))
+    if len(pairs) > 500:
+        raise HTTPException(400, "At most 500 trades at once.")
+    return {"items": _run(tc.levels_of, pairs)}
+
+
 @router.get("/trade-controls/{kind}/{trade_id}")
 def get_controls(kind: Kind, trade_id: int):
     return _run(tc.get_controls, kind, trade_id)
@@ -122,6 +142,13 @@ def close(kind: Kind, trade_id: int, body: CloseIn):
     if not body.confirm:
         raise HTTPException(400, "Confirm the close first (confirm=true).")
     return _run(tc.close_side, kind, trade_id, body.which)
+
+
+@router.post("/trade-controls/{kind}/{trade_id}/close-leg")
+def close_leg(kind: Kind, trade_id: int, body: CloseLegIn):
+    if not body.confirm:
+        raise HTTPException(400, "Confirm the close first (confirm=true).")
+    return _run(tc.close_one_leg, kind, trade_id, body.leg)
 
 
 @router.get("/trade-controls/{kind}/{trade_id}/leg-levels")

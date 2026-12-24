@@ -17,6 +17,7 @@ SAFETY NOTES:
 """
 import time
 from datetime import datetime, timezone
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -363,9 +364,13 @@ def decisions(limit: int = 50):
 # ---------------- Kill switch ----------------
 class CloseIn(BaseModel):
     confirm: bool = Field(False, description="Required (true) to close a LIVE position - sends a real market order")
+    size: Optional[float] = Field(None, gt=0, description="Close only this much (paper: coin units, live: whole "
+                                                          "contracts); leave out to close the whole position")
+    fraction: Optional[float] = Field(None, gt=0, lt=1, description="Close this share of the position (0.25 = a "
+                                                                    "quarter; live: rounded to whole contracts)")
 
 
-@router.post("/positions/{symbol}/close", summary="Close one open futures position now (market)")
+@router.post("/positions/{symbol}/close", summary="Close one open futures position now (market), or a part of it")
 def close_position(symbol: str, body: CloseIn):
     import exit_manager
     symbol = symbol.upper()
@@ -381,14 +386,61 @@ def close_position(symbol: str, body: CloseIn):
         if not live:
             raise HTTPException(502, f"Couldn't get the {symbol} price to close at: {e}") from e
         price = pos["entry_price"]   # live books Delta's fill price when it reports one
+    part = body.size is not None or body.fraction is not None
     try:
-        event = exit_manager.close_manual(symbol, price)
+        if part:
+            event = exit_manager.close_part(symbol, price, size=body.size, fraction=body.fraction)
+        else:
+            event = exit_manager.close_manual(symbol, price)
+    except exit_manager.ManualError as e:
+        raise HTTPException(400, str(e)) from e
     except DeltaBrokerError as e:
-        app_logger.log_error("exits", f"Manual close of {symbol} failed: {e}")
+        app_logger.log_error("exits", f"Manual {'part ' if part else ''}close of {symbol} failed: {e}")
         raise HTTPException(502, f"Close failed - the position is still open: {e}") from e
     if event is None:
         raise HTTPException(409, f"{symbol} was already closed.")
-    return {"closed": True, "symbol": symbol, "pnl": event["pnl"], "message": event["text"]}
+    out = {"closed": True, "symbol": symbol, "pnl": event["pnl"], "message": event["text"]}
+    if part:
+        left = rm.get_open_position(symbol)
+        out.update(partial=True, size_left=left["size"] if left else 0)
+    return out
+
+
+class StopIn(BaseModel):
+    stop_loss: Optional[float] = Field(None, gt=0, description="The new stop price")
+    breakeven: bool = Field(False, description="Move the stop to the entry price (instead of stop_loss)")
+    confirm: bool = Field(False, description="Required (true) for a LIVE position - replaces the stop order on Delta")
+
+
+@router.post("/positions/{symbol}/stop", summary="Move the stop-loss of an open futures position (or to breakeven)")
+def move_stop(symbol: str, body: StopIn):
+    import exit_manager
+    symbol = symbol.upper()
+    pos = rm.get_open_position(symbol)
+    if pos is None:
+        raise HTTPException(404, f"No open position in {symbol}.")
+    live = contracts.is_paper_position(pos.get("order_ids"), default=False) is False
+    if live and not body.confirm:
+        raise HTTPException(400, f"{symbol} is a LIVE position - resend with confirm=true to move its stop order.")
+    new = float(pos["entry_price"]) if body.breakeven else body.stop_loss
+    if new is None:
+        raise HTTPException(400, "Give the new stop (stop_loss) or breakeven=true.")
+    try:
+        price = float(fetch_data.fetch_ticker(symbol)["mark_price"])
+    except Exception as e:
+        raise HTTPException(502, f"Couldn't get the {symbol} price to check the stop against: {e}") from e
+    try:
+        event = exit_manager.move_stop(symbol, new, price)
+    except exit_manager.ManualError as e:
+        raise HTTPException(400, str(e)) from e
+    except DeltaBrokerError as e:
+        app_logger.log_error("exits", f"Moving the stop of {symbol} failed: {e}")
+        raise HTTPException(502, f"Moving the stop failed - the old stop is kept: {e}") from e
+    if event is None:
+        raise HTTPException(409, f"{symbol} was already closed.")
+    left = rm.get_open_position(symbol)
+    return {"ok": True, "symbol": symbol, "closed": left is None, "stop_loss": left["stop_loss"] if left else None,
+            "message": event["text"]}
 
 
 @router.post("/kill-switch", summary="EMERGENCY STOP: halts the scheduler and flattens every open position immediately")

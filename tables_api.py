@@ -159,6 +159,24 @@ def decisions_facets():
 
 
 # ---------------------------------------------------------------- open positions
+def _liquidation_price(p, paper):
+    """Paper: Delta's formula from the leverage (liq_guard, stored at the entry).
+    Live: Delta's own figure, stored by liq_guard after the fill (None until then)."""
+    try:
+        import liq_guard   # local: liq_guard imports the exit manager
+        if paper:
+            v = liq_guard.paper_levels_of(p).get("liquidation_price")
+        else:
+            ids = p.get("order_ids")
+            if isinstance(ids, str):
+                import json
+                ids = json.loads(ids)
+            v = ((ids or {}).get("liq_guard") or {}).get("liquidation_price")
+        return float(v) if v not in (None, "") else None
+    except Exception:
+        return None
+
+
 def open_positions_with_pnl():
     """Open positions priced at the current mark: P&L, P&L %, and the money
     at stake if the stop-loss / take-profit is hit (live sizes converted
@@ -186,6 +204,7 @@ def open_positions_with_pnl():
         if from_delta:
             margin = p["margin_usd"]
         out.append({
+            "liquidation_price": _liquidation_price(p, paper),
             "symbol": symbol, "side": p["side"], "mode": "paper" if paper else "live", "is_paper": paper,
             "entry_price": entry, "mark_price": mark, "stop_loss": p["stop_loss"], "take_profit": p["take_profit"],
             # Three targets + trailing stop: stop_loss is the CURRENT stop.
@@ -215,7 +234,7 @@ def open_positions_with_pnl():
 
 POSITION_KINDS = {k: "number" for k in ("entry_price", "mark_price", "stop_loss", "take_profit", "size", "units",
                                           "notional", "pnl", "pnl_pct", "sl_amount", "tp_amount", "leverage",
-                                          "margin", "roe_pct", "entry_value")}
+                                          "margin", "roe_pct", "entry_value", "liquidation_price")}
 POSITION_KINDS.update(symbol="text", side="text", mode="text", opened_at="time")
 
 
