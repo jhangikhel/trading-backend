@@ -5,6 +5,9 @@ Trade controls for Daily Premium (dp_trades), Iron Condor (ic_trades) and Gold c
     stays open with the other legs; its P&L counts what was closed plus what is still open.
   - Levels on the coin price (perp mark): stop-loss / target above or below, and a trailing stop that follows
     the price by a $ distance. Checked every few seconds; the whole trade is closed when one is hit.
+  - Daily Premium default stop-loss (every DP strategy, setting default_sl_atr): the farther of the option chain's
+    stop and the sold strike +/- 2 x ATR(14) of 1-hour candles (dp_stop, as the backtest), worked out at every
+    5-minute bar and kept as rules["default_sl"]; the trade's own stop-loss on that side replaces it.
   - AI suggestion of those levels from the candles of a timeframe (Claude, OpenAI or a custom OpenAI-compatible
     API set up from a pasted curl command, picked on the AI page).
     The AI only suggests: the levels are used once the user applies them.
@@ -34,6 +37,7 @@ import daily_premium_bt as bt
 import daily_premium_overnight as ov
 import daily_premium_trend21 as t21
 import db
+import dp_stop
 import gold_condor_paper as gcp
 import iron_condor_paper as icp
 import options_market as om
@@ -892,7 +896,12 @@ def set_rules(kind, tid, rules):
         best = old["trail_best"] if same else spot           # keep the trail's progress when it is unchanged
         out.update(trail_usd=trail, trail_dir=d, trail_best=best,
                    trail_level=best + trail if d == "above" else best - trail)
-    _upsert(kind, tid, rules=out or None, triggered=None)
+    with _rules_lock:
+        old = _row(kind, tid)
+        keep = ((old.rules if old else None) or {}).get(DEFAULT_SL)
+        if keep:
+            out[DEFAULT_SL] = keep          # the default stop-loss stays (the user's own stop on its side replaces it)
+        _upsert(kind, tid, rules=out or None, triggered=None)
     return get_controls(kind, tid)
 
 
@@ -908,6 +917,7 @@ def monitor_pass(mark_prices=None):
     try:
         if now - _state["rules_at"] >= RULES_SECONDS:
             _state["rules_at"] = now
+            default_stop_pass()
             _check_rules()
             _check_leg_levels()
         if now - _state["loss_at"] >= LOSS_SECONDS:
@@ -957,6 +967,11 @@ def _hit(rules, px, u):
         v = rules.get(k)
         if v and (px >= v if k.endswith("above") else px <= v):
             return f"{word}: {u} {px:,.2f} {'≥' if k.endswith('above') else '≤'} {v:,.2f}"
+    d = rules.get(DEFAULT_SL)
+    if isinstance(d, dict) and d.get("level"):
+        above, v = d.get("side") == "above", float(d["level"])
+        if not rules.get("sl_above" if above else "sl_below") and (px >= v if above else px <= v):
+            return f"Default stop-loss: {u} {px:,.2f} {'≥' if above else '≤'} {v:,.2f} ({_dsl_text(d)})"
     return None
 
 
@@ -983,6 +998,189 @@ def _fire(kind, t, why):
     rm.log_decision(t.underlying, "TRADE_CONTROL", f"{'Daily Premium' if kind == 'dp' else CONDORS[kind].title} "
                     f"#{t.id} closed - {why}. {r.get('message', '')}", {"trade_id": t.id, "kind": kind},
                     strategy=_strategy(kind))
+
+
+# ---------------------------------------------------------------- Daily Premium default stop-loss (dp_stop)
+# Every Daily Premium trade (same-day, also the 0-lot tracking ones, Overnight, 21:30 trend) whose sold leg is still
+# open has a stop-loss on the coin price: the farther of the option chain's stop (option_chain_levels' rule) and the
+# sold strike +/- default_sl_atr x ATR(14) of the perp's 1-hour candles - the backtest's rule (dp_stop). It is worked
+# out again at the start of every 5-minute bar (ATR of the candles complete by then, the chain and the price then)
+# and kept in the trade's controls as rules["default_sl"]; _check_rules checks it with the other levels (the perp
+# mark at / past it closes the whole trade). The trade's own stop-loss on that side (sl_above for a call spread,
+# sl_below for a put spread) replaces it. Tracking trades (0 lots, no positions) keep their level here in memory
+# and end as tracked when the price reaches it, as the backtest ends them. Setting default_sl_atr off (null / 0)
+# removes the levels on the next pass.
+DEFAULT_SL = "default_sl"
+_dsl = {"atr": {}, "chain": {}, "tracking": {}, "errors": {}}
+_rules_lock = threading.RLock()       # read-modify-write of a controls row's rules (set_rules / the default stop)
+
+
+def _dsl_text(d):
+    """How a default stop-loss level was found, for messages."""
+    sign = "+" if d.get("side") == "above" else "-"
+    parts = []
+    if d.get("atr_level") is not None:
+        parts.append(f"sold strike {d.get('sold_strike', 0):,.0f} {sign} {d.get('x', 0):g} x ATR {d.get('atr') or 0:,.2f} "
+                     f"= {d['atr_level']:,.2f}")
+    if d.get("chain_level") is not None:
+        parts.append(f"option chain stop {d['chain_level']:,.2f}")
+    return ("the farther of " + " and ".join(parts)) if len(parts) == 2 else (parts[0] if parts else "default")
+
+
+def _sold_leg(kind, t):
+    """(q, sold strike) of a one-sided Daily Premium trade whose sold leg is still open (q +1 call spread, -1 put
+    spread), else None."""
+    if kind != "dp":
+        return None
+    sells = [l for l in t.legs or [] if l.get("action") == "sell" and l.get("strike") is not None]
+    if len(sells) != 1:
+        return None
+    l = sells[0]
+    if t.status != "tracking" and l.get("leg") not in {x["leg"] for x in _open_legs_now(kind, t)}:
+        return None
+    put = "put" in (l.get("leg") or "") or str(l.get("symbol") or "").startswith("P-")
+    return (-1 if put else 1), float(l["strike"])
+
+
+def _atr_at(u, bar):
+    """ATR(14) of the perp's 1-hour candles complete at `bar` (cached per bar)."""
+    key = (u, bar)
+    if key not in _dsl["atr"]:
+        rows = om.candles(u, "1h", 40)
+        cs = [(int(c["t"]), c["o"], c["h"], c["l"], c["c"]) for c in rows
+              if None not in (c.get("o"), c.get("h"), c.get("l"), c.get("c"))]
+        _dsl["atr"] = {k: v for k, v in _dsl["atr"].items() if k[1] >= bar}
+        _dsl["atr"][key] = dp_stop.atr(cs, bar)
+    return _dsl["atr"][key]
+
+
+def _chain_at(u, expiry, bar):
+    """([(strike, call OI, put OI)], {strike: (call mark, put mark)}, coin price) of an expiry's chain, read once
+    per bar."""
+    import option_chain_levels as ocl     # local: it imports this module
+    key = (u, expiry, bar)
+    if key not in _dsl["chain"]:
+        ch = om.chain(u, expiry)
+        rows, marks = [], {}
+        for r in ch["rows"]:
+            c, p = r.get("call"), r.get("put")
+            k = float(r["strike"])
+            rows.append((k, (c or {}).get("oi"), (p or {}).get("oi")))
+            marks[k] = (ocl._px(c), ocl._px(p))
+        _dsl["chain"] = {k: v for k, v in _dsl["chain"].items() if k[2] >= bar}
+        _dsl["chain"][key] = (rows, marks, ch.get("spot"))
+    return _dsl["chain"][key]
+
+
+def default_level(t, q, ks, x, bar):
+    """The default stop-loss of a trade for the 5-minute bar starting at `bar` (dp_stop). Raises when the candles
+    or the chain can't be read (the next pass tries again; the level before stays in force)."""
+    import option_chain_levels as ocl
+    u = t.underlying
+    a = _atr_at(u, bar)
+    la = dp_stop.atr_level(q, ks, a, x)
+    rows, marks, spot = _chain_at(u, ocl._expiry_key(t), bar)
+    spot = spot or om.spot(u)
+    lc = dp_stop.chain_level(rows, spot, q, ks, float(t.credit or 0.0), lambda k: marks.get(k, (None, None)))
+    lvl = dp_stop.farther(q, [la, lc])
+    r2 = lambda v: round(v, 2) if v is not None else None
+    return {"level": r2(lvl), "side": "above" if q > 0 else "below", "x": x, "sold_strike": ks, "atr": r2(a),
+            "atr_level": r2(la), "chain_level": r2(lc), "spot": r2(spot), "bar": bar,
+            "at": datetime.fromtimestamp(bar, timezone.utc).isoformat()}
+
+
+def default_stop_pass():
+    """Each pass (monitor_pass, before _check_rules): the default stop-loss of every open Daily Premium trade,
+    worked out again at a new 5-minute bar; removed where it no longer applies; a tracking trade whose level the
+    price reached is ended."""
+    try:
+        x = float(dp.get_settings().get("default_sl_atr") or 0)
+        with db.begin() as conn:
+            rows = conn.execute(select(dp_trades).where(dp_trades.c.status.in_(("open", "tracking", "stop_hedge")))).all()
+    except Exception as e:
+        _dsl_error(0, e)
+        return
+    bar = int(time.time()) // bt.BAR * bt.BAR
+    spots, tracking = {}, set()
+    for t in rows:
+        try:
+            if t.status == "tracking":
+                tracking.add(t.id)
+                _default_tracking(t, x, bar, spots)
+            else:
+                _default_rules(t, x, bar)
+        except Exception as e:
+            _dsl_error(t.id, e)
+    for tid in [k for k in _dsl["tracking"] if k not in tracking]:
+        _dsl["tracking"].pop(tid, None)
+
+
+def _default_rules(t, x, bar):
+    """A trade with positions: its default stop-loss in its controls' rules (checked by _check_rules)."""
+    sold = _sold_leg("dp", t) if x > 0 and not _expired(t) else None
+    with _rules_lock:
+        r = _row("dp", t.id)
+        if r is not None and r.triggered:
+            return                          # closing (a level was hit) or closed by hand: left as it is
+        rules = dict((r.rules if r else None) or {})
+        cur = rules.get(DEFAULT_SL)
+        if sold is None:
+            if cur is not None:
+                rules.pop(DEFAULT_SL)
+                _upsert("dp", t.id, rules=rules or None)
+            return
+        if cur and cur.get("bar") == bar and cur.get("x") == x and cur.get("sold_strike") == sold[1]:
+            return
+    new = default_level(t, *sold, x, bar)   # exchange reads outside the lock
+    with _rules_lock:
+        r = _row("dp", t.id)
+        if r is not None and r.triggered:
+            return
+        rules = dict((r.rules if r else None) or {})
+        rules[DEFAULT_SL] = new
+        _upsert("dp", t.id, rules=rules)
+    if cur is None:
+        rm.log_decision(t.underlying, "TRADE_CONTROL", f"Daily Premium #{t.id}: default stop-loss "
+                        f"{t.underlying} {'≥' if new['side'] == 'above' else '≤'} "
+                        f"{new['level'] if new['level'] is not None else '-'} ({_dsl_text(new)}), worked out again "
+                        f"every 5 minutes", {"trade_id": t.id, "kind": "dp", DEFAULT_SL: new}, strategy="daily_premium")
+
+
+def _default_tracking(t, x, bar, spots):
+    """A tracking trade (0 lots): its level kept in memory; ended as tracked once the price reaches it."""
+    sold = _sold_leg("dp", t) if x > 0 and not _expired(t) else None
+    if sold is None:
+        _dsl["tracking"].pop(t.id, None)
+        return
+    cur = _dsl["tracking"].get(t.id)
+    if not cur or cur.get("bar") != bar or cur.get("x") != x:
+        cur = _dsl["tracking"][t.id] = default_level(t, *sold, x, bar)
+    lvl = cur.get("level")
+    if not lvl:
+        return
+    u = t.underlying
+    if u not in spots:
+        spots[u] = om.spot(u)
+    px = spots[u]
+    above = cur["side"] == "above"
+    if px and (px >= lvl if above else px <= lvl):
+        why = f"would have hit the default stop-loss ({u} {px:,.2f} {'≥' if above else '≤'} {lvl:,.2f})"
+        if dp.end_tracking(t, why):
+            rm.log_decision(u, "TRADE_CONTROL", f"Daily Premium #{t.id} (tracking, 0 lots) ended - {why}; "
+                            f"{_dsl_text(cur)}", {"trade_id": t.id, "kind": "dp", DEFAULT_SL: cur}, strategy="daily_premium")
+        _dsl["tracking"].pop(t.id, None)
+
+
+def tracking_default_stop(tid):
+    """The default stop-loss level of a tracking trade (None if none worked out yet)."""
+    return _dsl["tracking"].get(tid)
+
+
+def _dsl_error(tid, e):
+    if time.time() - _dsl["errors"].get(tid, 0) > 300:          # one log line per trade per 5 minutes
+        _dsl["errors"][tid] = time.time()
+        app_logger.log_error("trade_controls", f"Default stop-loss of Daily Premium #{tid} failed: {e}",
+                             {"traceback": traceback.format_exc()})
 
 
 # ---------------------------------------------------------------- option-premium SL / target per leg

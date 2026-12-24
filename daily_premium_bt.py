@@ -13,8 +13,14 @@ same day at 12:00 UTC (17:30 IST); an evening entry (13:00-17:00 UTC = 18:30-
              long put = first listed strike <= short - W x EM
     below -> sell a CALL spread (mirrored)
   Exit: buy it back once it costs <= (1 - TP) x the credit (TP 0.7 = 70% of the
-  credit kept), else it settles at expiry. No stop-loss: the long leg caps the
-  loss (stops on option prices lost money in every test).
+  credit kept), else it settles at expiry. Default stop-loss on the coin price
+  (dp_stop, default_sl_atr): the farther of the option chain's stop (just past
+  the OI wall or the break-even, the nearer) and the sold strike +/- 2 x ATR(14)
+  of 1-hour candles, worked out every 5 minutes and hit when the perp mark's
+  5-minute high / low reaches it; the legs are bought back / sold at the stop
+  level (Black-Scholes at each leg's own implied vol). A safety net for runaway
+  moves: the long leg still caps the loss (stops on option prices lost money in
+  every test).
   Pause (losing streak): no new entries on a day when the strategy's running
   result (all its trades, also the ones the pause skipped) is below its
   average of the last 8 settled days.
@@ -41,13 +47,17 @@ strikes Delta lists between its points (OFF_GRID), as live picks from every
 listed strike.
 
 Data is fetched from Delta on demand and cached per day under
-data_backtest/daily_premium/<U>/<YYYY-MM-DD>.pkl.
+data_backtest/daily_premium/<U>/<YYYY-MM-DD>.pkl; the default stop's perp candles
+(MARK: 5-minute, 1-hour) per month under data_backtest/daily_premium/_perp/<U>/,
+and the option open interest it reads (only on a bar past the ATR level) per day
+under data_backtest/daily_premium_oi/<U>/<YYYY-MM-DD>.pkl.
 """
 import math
 import os
 import pickle
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -55,6 +65,7 @@ import numpy as np
 import requests
 
 import delta_costs
+import dp_stop
 
 BASE = "https://api.india.delta.exchange/v2"
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_backtest", "daily_premium")
@@ -150,6 +161,9 @@ DEFAULTS = {
                                    # stop: close the day's open trades when the day's loss reaches it
     "daily_loss_pct": None,   # no new entries for the rest of the day once the day's closed losses
                               # reach this % of the strategy capital (None = off)
+    "default_sl_atr": dp_stop.ATR_X,  # default stop-loss on the coin price (dp_stop): the farther of the option
+                                      # chain's stop and the sold strike +/- this x ATR(14) of 1-hour candles,
+                                      # worked out every 5 minutes (None / 0 = off). Live: every DP strategy
 }
 
 _sess = requests.Session()
@@ -337,6 +351,215 @@ class Day:
             self.dirty = False
 
 
+# ---------------------------------------------------------------- default stop-loss data (dp_stop)
+PERP_CACHE = os.path.join(CACHE, "_perp")
+OI_CACHE = os.path.join(os.path.dirname(CACHE), "daily_premium_oi")
+PERP_KINDS = {"mark5": ("MARK:", "5m", 300), "c60": ("", "1h", 3600)}   # kind: (symbol prefix, resolution, seconds)
+OI_RANGE_EM = 3.2        # open interest fetched up to this many expected moves past the price (the rule reads 3)
+_perp_mem, _perp_lock = OrderedDict(), threading.Lock()
+_oi_mem, _oi_lock = OrderedDict(), threading.Lock()
+
+
+def _history(sym, res, a, b):
+    """Delta's candles of `sym` (resolution `res`) from a to b: its rows, [] when it has none."""
+    for k in range(6):
+        try:
+            r = _sess.get(f"{BASE}/history/candles", params={"resolution": res, "symbol": sym, "start": a, "end": b},
+                          timeout=30)
+            if r.status_code == 429:
+                time.sleep(2 + k)
+                continue
+            if 400 <= r.status_code < 500:
+                return []                  # a symbol Delta does not know
+            r.raise_for_status()
+            return r.json().get("result") or []
+        except Exception:
+            time.sleep(1 + 2 * k)
+    raise RuntimeError(f"Delta candles unavailable for {sym}")
+
+
+def _month_start(t):
+    d = datetime.fromtimestamp(t, timezone.utc)
+    return int(datetime(d.year, d.month, 1, tzinfo=timezone.utc).timestamp())
+
+
+def _next_month(m0):
+    d = datetime.fromtimestamp(m0, timezone.utc)
+    return int(datetime(d.year + d.month // 12, d.month % 12 + 1, 1, tzinfo=timezone.utc).timestamp())
+
+
+def _perp_month(u, kind, m0, need):
+    """{bar start: (open, high, low, close)} of the perp's `kind` candles in the month starting m0, holding every
+    candle complete by `need` (cached per month; only complete candles are kept). Call with _perp_lock held."""
+    key = (u, kind, m0)
+    m = _perp_mem.get(key)
+    path = os.path.join(PERP_CACHE, u, f"{kind}_{datetime.fromtimestamp(m0, timezone.utc):%Y-%m}.pkl")
+    if m is None and os.path.exists(path):
+        try:
+            with open(path, "rb") as f:
+                m = pickle.load(f)
+        except Exception:
+            m = None
+    m = m or {"bars": {}, "to": m0}
+    m1 = _next_month(m0)
+    now = int(time.time())
+    if m["to"] < min(need, m1, now):
+        prefix, res, sec = PERP_KINDS[kind]
+        a, b = max(m0, m["to"] - 2 * sec), min(m1, now)
+        bars = dict(m["bars"])
+        while a < b:
+            e = min(a + 2000 * sec, b)
+            for x in _history(prefix + PERP[u], res, a, e):
+                t = int(x["time"])
+                if x.get("close") is not None and m0 <= t < m1 and t + sec <= now:
+                    bars[t] = (float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"]))
+            a = e
+        m = {"bars": bars, "to": b}
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump(m, f)
+        os.replace(tmp, path)
+    _perp_mem[key] = m
+    _perp_mem.move_to_end(key)
+    while len(_perp_mem) > 12:
+        _perp_mem.popitem(last=False)
+    return m["bars"]
+
+
+def perp_bars(u, kind, a, b):
+    """{bar start: (o, h, l, c)} of the perp's candles (kind "mark5": Delta's MARK: price, 5-minute; "c60": the
+    perp's own trades, 1-hour) starting in [a, b) and complete by b."""
+    sec = PERP_KINDS[kind][2]
+    out = {}
+    with _perp_lock:
+        m0 = _month_start(a)
+        while m0 < b:
+            out.update({t: v for t, v in _perp_month(u, kind, m0, b).items() if a <= t < b and t + sec <= b})
+            m0 = _next_month(m0)
+    return out
+
+
+def _oi_day(u, day):
+    """The day's cached option open interest {symbol: {bar start: OI} or None (none), "__from": {symbol: from}}.
+    Call with _oi_lock held."""
+    key = (u, day.strftime("%Y-%m-%d"))
+    d = _oi_mem.get(key)
+    if d is None:
+        path = os.path.join(OI_CACHE, u, key[1] + ".pkl")
+        d = {}
+        if os.path.exists(path):
+            try:
+                with open(path, "rb") as f:
+                    d = pickle.load(f)
+            except Exception:
+                d = {}
+    _oi_mem[key] = d
+    _oi_mem.move_to_end(key)
+    while len(_oi_mem) > 16:
+        _oi_mem.popitem(last=False)
+    return d
+
+
+def _oi_ensure(u, day, d, syms, t_from, t_to):
+    """Fetch the 5-minute open interest of the symbols the day's cache lacks (from t_from), then save it."""
+    frm = d.setdefault("__from", {})
+    t0 = int(day.timestamp())
+    new = 0
+    for sym in syms:
+        if sym in d and frm.get(sym, t0) <= t_from:
+            continue
+        rows = _history("OI:" + sym, "5m", min(t_from, t0), t_to)
+        d[sym] = {int(x["time"]): float(x["close"]) for x in rows if x.get("close") is not None} or None
+        frm[sym] = min(t_from, t0)
+        new += 1
+    if new:
+        path = os.path.join(OI_CACHE, u, day.strftime("%Y-%m-%d") + ".pkl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump(d, f)
+        os.replace(tmp, path)
+
+
+class DefaultStop:
+    """The default stop-loss (dp_stop) of one backtest trade: the stop in force during the 5-minute bar starting
+    at t is worked out from what is known at t (the bar before's close: key t - BAR) - the sold strike + / - x
+    ATR(14) of the 1-hour candles complete by t, and the option chain's stop (open interest and at-the-money
+    marks at key t - BAR), the farther of the two; hit when the bar's mark high (call spread) / low (put spread)
+    reaches it. The chain is read only on a bar that reaches the ATR level: the farther level can't be hit on
+    any other bar."""
+
+    def __init__(self, u, day, d, leg, credit, te, texp, em, x):
+        self.u, self.day, self.d = u, day, d
+        self.typ, self.ks, self.kl = leg[0], leg[1], leg[2]
+        self.q = 1 if self.typ == "C" else -1
+        self.credit, self.te, self.texp, self.em, self.x = credit, te, texp, em, x
+        self.mark = perp_bars(u, "mark5", te - BAR, texp)
+        self.c60 = sorted((t, *v) for t, v in perp_bars(u, "c60", te - 24 * 3600, texp).items())
+
+    def chain_level(self, key, spot):
+        """option_chain_levels' stop at bar key `key` with the coin at `spot` (dp_stop.chain_level)."""
+        u, day, q = self.u, self.day, self.q
+        step = STEP[u]
+        t_from, t_to = self.te, self.texp + BAR
+        with _oi_lock:
+            oi = _oi_day(u, day)
+            near = strike_candidates(u, spot - 2 * step, spot + 2 * step)
+            _oi_ensure(u, day, oi, [option_symbol(u, typ, k, day) for k in near for typ in ("C", "P")], t_from, t_to)
+            rows = self._rows(oi, key)
+        if not rows:
+            return None
+        atm = min(sorted(r[0] for r in rows), key=lambda k: abs(k - spot))
+        cm, pm = self._atm(atm, key)
+        em = (cm + pm) / dp_stop.EM_FACTOR if cm is not None and pm is not None else None
+        reach = OI_RANGE_EM * (em or self.em)
+        side = strike_candidates(u, spot, spot + reach) if q > 0 else strike_candidates(u, spot - reach, spot)
+        with _oi_lock:
+            oi = _oi_day(u, day)
+            _oi_ensure(u, day, oi, [option_symbol(u, self.typ, k, day) for k in side], t_from, t_to)
+            rows = self._rows(oi, key)
+        return dp_stop.chain_level(rows, spot, q, self.ks, self.credit, lambda k: self._atm(k, key))
+
+    def _rows(self, oi, key):
+        by_k = {}
+        for sym, ser in oi.items():
+            if sym.startswith("__") or not ser or key not in ser:
+                continue
+            typ, _, k, _ = sym.split("-")
+            by_k.setdefault(float(k), {})[typ] = ser[key]
+        return [(k, v.get("C"), v.get("P")) for k, v in sorted(by_k.items())]
+
+    def _atm(self, k, key):
+        c, p = self.d.option("C", k, need_from=self.te), self.d.option("P", k, need_from=self.te)
+        return (c.get(key) if c else None), (p.get(key) if p else None)
+
+    def hit(self, t):
+        """(level, price the legs are closed at, ATR level, chain level) when the stop is hit during the bar
+        starting at t, else None. No check on a bar without the mark's candle or the one before it."""
+        m, mk = self.mark.get(t), self.mark.get(t - BAR)
+        if m is None or mk is None:
+            return None
+        q = self.q
+        la = dp_stop.atr_level(q, self.ks, dp_stop.atr(self.c60, t), self.x)
+        if la is not None and not dp_stop.touched(q, la, m[1], m[2]):
+            return None
+        lc = self.chain_level(t - BAR, mk[3])
+        lvl = dp_stop.farther(q, [la, lc])
+        if not dp_stop.touched(q, lvl, m[1], m[2]):
+            return None
+        # live checks the mark every few seconds: it fires at the level, or at once (about the bar's open) when
+        # the bar opens past it
+        return lvl, (max(lvl, m[0]) if q > 0 else min(lvl, m[0])), la, lc
+
+    def exit_prices(self, t, ps, pl, px):
+        """The sold and bought legs' prices at the bar's close time with the coin at px instead of the bar's mark
+        close (Black-Scholes at each leg's own implied vol)."""
+        T = (self.texp - (t + BAR)) / dp_stop.YEAR
+        cl, call = self.mark[t][3], self.typ == "C"
+        return dp_stop.reprice(ps, cl, px, self.ks, T, call), dp_stop.reprice(pl, cl, px, self.kl, T, call)
+
+
 # ---------------------------------------------------------------- one day
 def _side_marks(d, typ, k0, q, spot, te, target, tries=60):
     """Option prices at entry for the premium rule's search around k0 (walk_marks, on the price history)."""
@@ -478,6 +701,9 @@ def simulate_day(u, day, s):
         exit_cost, reason, xt = None, "EXPIRY", texp
         exit_fees = spread_out = 0.0
         exit_t = None
+        dsl_x = float(s.get("default_sl_atr") or 0)
+        dsl = DefaultStop(u, day, d, legs[0], credit, te, texp, em, dsl_x) if dsl_x > 0 and len(legs) == 1 else None
+        stop, stop_fill = None, None
         # every 5-minute candle that closes before expiry: the one closing at expiry is seen live only once the
         # options have expired (the trade then settles), so it is not checked here either
         for t in range(te + BAR, texp - BAR, BAR):
@@ -495,6 +721,19 @@ def simulate_day(u, day, s):
             if missing:
                 continue
             path.append((t + BAR, cost + cfees))
+            hit = dsl.hit(t) if dsl is not None else None
+            if hit:     # the default stop-loss: checked before the take-profit, its level is reached within the bar
+                lvl, px, la, lc = hit
+                typ, ks, kl, a, b = legs[0]
+                ps2, pl2 = dsl.exit_prices(t, a[t], b[t], px)
+                xs, xl = ps2 + half_spread(u, ps2), max(pl2 - half_spread(u, pl2), 0.0)
+                exit_fees = fee(px, xs, u) + fee(px, xl, u)
+                exit_cost, reason, xt = xs - xl + exit_fees, "DEFAULT_STOP", t + BAR
+                spread_out = half_spread(u, ps2) + min(half_spread(u, pl2), pl2)
+                exit_t, stop_fill = t, (xs, xl)
+                path[-1] = (t + BAR, exit_cost)
+                stop = {"level": lvl, "price": px, "atr_level": la, "chain_level": lc}
+                break
             if tp and cost <= (1 - tp) * credit:
                 exit_cost, reason, xt = cost + cfees, "TAKE_PROFIT", t + BAR
                 exit_fees, spread_out = cfees, cspread
@@ -525,7 +764,9 @@ def simulate_day(u, day, s):
         for typ, ks, kl, a, b in legs:
             name = "put" if typ == "P" else "call"
             ps, pl = a[te], b[te]
-            if exit_t is not None:
+            if stop_fill is not None:
+                xs, xl = stop_fill
+            elif exit_t is not None:
                 xs, xl = a[exit_t] + half_spread(u, a[exit_t]), max(b[exit_t] - half_spread(u, b[exit_t]), 0.0)
             else:
                 xs = max(0.0, (settle - ks) if typ == "C" else (ks - settle))
@@ -544,7 +785,7 @@ def simulate_day(u, day, s):
                 "sides": "".join(l[0] for l in legs), "credit": credit, "fees": fees,
                 "exit_fees": exit_fees, "spread_cost": spread_in + spread_out, "fills": fills, "exit_cost": exit_cost, "width": width,
                 "max_loss": max_loss, "size_loss": size_loss, "pnl": pnl, "r": pnl / size_loss, "reason": reason,
-                "atm_iv": annual_iv(em_mkt, spot, (texp - te0) / 3600), "path": path}
+                "atm_iv": annual_iv(em_mkt, spot, (texp - te0) / 3600), "path": path, "default_stop": stop}
     finally:
         d.save()
 
@@ -984,6 +1225,7 @@ def summarize(out, months, n_skips, start_capital, equity, max_dd, from_date, to
         "take_profit_exits": sum(1 for t in out if t["reason"] == "TAKE_PROFIT"),
         "expiry_exits": sum(1 for t in out if t["reason"] == "EXPIRY"),
         "liq_guard_exits": sum(1 for t in out if t["reason"] == "LIQ_GUARD"),
+        "default_stop_exits": sum(1 for t in out if t["reason"] == "DEFAULT_STOP"),
         "worst_trade_pct": round(100 * min((t["pnl_usd"] / t["equity_before"] for t in out if t["equity_before"] > 0), default=0), 2),
         "skipped_days": n_skips,
         "total_fees": round(sum(t.get("fees_usd", 0) for t in out), 2),

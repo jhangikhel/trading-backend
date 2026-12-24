@@ -138,7 +138,7 @@ def _example_table(r, P):
 def _is_default(st):
     import daily_premium_bt as bt
     d = bt.DEFAULTS
-    keys = ("k", "w", "tp", "strike_rule", "short_premium", "risk_pct", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "skip_weekdays", "low_iv", "low_iv_size")
+    keys = ("k", "w", "tp", "strike_rule", "short_premium", "risk_pct", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "skip_weekdays", "low_iv", "low_iv_size", "default_sl_atr")
     return (sorted(st.get("entry_hours_utc") or []) == sorted(d["entry_hours_utc"])
             and all(str(st.get(k)) == str(d[k]) for k in keys) and sorted(st["underlyings"]) == ["BTC", "ETH"])
 
@@ -221,8 +221,14 @@ def build_pdf(report, path=None):
                                f"{st['k']}x the expected move (at-the-money straddle) from the price")],
              ["Protection", f"long option {st['w']}x the move further out - fixes the maximum loss"],
              ["Take profit", f"when {round(float(st['tp']) * 100)}% of the premium is kept, else settle at 17:30"],
-             ["Stop-loss", ("dollar stop (below)" if st.get("usd_stop") else "none - the protective option is the stop") if not st.get("sl_x") else
-              f"close when buying back costs {st['sl_x']}x the premium"],
+             ["Stop-loss", ((f"on the coin price: the farther of the option chain's stop (just past the open-interest wall "
+                             f"or the break-even, the nearer) and the sold strike +/- {float(st['default_sl_atr']):g}x ATR(14) "
+                             f"of 1-hour candles, worked out every 5 minutes; the trade closes when the price reaches it"
+                             + ("; also " if st.get("usd_stop") or st.get("sl_x") else ""))
+                            if st.get("default_sl_atr") else "")
+              + (("dollar stop (below)" if st.get("usd_stop") else
+                  ("" if st.get("default_sl_atr") else "none - the protective option is the stop")) if not st.get("sl_x") else
+                 f"close when buying back costs {st['sl_x']}x the premium")],
              ["Size", (f"contracts as for the {st['k']}x-move spread: its max loss {st['risk_pct']}% of the strategy capital, compounding"
                        if st.get("strike_rule") == "premium" and st.get("size_from_em_strikes", True) else
                        f"max loss per trade {st['risk_pct']}% of the strategy capital, compounding")
@@ -358,7 +364,7 @@ def build_pdf(report, path=None):
     for tr in trades:
         entry_t = datetime.fromisoformat(tr["entry_time"]).astimezone(IST).strftime("%H:%M")
         exit_t = datetime.fromisoformat(tr["exit_time"]).astimezone(IST).strftime("%H:%M")
-        tag = {"TAKE_PROFIT": "TP", "STOP_LOSS": "SL", "EXPIRY": "exp", "DAILY_STOP": "DS"}.get(tr["reason"], "")
+        tag = {"TAKE_PROFIT": "TP", "STOP_LOSS": "SL", "DEFAULT_STOP": "SL", "EXPIRY": "exp", "DAILY_STOP": "DS"}.get(tr["reason"], "")
         fl = tr.get("fills") or []
         short = next((f for f in fl if f["action"] == "sell"), None)
         long_ = next((f for f in fl if f["action"] == "buy"), None)

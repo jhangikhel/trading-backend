@@ -27,7 +27,10 @@ Each pass (at most every CHECK_SECONDS):
      expensive: above max_iv_rv x that move. No entries on skip_weekdays (UTC; default Sunday).
      Calm market (the straddle's annual IV <= low_iv): low_iv_size x the lots; at 0 no orders - the trade
      is kept as "tracking" with 0 lots until it would take profit or expire, so it holds the coin's
-     slot and counts toward max_trades_per_day exactly like the backtest. Paused for the day
+     slot and counts toward max_trades_per_day exactly like the backtest (it also ends at the default
+     stop-loss). Default stop-loss on the coin price (dp_stop, default_sl_atr; every Daily Premium
+     strategy): the farther of the option chain's stop and the sold strike +/- 2 x ATR(14) of 1-hour
+     candles, worked out every 5 minutes and watched by trade_controls. Paused for the day
     (losing streak) when the strategy's running result is below its average of the last
     pause_below_avg_days settled days: worked out once a UTC day in a background thread by
     simulating every trade of the last PAUSE_LOOKBACK_DAYS days with the backtest (so the
@@ -68,7 +71,8 @@ SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots"
                     "capital_since": None}   # UTC day capital_usd was set (set by save_settings)
 LIMITS = {"entry_hour_utc": (0, 17), "k": (0.25, 3.0), "short_premium": (0.03, 0.5), "w": (0.25, 4.0), "tp": (0.0, 0.95),
           "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
-          "max_trades_per_day": (1, 20), "pause_below_avg_days": (2, 30), "low_iv_size": (0.0, 1.0)}
+          "max_trades_per_day": (1, 20), "pause_below_avg_days": (2, 30), "low_iv_size": (0.0, 1.0),
+          "default_sl_atr": (0.5, 5.0)}
 PAUSE_LOOKBACK_DAYS = bt.PAUSE_LOOKBACK_DAYS   # days of simulated trades behind the losing-streak pause (40)
 
 _lock = threading.Lock()
@@ -89,7 +93,7 @@ def save_settings(updates, phrase=None):
     cur = get_settings()
     new = dict(cur)
     for k, v in (updates or {}).items():
-        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "low_iv", "skip_weekdays", "capital_usd"):
+        if k not in SETTING_DEFAULTS or v is None and k not in ("max_credit_ratio", "max_pre_move", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "low_iv", "skip_weekdays", "capital_usd", "default_sl_atr"):
             continue
         if k == "capital_since":
             continue   # set together with capital_usd
@@ -101,7 +105,7 @@ def save_settings(updates, phrase=None):
                 new["capital_since"] = datetime.now(timezone.utc).strftime("%Y-%m-%d") if v is not None else None
             new[k] = v
             continue
-        if k == "pause_below_avg_days" and v in (None, "", 0):
+        if k in ("pause_below_avg_days", "default_sl_atr") and v in (None, "", 0):   # off
             new[k] = None
             continue
         if k == "skip_weekdays":
@@ -750,8 +754,16 @@ def _follow_tracking(s):
             if tp and cost is not None and t.credit and cost <= (1 - tp) * t.credit:
                 why = "would have taken profit"
         if why:
-            _update_trade(t.id, status="tracked", pnl_usd=0.0, closed_at=db.now_utc(),
-                          note=f"{t.note or ''} Ended: {why}.".strip())
+            end_tracking(t, why)
+
+
+def end_tracking(t, why):
+    """End a calm-market trade kept with 0 lots: booked as tracked, P&L 0, the reason added to its note. Also used
+    by the default stop-loss (trade_controls). False when it was no longer tracking."""
+    with db.begin() as conn:
+        n = conn.execute(dp_trades.update().where(dp_trades.c.id == t.id, dp_trades.c.status == "tracking").values(
+            status="tracked", pnl_usd=0.0, closed_at=db.now_utc(), note=f"{t.note or ''} Ended: {why}.".strip())).rowcount
+    return bool(n)
 
 
 def _hours(s):

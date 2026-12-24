@@ -147,7 +147,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None)
     skips = [{**s, "strategy": k} for k, p in sel.items() for s in p["skips"]]
     skips.sort(key=lambda s: (s["day"], ORDER.index(s["strategy"])))
     summary = bt.summarize(out, months, len(skips), start_capital, equity, max_dd, from_date, last)
-    summary["stop_loss_exits"] = sum(1 for t in out if t["reason"] == "STOP_LOSS")
+    summary["stop_loss_exits"] = sum(1 for t in out if t["reason"] in ("STOP_LOSS", "DEFAULT_STOP"))
     summary.update(_day_stats(days))
     summary["profit_factor_usd"] = _profit_factor_usd(out)
     unders = sorted({u for p in sel.values() for u in p["coins"]})
@@ -201,7 +201,8 @@ def _strategy(k, p, out, days, start_capital):
             "fees": round(sum(t.get("fees_usd", 0) for t in rows), 2),
             "spread_cost": round(sum(t.get("spread_usd", 0) for t in rows), 2),
             "take_profit_exits": sum(1 for t in rows if t["reason"] == "TAKE_PROFIT"),
-            "stop_loss_exits": sum(1 for t in rows if t["reason"] == "STOP_LOSS"),
+            "stop_loss_exits": sum(1 for t in rows if t["reason"] in ("STOP_LOSS", "DEFAULT_STOP")),
+            "default_stop_exits": sum(1 for t in rows if t["reason"] == "DEFAULT_STOP"),
             "expiry_exits": sum(1 for t in rows if t["reason"] == "EXPIRY"),
             "skipped": len(p["skips"]), "days": len(mine),
             "losing_days": sum(1 for d in mine if d["by"][k] < 0),
