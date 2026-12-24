@@ -66,6 +66,7 @@ import trade_controls_api
 import journal_api
 import menu_api
 import paper_reset
+import pa_levels_api
 from trading_api import router as trading_router
 
 app = FastAPI(
@@ -307,6 +308,7 @@ app.include_router(paper_reset.router)  # /trading/paper-reset (Settings -> Risk
 app.include_router(tables_api.router)  # paged grids: before the routers whose paths it extends
 app.include_router(trade_logs_api.router)  # /trading/trade-log/page (any signed-in user)
 app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Charts page text)
+app.include_router(pa_levels_api.router)  # /trading/pa-levels (top bar: Price Action levels on 4H / 1H / 15m)
 app.include_router(trading_router)
 
 
