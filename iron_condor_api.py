@@ -183,7 +183,7 @@ def build_router(sec, prefix, tag, history_from, coin_example):
                "structure": lambda v: T.c.structure == v, **time_range_bar(T.c.opened_at)}
         out = query_table(T, p, columns, search=("underlying", "status", "note", "trade_day"), bar=bar,
                           default_sort="id", base_where=and_(*conds) if conds else None, row=_page_row,
-                          sums=("pnl_usd", "fees_usd", "max_profit_usd"))
+                          sums=("pnl_usd", "fees_usd", "max_profit_usd", "max_loss_usd", "margin_usd"))
         delta_margin.fill_trades(T, out["items"])   # Capital used of trades opened before it was recorded
         return out
 

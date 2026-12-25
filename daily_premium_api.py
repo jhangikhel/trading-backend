@@ -341,7 +341,8 @@ def trades_page(p: GridParams = Depends(grid_params),
         **time_range_bar(T.c.opened_at),
     }
     out = query_table(T, p, TRADE_COLUMNS, search=("underlying", "status", "note", "trade_day"), bar=bar,
-                      default_sort="id", base_where=base, row=_page_row, sums=("pnl_usd", "fees_usd", "max_profit_usd"))
+                      default_sort="id", base_where=base, row=_page_row,
+                      sums=("pnl_usd", "fees_usd", "max_profit_usd", "max_loss_usd", "margin_usd"))
     _add_exits(out["items"])
     _add_capital(out["items"])
     delta_margin.fill_trades(T, out["items"])   # Capital used of trades opened before it was recorded

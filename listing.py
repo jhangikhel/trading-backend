@@ -190,7 +190,7 @@ def query_table(table, params: GridParams, columns: dict, *, search=(), bar=None
     agg_q = None
     all_aggs = dict(aggregates or {})
     for f in sums:
-        all_aggs[f"__sum_{f}"] = func.coalesce(func.sum(columns[f].expr), 0.0)
+        all_aggs[f"__sum_{f}"] = func.sum(columns[f].expr)  # NULL when no row has a value
     if all_aggs:
         agg_q = select(*[expr.label(name) for name, expr in all_aggs.items()]).select_from(table)
         if where is not None:
@@ -204,13 +204,29 @@ def query_table(table, params: GridParams, columns: dict, *, search=(), bar=None
     if agg is not None:
         if aggregates:
             out["aggregates"] = {k: (agg[k] if agg[k] is not None else 0) for k in aggregates}
-        out["totals"] = {f: float(agg[f"__sum_{f}"] or 0) for f in sums}
+        # None (not 0) when no matching row has a value, so a footer shows "-" rather than a false 0.00
+        out["totals"] = {f: (None if agg[f"__sum_{f}"] is None else float(agg[f"__sum_{f}"])) for f in sums}
     else:
         out["totals"] = {}
     return out
 
 
 # ---------------------------------------------------------------- in-memory lists
+def _sum_known(values):
+    """Sum of the numbers among values; None when there are none (a footer then shows "-")."""
+    nums = []
+    for v in values:
+        if v is None or v == "" or isinstance(v, bool):
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if f == f:  # skip NaN
+            nums.append(f)
+    return sum(nums) if nums else None
+
+
 def _py_condition(kind, op, value):
     if op == "isEmpty":
         return lambda x: x is None or x == ""
@@ -266,7 +282,7 @@ def query_list(items, params: GridParams, kinds: dict, *, search=(), bar=None, d
         out = present + missing
     total = len(out)
     start = params.page * params.page_size
-    totals = {f: sum(float(i.get(f) or 0) for i in out) for f in sums}  # over ALL filtered rows
+    totals = {f: _sum_known(i.get(f) for i in out) for f in sums}  # over ALL filtered rows
     return {"items": out[start:start + params.page_size], "total": total, "page": params.page,
             "page_size": params.page_size, "totals": totals}
 

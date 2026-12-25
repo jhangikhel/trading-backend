@@ -207,7 +207,7 @@ def trades_page(p: GridParams = Depends(grid_params),
     }
     out = query_table(T, p, TRADE_COLUMNS, search=("underlying", "rule", "status", "note", "trade_day"), bar=bar,
                       default_sort="id", base_where=and_(*conds) if conds else None, row=_row,
-                      sums=("pnl_usd", "fees_usd", "max_profit_usd", "max_loss_usd"))
+                      sums=("pnl_usd", "fees_usd", "max_profit_usd", "max_loss_usd", "margin_usd"))
     delta_margin.fill_trades(T, out["items"])   # Capital used: Delta's margin rates at entry (an estimate)
     return out
 
