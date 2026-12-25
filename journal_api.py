@@ -22,7 +22,7 @@ import journal as jr
 import trade_controls as tc
 
 router = APIRouter(prefix="/journal", tags=["journal"])
-Section = Literal["dp", "ic", "gc", "zones", "all"]
+Section = Literal["dp", "ic", "gc", "ts", "zones", "all"]
 Provider = Optional[Literal["anthropic", "openai", "custom"]]
 
 
@@ -60,7 +60,7 @@ class EntryIn(BaseModel):
 
 class TradeNoteIn(BaseModel):
     key: str = Field(..., max_length=80)
-    section: Literal["dp", "ic", "gc", "zones", "futures"]
+    section: Literal["dp", "ic", "gc", "ts", "zones", "futures"]
     day: str = Field(..., max_length=10)
     note: Optional[str] = Field(None, max_length=jr.MAX_NOTE)
     mistakes: List[str] = Field(default_factory=list, max_length=20)

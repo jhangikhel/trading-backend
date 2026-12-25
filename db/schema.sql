@@ -640,6 +640,46 @@ CREATE TABLE IF NOT EXISTS trading_mode (
 	CONSTRAINT ck_trading_mode_mode CHECK (mode IN ('paper', 'live'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS ts_settings (
+	id INTEGER NOT NULL AUTO_INCREMENT, 
+	settings LONGTEXT NOT NULL, 
+	updated_at DATETIME(6) NOT NULL, 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ts_trades (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	underlying VARCHAR(8) NOT NULL, 
+	trade_day VARCHAR(10) NOT NULL, 
+	rule VARCHAR(8) NOT NULL, 
+	side VARCHAR(4), 
+	mode VARCHAR(10) NOT NULL, 
+	status VARCHAR(12) NOT NULL, 
+	entry_hour INTEGER, 
+	expiry DATETIME(6), 
+	lots INTEGER, 
+	spot FLOAT(53), 
+	expected_move FLOAT(53), 
+	iv_rv FLOAT, 
+	legs LONGTEXT, 
+	credit FLOAT(53), 
+	max_loss_usd FLOAT(53), 
+	max_profit_usd FLOAT(53), 
+	fees_usd FLOAT(53), 
+	pnl_usd FLOAT(53), 
+	capital_usd FLOAT(53), 
+	risk_usd FLOAT(53), 
+	settle_price FLOAT(53), 
+	note TEXT, 
+	details LONGTEXT, 
+	opened_at DATETIME(6) NOT NULL, 
+	closed_at DATETIME(6), 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_ts_trades_day ON ts_trades (underlying, trade_day);
+CREATE INDEX ix_ts_trades_status ON ts_trades (status);
+
 CREATE TABLE IF NOT EXISTS users (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	username VARCHAR(64) NOT NULL, 

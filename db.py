@@ -852,6 +852,50 @@ gc_trades = Table(
 )
 
 
+# Twin spreads section (twin_spreads.py): two same-day credit spreads on BTC and ETH at 10:00 UTC, held to the
+# 12:00 UTC expiry, paper only. Trend spread: sells the side the price is not going (puts above the 24 h
+# average); Counter spread: sells the other side. Skipped when IV/RV is under the setting. Own tables, so the
+# trades never net with other strategies' legs and stay out of the paper balance.
+ts_settings = Table(
+    "ts_settings", metadata,
+    Column("id", Integer, primary_key=True),                 # 1 = the paper strategy
+    Column("settings", JSONText, nullable=False),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+)
+
+ts_trades = Table(
+    "ts_trades", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("underlying", String(8), nullable=False),          # BTC / ETH
+    Column("trade_day", String(10), nullable=False),          # UTC date of the expiry
+    Column("rule", String(8), nullable=False),                # trend / counter
+    Column("side", String(4), nullable=True),                 # call / put (the side sold)
+    Column("mode", String(10), nullable=False),               # paper
+    Column("status", String(12), nullable=False),             # open / expired / closed / skipped
+    Column("entry_hour", Integer, nullable=True),             # UTC entry hour (10)
+    Column("expiry", UtcDateTime, nullable=True),
+    Column("lots", Integer, nullable=True),
+    Column("spot", Money, nullable=True),
+    Column("expected_move", Money, nullable=True),
+    Column("iv_rv", Float, nullable=True),                    # expected move / realized move at entry
+    Column("legs", JSONText, nullable=True),                  # [{leg, symbol, strike, action, price, mark, delta}]
+    Column("credit", Money, nullable=True),                   # per 1 coin, at the fill prices
+    Column("max_loss_usd", Money, nullable=True),
+    Column("max_profit_usd", Money, nullable=True),
+    Column("fees_usd", Money, nullable=True),
+    Column("pnl_usd", Money, nullable=True),
+    Column("capital_usd", Money, nullable=True),              # display capital at entry
+    Column("risk_usd", Money, nullable=True),                 # risk per trade setting at entry
+    Column("settle_price", Money, nullable=True),
+    Column("note", Text, nullable=True),
+    Column("details", JSONText, nullable=True),               # the entry checks (24 h average, sigma, ...)
+    Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("closed_at", UtcDateTime, nullable=True),
+    Index("ix_ts_trades_day", "underlying", "trade_day"),
+    Index("ix_ts_trades_status", "status"),
+)
+
+
 # Trading journal (journal.py): each user's own notes, private to that user. One entry per user, section and
 # IST day; notes and mistake tags per trade (shared by the section's journal and the combined one); AI reviews.
 journal_entries = Table(

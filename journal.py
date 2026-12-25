@@ -28,11 +28,12 @@ import contracts
 import db
 import trade_controls as tc
 from db import (decisions, dp_trades, gc_trades, ic_trades, journal_entries, journal_reviews, journal_trade_notes,
-                positions, trade_controls, trades)
+                positions, trade_controls, trades, ts_trades)
 
 IST = timezone(timedelta(hours=5, minutes=30))
-SECTIONS = {"dp": "Daily premium", "ic": "Iron condor", "gc": "Gold condor", "zones": "Zones", "all": "All strategies"}
-NOTE_SECTIONS = ("dp", "ic", "gc", "zones", "futures")         # a trade's own section (futures = not Zones)
+SECTIONS = {"dp": "Daily premium", "ic": "Iron condor", "gc": "Gold condor", "ts": "Twin spreads", "zones": "Zones",
+            "all": "All strategies"}
+NOTE_SECTIONS = ("dp", "ic", "gc", "ts", "zones", "futures")         # a trade's own section (futures = not Zones)
 PERIODS = (7, 30, 90, 365)
 PLAN = ("yes", "partly", "no")
 TEXT_FIELDS = ("went_well", "went_wrong", "lessons", "notes")
@@ -64,17 +65,17 @@ MISTAKE_LABEL = {m[0]: m[1] for m in MISTAKES}
 EMOTIONS = ["calm", "confident", "focused", "anxious", "fearful", "greedy", "frustrated", "impatient", "bored", "tired",
             "overconfident"]
 
-OPTION_TABLES = {"dp": dp_trades, "ic": ic_trades, "gc": gc_trades}
+OPTION_TABLES = {"dp": dp_trades, "ic": ic_trades, "gc": gc_trades, "ts": ts_trades}
 LIVE = ("open", "stop_hedge")                                 # stop_hedge: a Trend 21:30 trade still holding its hedge
 NOT_TRADED = ("skipped", "failed", "tracking", "tracked")       # rows for days without a real trade
 DP_NAMES = {None: "Daily premium same-day", "overnight": "Daily premium overnight", "trend2130": "Daily premium trend 21:30"}
 STRUCTURES = {"ic": "Iron condor", "fly": "Iron butterfly"}
 FUT_NAMES = {"zones": "Zones", "price_action": "Price Action", "smc": "SMC", "price_trigger": "Price trigger",
              "breakout": "Breakout", "buildup": "Build-up break", "ask_ai": "Ask AI"}
-EVENT_STRATEGY = {"dp": "daily_premium", "ic": "iron_condor", "gc": "gold_condor", "zones": "zones"}
+EVENT_STRATEGY = {"dp": "daily_premium", "ic": "iron_condor", "gc": "gold_condor", "ts": "twin_spreads", "zones": "zones"}
 QUIET_ACTIONS = ("HOLD", "NO_SIGNAL", "SKIP")                  # the futures scheduler's every-bar rows
 MANUAL_ACTIONS = ("TRADE_CONTROL", "TRIGGER_CREATED", "TRIGGER_CANCELLED", "OPTION_CONDOR_OPENED", "CONDOR_CLOSED")
-KEY_RE = re.compile(r"^(?:(?:dp|ic|gc):\d{1,18}|fut:[A-Za-z0-9_.-]{1,24}:[0-9T:+.-]{10,40})$")
+KEY_RE = re.compile(r"^(?:(?:dp|ic|gc|ts):\d{1,18}|fut:[A-Za-z0-9_.-]{1,24}:[0-9T:+.-]{10,40})$")
 
 
 class JournalError(ValueError):
@@ -595,10 +596,14 @@ SECTION_TEXT = {
     "ic": "Iron condor: an automated paper strategy that opens iron condors or iron butterflies on BTC / ETH options "
           "in the evening (IST) and holds them to the next expiry unless a stop, target or adjustment closes them.",
     "gc": "Gold condor: the Iron condor strategy on Gold (XAUT) options, paper only.",
+    "ts": "Twin spreads: an automated paper strategy that sells two same-day credit spreads on BTC / ETH at 15:30 IST "
+          "(a Trend spread on the side the price moves away from and a Counter spread on the other side), held to "
+          "the 17:30 IST expiry, skipped when options are cheap against the price's recent moves (IV/RV under 0.65).",
     "zones": "Zones: discretionary futures trades the trader takes by hand from supply / demand zones on the chart "
              "(market now or at the zone edge), with an ATR stop and three targets; the exits are then automatic.",
     "all": "All strategies together: Daily premium (same-day option premium selling on BTC / ETH), Iron condor and "
-           "Gold condor (evening iron condors / butterflies, paper), Zones (discretionary futures trades from chart "
+           "Gold condor (evening iron condors / butterflies, paper), Twin spreads (two same-day credit spreads at 15:30 IST, "
+           "paper), Zones (discretionary futures trades from chart "
            "zones) and the futures bots (Price Action, SMC, price triggers).",
 }
 
