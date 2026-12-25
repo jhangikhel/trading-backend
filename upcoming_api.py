@@ -18,6 +18,10 @@ what is already known about it:
           Both run on their own switch: the same-day strategy's on/off, no-trade weekdays and losing-streak pause
           don't apply to them, so no skip is certain before their entry (the cheap-evening check, the trend side
           and the prices are known only then).
+  * ts    Twin spreads (twin_spreads, paper only, its own section): BTC and ETH at 10:00 UTC (15:30 IST, 30-minute
+          window), two spreads per coin (trend + counter) on the option that expires the same day at 12:00 UTC.
+          A coin lists both spreads already taken in the window under "trades" (rule, status, id, note) and the
+          first of them under "trade". Its own switch and spread switches only: no pause or weekday skip applies.
 Per entry: entry (start of its window), window_end, expiry, coins, and per coin a known outcome: a trade already
 taken in this window (status, id, note) or a skip that is certain now (a no-trade weekday, the losing-streak pause
 of that day). Whether the trade passes its market filters is known only at the entry: the frontend prices the next
@@ -35,7 +39,9 @@ import daily_premium_trend21 as t21
 import db
 import gold_condor_paper as gcp
 import iron_condor_paper as icp
-from db import dp_trades
+import twin_spreads as ts
+import twin_spreads_bt as tsbt
+from db import dp_trades, ts_trades
 
 router = APIRouter(prefix="/trading", tags=["trading automation"])
 
@@ -164,6 +170,45 @@ def trend21_entries(n, now=None):
                      f"take profit at {t21.TP_X * 100:g}% of the credit, stop at {t21.STOP_X:g}x the credit.")}
 
 
+def ts_entries(n, now=None):
+    """The next n entries of Twin spreads (one a day at 10:00 UTC, two spreads per coin, paper only)."""
+    s = ts.get_settings()
+    now = now or datetime.now(timezone.utc)
+    first = ts.next_entry(now)
+    times = [first + timedelta(days=i) for i in range(n)]
+    win = timedelta(minutes=ts.WINDOW_MIN)
+    coins = [u for u in (s.get("coins") or []) if u in tsbt.COINS]
+    rules = [r for r in tsbt.RULES if s.get(r)]
+    days = sorted({t.strftime("%Y-%m-%d") for t in times})
+    taken = {}
+    with db.begin() as conn:
+        for r in conn.execute(select(ts_trades.c.id, ts_trades.c.trade_day, ts_trades.c.underlying,
+                                     ts_trades.c.rule, ts_trades.c.status, ts_trades.c.note)
+                              .where(ts_trades.c.trade_day.in_(days)).order_by(ts_trades.c.id)).all():
+            taken.setdefault((r.trade_day, r.underlying), []).append(
+                {"id": r.id, "status": r.status, "note": r.note, "rule": r.rule,
+                 "rule_name": tsbt.RULE_NAMES.get(r.rule, r.rule)})
+    out = []
+    for t in times:
+        day = t.strftime("%Y-%m-%d")
+        exp = t.replace(hour=ts.EXPIRY_HOUR)
+        coins_out = {}
+        for u in coins:
+            c = {"expiry": _iso(exp)}
+            got = taken.get((day, u))
+            if got:
+                c["trade"], c["trades"] = got[0], got
+            coins_out[u] = c
+        out.append({"entry": _iso(t), "window_end": _iso(t + win), "entry_hour_utc": t.hour, "coins": coins_out})
+    names = " + ".join(tsbt.RULE_NAMES[r] for r in rules) or "no spread switched on"
+    return {"key": "ts", "name": "Twin spreads", "section": "Twin spreads", "traded": True,
+            "enabled": bool(s.get("enabled")) and bool(rules), "mode": "paper", "structure": "twin_spreads",
+            "structure_name": "Two credit spreads (trend + counter)", "coins": coins, "window_min": ts.WINDOW_MIN,
+            "entries": out, "pause": None,
+            "note": (f"Paper only. {names} per coin on the option expiring the same day at 12:00 UTC; skipped when "
+                     f"IV/RV is under the minimum; held to expiry unless a stop closes it.")}
+
+
 def condor_entries(sec, n, now=None):
     """The next n entries of a condor section (one a day), its structure and on/off."""
     s = sec.get_settings()
@@ -223,7 +268,7 @@ def section_views(sec, n, now=None, split=False):
 
 
 @router.get("/upcoming-trades", summary="The next scheduled entries of Daily premium, Iron condor, Iron butterfly, "
-                                         "Gold condor, DP Overnight and DP Trend 21:30 (n per strategy)")
+                                         "Gold condor, DP Overnight, DP Trend 21:30 and Twin spreads (n per strategy)")
 def upcoming_trades(n: int = Query(5, ge=1, le=10)):
     now = datetime.now(timezone.utc)
     out, errors = [], {}
@@ -247,4 +292,8 @@ def upcoming_trades(n: int = Query(5, ge=1, le=10)):
         out.append(trend21_entries(n, now))
     except Exception as e:
         errors["trend2130"] = str(e)
+    try:
+        out.append(ts_entries(n, now))
+    except Exception as e:
+        errors["ts"] = str(e)
     return {"now": _iso(now), "n": n, "strategies": out, "errors": errors}

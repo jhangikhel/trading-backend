@@ -2,7 +2,7 @@
 Closed option trades report (PDF) for the frontend's Overview -> Closed option trades page.
 
 The page sends the trades it shows (its filters and sort applied: Daily premium, Iron condor, Iron butterfly,
-Gold condor, Ask AI and single option positions, P&L after fees) and this builds the report from them, so the
+Gold condor, Twin spreads, Ask AI and single option positions, P&L after fees) and this builds the report from them, so the
 PDF always matches the screen: the selection, a summary (trades, win rate, P&L, fees, profit factor, best /
 worst trade, worst drop), P&L over time, by strategy, by month and every trade in the page's order. Built in
 memory (nothing written to disk) with matplotlib's object API, not pyplot, as requests run in parallel threads.

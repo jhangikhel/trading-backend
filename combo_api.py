@@ -1,6 +1,6 @@
 """
 Combined backtest endpoints (combo_bt.py): Iron condor + Iron butterfly + Daily premium + Gold condor
-from one pot.
++ Twin spreads from one pot.
 
 POST /combo/backtest       start it in the background -> {job_id}
 GET  /combo/backtest/{id}  progress (per strategy too), then the report
@@ -9,7 +9,8 @@ Each strategy's part takes the same rules as its own backtest endpoint and build
 same way (saved settings + the rules sent + the live contracts cap), plus share_pct: the % of the
 pot it sizes its trades from - Daily premium from the balance at the start of each day, a condor
 from the starting pot, as their own backtests do (100 = that strategy's own backtest from the same
-starting amount).
+starting amount). Twin spreads sizes every spread from its fixed risk per spread, as its own backtest
+does: its share_pct only labels its part.
 
 Iron condor (ic) and Iron butterfly (fly) are both run on the BTC/ETH Iron condor section, each with
 its structure fixed (combo_bt.CONDOR_STRUCTURE) whatever the body says.
@@ -30,6 +31,7 @@ import daily_premium_api as dpapi
 import gold_condor_paper as gcp
 import iron_condor_api as icapi
 import iron_condor_paper as icp
+import twin_spreads_api as tsapi
 
 router = APIRouter(prefix="/combo", tags=["combined backtest"])
 MAX_BACKTEST_DAYS = 800
@@ -48,6 +50,11 @@ class DpPartIn(dpapi.BacktestRulesIn):
     share_pct: float = Field(100.0, gt=0, le=100)
 
 
+class TsPartIn(tsapi.BacktestRulesIn):
+    """Twin spreads rules (as its own backtest takes them); share_pct only labels its part (fixed $ per spread)."""
+    share_pct: float = Field(100.0, gt=0, le=100)
+
+
 class ComboIn(BaseModel):
     from_date: date
     to_date: date
@@ -56,6 +63,7 @@ class ComboIn(BaseModel):
     fly: Optional[CondorPartIn] = None
     dp: Optional[DpPartIn] = None
     gc: Optional[CondorPartIn] = None
+    ts: Optional[TsPartIn] = None
 
 
 def _rules(part, model, **fixed):
@@ -81,7 +89,7 @@ def _run_job(job_id, from_date, to_date, parts, capital):
 
 
 @router.post("/backtest", summary="Start a combined Iron condor + Iron butterfly + Daily premium + Gold condor "
-                                  "backtest from one pot")
+                                  "+ Twin spreads backtest from one pot")
 def start_backtest(body: ComboIn):
     if body.to_date < body.from_date:
         raise HTTPException(400, "to_date must not be before from_date.")
@@ -91,10 +99,10 @@ def start_backtest(body: ComboIn):
         raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")
     if body.from_date < HISTORY_FROM:
         raise HTTPException(400, f"Option history starts on {HISTORY_FROM:%d %b %Y}.")
-    if not (body.ic or body.fly or body.dp or body.gc):
+    if not (body.ic or body.fly or body.dp or body.gc or body.ts):
         raise HTTPException(400, "Pick at least one strategy.")
     gold_from = date.fromisoformat(combo_bt.GOLD_FROM)
-    if body.gc and not (body.ic or body.fly or body.dp) and body.to_date < gold_from:
+    if body.gc and not (body.ic or body.fly or body.dp or body.ts) and body.to_date < gold_from:
         raise HTTPException(400, f"Gold condor options start on {gold_from:%d %b %Y}.")
     parts = {}
     for k, part in (("ic", body.ic), ("fly", body.fly)):
@@ -107,6 +115,11 @@ def start_backtest(body: ComboIn):
     if body.gc:
         parts["gc"] = {"settings": icapi.backtest_settings(gcp.SECTION, _rules(body.gc, icapi.SettingsIn)),
                        "share_pct": body.gc.share_pct}
+    if body.ts:
+        try:
+            parts["ts"] = {"settings": tsapi.backtest_settings(body.ts), "share_pct": body.ts.share_pct}
+        except ValueError as e:
+            raise HTTPException(400, f"Twin spreads: {e}")
     job_id = uuid.uuid4().hex[:12]
     now = datetime.now(timezone.utc)
     with _jobs_lock:

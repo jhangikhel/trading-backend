@@ -2,7 +2,7 @@
 Twin spreads - the rules (shared with the paper strategy, twin_spreads.py) and the backtest
 ==========================================================================================
 Two same-day credit spreads per coin (BTC, ETH), entered at 10:00 UTC (15:30 IST) on the option that
-expires at 12:00 UTC (17:30 IST) the same day, held to expiry:
+expires at 12:00 UTC (17:30 IST) the same day, held to expiry unless the default stop closes it first:
   * Trend spread: the price above its 24-hour average (perp 5-minute closes) = sell a put spread, else a
     call spread. Sold strike: the out-of-the-money one whose delta is nearest 0.20; bought strike: the
     first listed one at least 0.5 x the expected move further out.
@@ -13,13 +13,22 @@ expires at 12:00 UTC (17:30 IST) the same day, held to expiry:
     move (IV/RV) is under 0.65: options cheap against how much the price is moving.
   * Size: fixed dollar risk per trade (the most the spread can lose, fees included), at most max_lots
     contracts. No compounding.
+  * Default stop-loss (default_sl_atr, Daily premium's rule, dp_stop / daily_premium_bt.DefaultStop): the farther
+    of the option chain's stop and the sold strike +/- default_sl_atr x ATR(14) of 1-hour perp candles. Checked
+    at every 5-minute close from 10:05 to 11:55 UTC; on a hit both legs are bought / sold back at their marks
+    repriced at that price (Black-Scholes at each leg's own vol) less / plus the half spread, with Delta's fee on
+    both legs. Empty or 0 = off (held to expiry). Live: trade_controls.default_stop_pass (kind "ts").
 
 Prices at entry are the 5-minute candle that closes at 10:00 UTC: the perp's close and each option's mark
 (Delta's MARK candles). Live (twin_spreads.py) reads the same candles to pick the strikes, so the backtest
 and the paper trade choose the same ones; the paper trade fills at the live bid/ask, the backtest at the mark
 less / plus Delta's usual half spread (daily_premium_bt.half_spread). Fees: Delta's option fee + 18% GST on
-both legs at entry, none at settlement (daily_premium_bt.fee). Settled at intrinsic value on Delta's
-settlement price (daily_premium_bt.settlement).
+both legs at entry and on both legs at a stop, none at settlement (daily_premium_bt.fee). Settled at
+intrinsic value on Delta's settlement price (daily_premium_bt.settlement).
+
+With the default stop at 2 x ATR (Dec 2026, 2024-01-01 to 2026-12-24, $75 a spread from $1,000): the same
+2,341 trades, 20 stopped; +$4,779 (+478%), largest drop 15.4%, against +$5,112 (+511%), 13.4% held to expiry
+(the 20 stopped trades lose $1,277 stopped, $943 held).
 
 Research (Dec 2026, full Delta option history 2024-2026; rules picked on 2025-2026, then tested once on
 2024): at $75 risk per trade from $1,000, +166% / +194% / +131% a year (2024 / 2025 / 2026), largest drop
@@ -41,6 +50,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import daily_premium_bt as bt
+import dp_stop
 
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_backtest", "twin_spreads")
 COINS = ("BTC", "ETH")
@@ -61,14 +71,16 @@ ATM_STEPS = 30
 DEFAULTS = {"enabled": True, "coins": ["BTC", "ETH"], "trend": True, "counter": True,
             "risk_usd": 75.0, "max_lots": 500, "min_iv_rv": 0.65,
             "trend_delta": 0.20, "trend_wing": 0.5, "counter_delta": 0.30, "counter_wing": 1.5,
-            "capital_usd": 1000.0}
+            "default_sl_atr": dp_stop.ATR_X, "capital_usd": 1000.0}
 LIMITS = {"risk_usd": (5.0, 100000.0), "max_lots": (1, 5000), "min_iv_rv": (0.1, 5.0),
           "trend_delta": (0.05, 0.45), "counter_delta": (0.05, 0.45),
-          "trend_wing": (0.1, 5.0), "counter_wing": (0.1, 5.0), "capital_usd": (10.0, 10_000_000.0)}
+          "trend_wing": (0.1, 5.0), "counter_wing": (0.1, 5.0), "default_sl_atr": (0.5, 5.0),
+          "capital_usd": (10.0, 10_000_000.0)}
 LABELS = {"risk_usd": "Max loss per spread", "max_lots": "Max contracts", "min_iv_rv": "Min IV/RV",
           "trend_delta": "Trend sold delta", "counter_delta": "Counter sold delta",
-          "trend_wing": "Trend width", "counter_wing": "Counter width", "capital_usd": "Capital"}
-OPTIONAL = ("min_iv_rv",)   # empty = off
+          "trend_wing": "Trend width", "counter_wing": "Counter width", "default_sl_atr": "Default stop (x ATR)",
+          "capital_usd": "Capital"}
+OPTIONAL = ("min_iv_rv", "default_sl_atr")   # empty = off
 
 
 def clean_settings(updates, base=None):
@@ -85,7 +97,7 @@ def clean_settings(updates, base=None):
             if bad or not coins:
                 raise ValueError(f"Coins must be one or both of {', '.join(COINS)}.")
             s[k] = [c for c in COINS if c in coins]
-        elif v is None or v == "":
+        elif v is None or v == "" or (k == "default_sl_atr" and v == 0):
             if k not in OPTIONAL:
                 raise ValueError(f"{LABELS[k]} is required.")
             s[k] = None
@@ -326,18 +338,61 @@ class TsDay:
         v = self.data["marks"][sym]
         return float(v) if v and v > 0 else None
 
+    def option(self, typ, k, need_from=None):
+        """{candle start: mark close} of an option from the candle closing at entry to expiry (the default
+        stop-loss: daily_premium_bt.DefaultStop reads the legs and the chain's at-the-money marks from it).
+        need_from is not used: the series always starts at the entry's candle, the earliest the stop reads."""
+        sym = bt.option_symbol(self.u, typ, k, self.day)
+        opts = self.data.setdefault("opts", {})
+        if sym not in opts:
+            got = bt._candles("MARK:" + sym, self.te - 2 * BAR, self.texp + BAR)
+            opts[sym] = {int(t): float(v) for t, v in got.items() if v is not None} or None
+            self.dirty = True
+        return opts[sym]
+
     def save(self):
         if not self.dirty or self.partial:
             return
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            tmp = f"{self.path}.{threading.get_ident()}.tmp"
+            tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "wb") as f:
                 pickle.dump(self.data, f)
             os.replace(tmp, self.path)
             self.dirty = False
         except Exception:
             pass                      # only means it is fetched again next time
+
+
+def default_stop(u, day, d, typ, ks, kl, credit, em, s):
+    """Daily Premium's default stop-loss (dp_stop, setting default_sl_atr) on one spread, exactly as
+    daily_premium_bt.simulate_day applies it: the farther of the option chain's stop and the sold strike +/- x
+    ATR(14) of the perp's 1-hour candles, worked out again for each 5-minute candle from what is known when it
+    opens, hit when the candle's mark high (call spread) / low (put spread) reaches it. Checked on every candle
+    from the one opening at entry to the one closing 5 minutes before expiry that has both legs' marks. On a
+    hit both legs are closed at the stop's price (Black-Scholes at each leg's own vol): the sold one bought back
+    at the offer, the bought one sold at the bid, Delta's fee on each. None when it is off or not hit."""
+    x = float(s.get("default_sl_atr") or 0)
+    if x <= 0:
+        return None
+    a, b = d.option(typ, ks), d.option(typ, kl)
+    if not a or not b:
+        return None
+    key_te = d.te - BAR                  # the entry prices' candle (daily_premium_bt's te)
+    dsl = bt.DefaultStop(u, day, d, (typ, ks, kl, a, b), credit, key_te, d.texp, em, x)
+    for t in range(d.te, d.texp - BAR, BAR):
+        if t not in a or t not in b:
+            continue
+        hit = dsl.hit(t)
+        if not hit:
+            continue
+        lvl, px, la, lc = hit
+        ps2, pl2 = dsl.exit_prices(t, a[t], b[t], px)
+        xs, xl = ps2 + bt.half_spread(u, ps2), max(pl2 - bt.half_spread(u, pl2), 0.0)
+        return {"level": lvl, "price": px, "atr_level": la, "chain_level": lc, "exit_short": xs, "exit_long": xl,
+                "exit_fees": bt.fee(px, xs, u) + bt.fee(px, xl, u), "exit_time": t + BAR,
+                "spread_cost": (xs - ps2) + (pl2 - xl)}
+    return None
 
 
 def simulate_day(u, day, s):
@@ -363,23 +418,44 @@ def simulate_day(u, day, s):
                 skips.append({"day": ds, "underlying": u, "rule": p["rule"],
                               "reason": "The risk per trade is too small for one contract."})
                 continue
-            if settle is None:
-                settle = bt.settlement(u, day, chk["atm"], closes, d.texp)
-            S_exp, src = settle
-            pay = intrinsic(typ, ks, S_exp) - intrinsic(typ, kl, S_exp)
-            pnl = n["credit"] - n["fees"] - pay
+            stop = default_stop(u, day, d, typ, ks, kl, n["credit"], chk["expected_move"], s)
+            if stop is not None:
+                S_exp = src = None
+                exit_fees = stop["exit_fees"]
+                pnl = n["credit"] - n["fees"] - (stop["exit_short"] - stop["exit_long"] + exit_fees)
+                reason, exit_t = "DEFAULT_STOP", stop["exit_time"]
+            else:
+                if settle is None:
+                    settle = bt.settlement(u, day, chk["atm"], closes, d.texp)
+                S_exp, src = settle
+                pay = intrinsic(typ, ks, S_exp) - intrinsic(typ, kl, S_exp)
+                exit_fees = 0.0
+                pnl = n["credit"] - n["fees"] - pay
+                reason, exit_t = "EXPIRY", d.texp
             cv = bt.CONTRACT_VALUE[u]
+            side = "call" if typ == "C" else "put"
+            # the two legs as filled (display only: the Combined backtest's Sold / Bought columns)
+            fills = [{"leg": f"short_{side}", "strike": ks, "action": "sell", "entry": round(sell, 4),
+                      "exit": round(stop["exit_short"] if stop else intrinsic(typ, ks, S_exp), 4)},
+                     {"leg": f"long_{side}", "strike": kl, "action": "buy", "entry": round(buy, 4),
+                      "exit": round(stop["exit_long"] if stop else intrinsic(typ, kl, S_exp), 4)}]
             trades.append({
-                "day": ds, "underlying": u, "rule": p["rule"], "side": "call" if typ == "C" else "put",
+                "day": ds, "underlying": u, "rule": p["rule"], "side": side,
+                "entry_time": datetime.fromtimestamp(d.te, timezone.utc).isoformat(), "fills": fills,
                 "spot": chk["spot"], "average_24h": chk["average_24h"], "expected_move": chk["expected_move"],
                 "realized_move": chk["realized_move"], "iv_rv": chk["iv_rv"],
                 "short": ks, "long": kl, "short_mark": ms, "long_mark": mlg, "short_delta": p["short"]["delta"],
                 "short_iv": p["short"]["iv"], "sell_price": sell, "buy_price": buy,
                 "credit": n["credit"], "fees": n["fees"], "width": n["width"], "max_loss": n["max_loss"],
                 "lots": n["lots"], "max_loss_usd": n["max_loss_usd"], "max_profit_usd": n["max_profit_usd"],
-                "fees_usd": n["fees_usd"],
+                "exit_fees": exit_fees, "fees_usd": (n["fees"] + exit_fees) * cv * n["lots"],
+                "reason": reason, "exit_time": datetime.fromtimestamp(exit_t, timezone.utc).isoformat(),
+                "default_stop": {k: stop[k] for k in ("level", "price", "atr_level", "chain_level")} if stop else None,
+                "exit_short": stop["exit_short"] if stop else None, "exit_long": stop["exit_long"] if stop else None,
                 "settle": S_exp, "settle_src": src, "pnl": pnl, "pnl_usd": pnl * cv * n["lots"],
                 "r": pnl / n["max_loss"], "texp": d.texp,
+                # the bid/ask half spreads paid per coin, at entry and at a stop's exit (display only: inside the P&L)
+                "spread_cost": (ms - sell) + (buy - mlg) + (stop["spread_cost"] if stop else 0.0),
             })
         return {"trades": trades, "skips": skips}
     finally:
@@ -399,8 +475,18 @@ def backtest_days(from_date, to_date, now=None):
     return out
 
 
+RUN_LOCK = threading.Lock()   # one backtest at a time (its own page and the Combined backtest share the data cache)
+
+
 def run_backtest(from_date, to_date, settings=None, progress=None, workers=4):
     """from/to: 'YYYY-MM-DD' (UTC expiry days, inclusive). Returns the report dict."""
+    trades, skips, s, last = select_trades(from_date, to_date, settings, progress, workers)
+    return report(trades, skips, s, from_date, last)
+
+
+def select_trades(from_date, to_date, settings=None, progress=None, workers=4):
+    """(trades, skips, settings, last day) of from/to, unrounded and already sized (contracts in each trade:
+    the fixed risk per spread). The Combined backtest takes these as they are."""
     s = clean_settings(settings or {})
     days = backtest_days(from_date, to_date)
     jobs = [(u, d) for d in days for u in s["coins"]]
@@ -429,7 +515,7 @@ def run_backtest(from_date, to_date, settings=None, progress=None, workers=4):
         trades += results[job]["trades"]
         skips += results[job]["skips"]
     last = days[-1].strftime("%Y-%m-%d") if days else to_date
-    return report(trades, skips, s, from_date, last)
+    return trades, skips, s, last
 
 
 # ---------------------------------------------------------------- report
@@ -491,7 +577,8 @@ def report(trades, skips, s, from_date, to_date):
         worst_day_usd=_r2(min(days_.values())) if days_ else None,
         worst_month_usd=min((m["pnl_usd"] for m in by_month), default=None),
         losing_months=sum(1 for m in by_month if m["pnl_usd"] < 0), months=len(by_month),
-        skipped=len(skips), capital_usd=capital, risk_usd=float(s["risk_usd"]))
+        skipped=len(skips), capital_usd=capital, risk_usd=float(s["risk_usd"]),
+        default_stop_exits=sum(1 for t in trades if t.get("reason") == "DEFAULT_STOP"))
     eq, peak, curve = capital, capital, []
     for t in trades:
         eq += t["pnl_usd"]
@@ -504,6 +591,8 @@ def report(trades, skips, s, from_date, to_date):
         rows.append({k: (_r2(v) if isinstance(v, float) and k not in ("iv_rv", "short_delta", "short_iv", "r")
                          else (round(v, 3) if isinstance(v, float) else v))
                      for k, v in t.items() if k != "texp"})
+        if t.get("default_stop"):
+            rows[-1]["default_stop"] = {k: _r2(v) for k, v in t["default_stop"].items()}
     return {
         "from_date": from_date, "to_date": to_date, "settings": s, "summary": summ,
         "by_year": [{"year": y, **_block(v, capital)} for y, v in years.items()],
@@ -512,6 +601,8 @@ def report(trades, skips, s, from_date, to_date):
                     for u in s["coins"]],
         "by_rule": [{"rule": r, "name": RULE_NAMES[r], **_block([t for t in trades if t["rule"] == r], capital)}
                     for r in RULES if s.get(r)],
+        "by_exit": [{"reason": r, **_block([t for t in trades if t.get("reason") == r], capital)}
+                    for r in ("EXPIRY", "DEFAULT_STOP") if any(t.get("reason") == r for t in trades)],
         "skips_by_reason": [{"reason": k, "count": v} for k, v in reasons.most_common()],
         "equity_curve": curve, "trades": rows, "skips": skips,
     }

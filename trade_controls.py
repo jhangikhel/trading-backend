@@ -1,13 +1,15 @@
 """
-Trade controls for Daily Premium (dp_trades), Iron Condor (ic_trades) and Gold condor (gc_trades) trades
-=========================================================================================================
+Trade controls for Daily Premium (dp_trades), Iron Condor (ic_trades), Gold condor (gc_trades) and Twin spreads
+(ts_trades) trades
+===============================================================================================================
   - Close part of a trade: the sold legs, the bought legs, or all of it. After a one-side close the trade
     stays open with the other legs; its P&L counts what was closed plus what is still open.
   - Levels on the coin price (perp mark): stop-loss / target above or below, and a trailing stop that follows
     the price by a $ distance. Checked every few seconds; the whole trade is closed when one is hit.
   - Daily Premium default stop-loss (every DP strategy, setting default_sl_atr): the farther of the option chain's
     stop and the sold strike +/- 2 x ATR(14) of 1-hour candles (dp_stop, as the backtest), worked out at every
-    5-minute bar and kept as rules["default_sl"]; the trade's own stop-loss on that side replaces it.
+    5-minute bar and kept as rules["default_sl"]; the trade's own stop-loss on that side replaces it. Twin spreads
+    trades have the same stop, with their own default_sl_atr setting.
   - AI suggestion of those levels from the candles of a timeframe (Claude, OpenAI or a custom OpenAI-compatible
     API set up from a pasted curl command, picked on the AI page).
     The AI only suggests: the levels are used once the user applies them.
@@ -43,10 +45,12 @@ import iron_condor_paper as icp
 import options_market as om
 import options_trading as ot
 import risk_manager as rm
+import twin_spreads as ts
+import twin_spreads_bt as tsbt
 from delta_broker import DeltaBrokerError
-from db import app_settings, dp_trades, option_positions, trade_controls
+from db import app_settings, dp_trades, option_positions, trade_controls, ts_trades
 
-KINDS = ("dp", "ic", "gc")
+KINDS = ("dp", "ic", "gc", "ts")
 # The condor kinds: one paper section each (same engine, own trades table).
 CONDORS = {"ic": icp.SECTION, "gc": gcp.SECTION}
 SIDES = ("sell", "buy", "all")
@@ -571,24 +575,40 @@ AI_SYSTEM = (
 
 
 def _name(kind, t):
-    """'Iron condor' / 'Gold condor' / 'Daily Premium <strategy>' - in messages."""
+    """'Iron condor' / 'Gold condor' / 'Twin spreads <spread>' / 'Daily Premium <strategy>' - in messages."""
+    if kind == "ts":
+        return f"Twin spreads {tsbt.RULE_NAMES.get(t.rule, t.rule)}"
     return CONDORS[kind].title if kind in CONDORS else f"Daily Premium {t.strategy or 'same-day'}"
+
+
+def _title(kind):
+    """'Daily Premium' / 'Twin spreads' / the condor section's title."""
+    return {"dp": "Daily Premium", "ts": "Twin spreads"}.get(kind) or CONDORS[kind].title
 
 
 def _strategy(kind):
     """Decision-log strategy of a kind."""
+    if kind == "ts":
+        return ts.STRATEGY
     return CONDORS[kind].key if kind in CONDORS else "daily_premium"
 
 
 def _close_all(kind, tid, why):
-    return dp.close_trade(tid, why) if kind == "dp" else CONDORS[kind].close_trade(tid, why if why.endswith(".") else why + ".")
+    if kind == "dp":
+        return dp.close_trade(tid, why)
+    if kind == "ts":
+        return ts.close_trade(tid, why)
+    return CONDORS[kind].close_trade(tid, why if why.endswith(".") else why + ".")
 
 
 def _trade_brief(kind, t):
     legs = [{k: l.get(k) for k in ("leg", "action", "strike", "price", "exit_price")} for l in t.legs or []]
     exp = t.expiry
     left_h = round((_utc(exp) - _now()).total_seconds() / 3600, 1) if exp else None
-    return {"strategy": f"{CONDORS[kind].title} section" if kind in CONDORS else f"Daily Premium ({t.strategy or 'same-day'})",
+    strategy = (f"{CONDORS[kind].title} section" if kind in CONDORS else
+                f"Twin spreads ({tsbt.RULE_NAMES.get(t.rule, t.rule)}, paper)" if kind == "ts" else
+                f"Daily Premium ({t.strategy or 'same-day'})")
+    return {"strategy": strategy,
             "coin": t.underlying, "structure": getattr(t, "structure", None) or _spread_type(t),
             "entry_coin_price": t.spot, "credit_per_coin": t.credit, "contracts": t.lots,
             "expiry_utc": _utc(exp).isoformat() if exp else None, "hours_to_expiry": left_h,
@@ -674,6 +694,8 @@ def _expired(t):
 def _table(kind):
     if kind not in KINDS:
         raise ControlError(f"kind must be one of {list(KINDS)}")
+    if kind == "ts":
+        return ts_trades
     return dp_trades if kind == "dp" else CONDORS[kind].trades_t
 
 
@@ -729,6 +751,8 @@ def _close_side(kind, t, which, why):
     label = "sold" if which == "sell" else "bought"
     if kind in CONDORS:
         return _close_condor(kind, t, which, label, why)
+    if kind == "ts":
+        return _close_ts(t, which, label, why)
     if t.strategy == "overnight":
         names = {l["leg"] for l in t.legs if l["action"] == which and l.get("exit_price") is None}
         if not names:
@@ -792,6 +816,19 @@ def _close_condor(kind, t, which, label, why, names=None):
         rm.log_decision(t.underlying, f"{sec.act}_ADJUST", f"{sec.title} {t.underlying} #{t.id}: {note}",
                         {"trade_id": t.id, "which": which}, strategy=sec.key)
     return {"ok": bool(n), "message": f"{sec.title} {t.underlying} #{t.id}: {label} legs closed (paper)"}
+
+
+def _close_ts(t, which, label, why, names=None):
+    """Twin spreads: close its sold or bought leg (or the legs named) at the live bid/ask; the trade stays open
+    with the other leg, and closing the last open leg closes the trade."""
+    open_legs = ts.open_legs(t)
+    names = {l["leg"] for l in open_legs if (l["leg"] in names if names else l["action"] == which)}
+    if not names:
+        raise ControlError(f"No open {label} leg left in trade #{t.id}.")
+    try:
+        return ts.close_legs(t.id, names, f"{why} ({label} leg)")
+    except ValueError as e:
+        raise ControlError(str(e))
 
 
 # ---------------------------------------------------------------- live P&L of one trade (USD)
@@ -995,7 +1032,7 @@ def _fire(kind, t, why):
     except Exception:
         _upsert(kind, t.id, triggered=None)              # not closed (no seller...): try again on the next pass
         raise
-    rm.log_decision(t.underlying, "TRADE_CONTROL", f"{'Daily Premium' if kind == 'dp' else CONDORS[kind].title} "
+    rm.log_decision(t.underlying, "TRADE_CONTROL", f"{_title(kind)} "
                     f"#{t.id} closed - {why}. {r.get('message', '')}", {"trade_id": t.id, "kind": kind},
                     strategy=_strategy(kind))
 
@@ -1028,9 +1065,9 @@ def _dsl_text(d):
 
 
 def _sold_leg(kind, t):
-    """(q, sold strike) of a one-sided Daily Premium trade whose sold leg is still open (q +1 call spread, -1 put
-    spread), else None."""
-    if kind != "dp":
+    """(q, sold strike) of a one-sided Daily Premium or Twin spreads trade whose sold leg is still open (q +1 call
+    spread, -1 put spread), else None."""
+    if kind not in ("dp", "ts"):
         return None
     sells = [l for l in t.legs or [] if l.get("action") == "sell" and l.get("strike") is not None]
     if len(sells) != 1:
@@ -1090,9 +1127,16 @@ def default_level(t, q, ks, x, bar):
 
 
 def default_stop_pass():
-    """Each pass (monitor_pass, before _check_rules): the default stop-loss of every open Daily Premium trade,
-    worked out again at a new 5-minute bar; removed where it no longer applies; a tracking trade whose level the
-    price reached is ended."""
+    """Each pass (monitor_pass, before _check_rules): the default stop-loss of every open Daily Premium and Twin
+    spreads trade, worked out again at a new 5-minute bar; removed where it no longer applies; a tracking trade
+    whose level the price reached is ended."""
+    bar = int(time.time()) // bt.BAR * bt.BAR
+    _default_stop_dp(bar)
+    _default_stop_ts(bar)
+
+
+def _default_stop_dp(bar):
+    """The default stop-loss of every open Daily Premium trade (Daily premium's default_sl_atr setting)."""
     try:
         x = float(dp.get_settings().get("default_sl_atr") or 0)
         with db.begin() as conn:
@@ -1100,7 +1144,6 @@ def default_stop_pass():
     except Exception as e:
         _dsl_error(0, e)
         return
-    bar = int(time.time()) // bt.BAR * bt.BAR
     spots, tracking = {}, set()
     for t in rows:
         try:
@@ -1115,11 +1158,28 @@ def default_stop_pass():
         _dsl["tracking"].pop(tid, None)
 
 
-def _default_rules(t, x, bar):
-    """A trade with positions: its default stop-loss in its controls' rules (checked by _check_rules)."""
-    sold = _sold_leg("dp", t) if x > 0 and not _expired(t) else None
+def _default_stop_ts(bar):
+    """The default stop-loss of every open Twin spreads trade (its own default_sl_atr setting)."""
+    try:
+        x = float(ts.get_settings().get("default_sl_atr") or 0)
+        with db.begin() as conn:
+            rows = conn.execute(select(ts_trades).where(ts_trades.c.status.in_(ts.LIVE))).all()
+    except Exception as e:
+        _dsl_error(0, e, "ts")
+        return
+    for t in rows:
+        try:
+            _default_rules(t, x, bar, "ts")
+        except Exception as e:
+            _dsl_error(t.id, e, "ts")
+
+
+def _default_rules(t, x, bar, kind="dp"):
+    """A trade with positions (or a Twin spreads paper trade): its default stop-loss in its controls' rules
+    (checked by _check_rules)."""
+    sold = _sold_leg(kind, t) if x > 0 and not _expired(t) else None
     with _rules_lock:
-        r = _row("dp", t.id)
+        r = _row(kind, t.id)
         if r is not None and r.triggered:
             return                          # closing (a level was hit) or closed by hand: left as it is
         rules = dict((r.rules if r else None) or {})
@@ -1127,23 +1187,23 @@ def _default_rules(t, x, bar):
         if sold is None:
             if cur is not None:
                 rules.pop(DEFAULT_SL)
-                _upsert("dp", t.id, rules=rules or None)
+                _upsert(kind, t.id, rules=rules or None)
             return
         if cur and cur.get("bar") == bar and cur.get("x") == x and cur.get("sold_strike") == sold[1]:
             return
     new = default_level(t, *sold, x, bar)   # exchange reads outside the lock
     with _rules_lock:
-        r = _row("dp", t.id)
+        r = _row(kind, t.id)
         if r is not None and r.triggered:
             return
         rules = dict((r.rules if r else None) or {})
         rules[DEFAULT_SL] = new
-        _upsert("dp", t.id, rules=rules)
+        _upsert(kind, t.id, rules=rules)
     if cur is None:
-        rm.log_decision(t.underlying, "TRADE_CONTROL", f"Daily Premium #{t.id}: default stop-loss "
+        rm.log_decision(t.underlying, "TRADE_CONTROL", f"{_title(kind)} #{t.id}: default stop-loss "
                         f"{t.underlying} {'≥' if new['side'] == 'above' else '≤'} "
                         f"{new['level'] if new['level'] is not None else '-'} ({_dsl_text(new)}), worked out again "
-                        f"every 5 minutes", {"trade_id": t.id, "kind": "dp", DEFAULT_SL: new}, strategy="daily_premium")
+                        f"every 5 minutes", {"trade_id": t.id, "kind": kind, DEFAULT_SL: new}, strategy=_strategy(kind))
 
 
 def _default_tracking(t, x, bar, spots):
@@ -1176,10 +1236,11 @@ def tracking_default_stop(tid):
     return _dsl["tracking"].get(tid)
 
 
-def _dsl_error(tid, e):
-    if time.time() - _dsl["errors"].get(tid, 0) > 300:          # one log line per trade per 5 minutes
-        _dsl["errors"][tid] = time.time()
-        app_logger.log_error("trade_controls", f"Default stop-loss of Daily Premium #{tid} failed: {e}",
+def _dsl_error(tid, e, kind="dp"):
+    key = tid if kind == "dp" else (kind, tid)
+    if time.time() - _dsl["errors"].get(key, 0) > 300:          # one log line per trade per 5 minutes
+        _dsl["errors"][key] = time.time()
+        app_logger.log_error("trade_controls", f"Default stop-loss of {_title(kind)} #{tid} failed: {e}",
                              {"traceback": traceback.format_exc()})
 
 
@@ -1386,6 +1447,8 @@ def close_leg(kind, tid, name, why="Closed by hand"):
     label = f"{name} ({'sold' if leg['action'] == 'sell' else 'bought'})"
     if kind in CONDORS:
         return _close_condor(kind, t, leg["action"], label, why, names={name})
+    if kind == "ts":
+        return _close_ts(t, leg["action"], label, why, names={name})
     if t.strategy == "overnight":
         if leg.get("exit_price") is not None:
             raise ControlError(f"The {label} leg is already closed.")
@@ -1612,7 +1675,7 @@ def send_email(subject, body, s=None):
 def test_email():
     s = email_settings(with_secret=True)
     send_email("Trading alerts: test e-mail",
-               f"This is a test. Loss alerts go to this address when an open Daily Premium, Iron Condor or Gold condor trade "
+               f"This is a test. Loss alerts go to this address when an open Daily Premium, Iron Condor, Gold condor or Twin spreads trade "
                f"is down {s['threshold_usd']:,.2f} USD or more at live prices.", s)
     return {"ok": True, "message": f"Test e-mail sent to {s['to'] or s['gmail']}."}
 
@@ -1626,6 +1689,7 @@ def _check_losses():
         dps = conn.execute(select(dp_trades).where(dp_trades.c.status.in_(("open", "stop_hedge")))).all()
         condors = [(k, conn.execute(select(sec.trades_t).where(sec.trades_t.c.status == "open")).all())
                    for k, sec in CONDORS.items()]
+        condors.append(("ts", conn.execute(select(ts_trades).where(ts_trades.c.status.in_(ts.LIVE))).all()))
         sent = {(r.kind, r.trade_id) for r in conn.execute(
             select(trade_controls.c.kind, trade_controls.c.trade_id).where(trade_controls.c.loss_alert_at.isnot(None)))}
     for kind, rows in [("dp", dps)] + condors:

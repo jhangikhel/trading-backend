@@ -2,7 +2,7 @@
 Twin spreads - paper strategy (PAPER ONLY)
 ==========================================
 Two same-day credit spreads per coin (BTC, ETH) at 10:00 UTC (15:30 IST), held to the 12:00 UTC (17:30 IST)
-expiry: the Trend spread (sells the side the price is moving away from, sold delta 0.20, width 0.5 x the
+expiry unless a stop closes them first: the Trend spread (sells the side the price is moving away from, sold delta 0.20, width 0.5 x the
 expected move) and the Counter spread (the other side, sold delta 0.30, width 1.5 x). Both are skipped when
 IV/RV is under 0.65. Fixed dollar risk per trade ($75 by default), at most max_lots contracts. The rules,
 and the backtest, are in twin_spreads_bt.py.
@@ -11,11 +11,18 @@ Strikes are picked from the same prices the backtest reads: the perp's close and
 5-minute candle that closes at 10:00 UTC (read two minutes later, when Delta has them). The trade fills at the
 live bid (sold option) and ask (bought option); settled at Delta's own settlement value of each option
 (Delta's rule from its index when that is still not published 30 minutes after expiry). Fees: Delta's
-option fee + 18% GST on both legs at entry, none at settlement (as Daily premium).
+option fee + 18% GST on both legs at entry and on every leg closed before expiry, none at settlement (as
+Daily premium).
+
+Stops: the trade controls (trade_controls.py, kind "ts") as Daily premium's: the default stop-loss (the farther
+of the option chain's stop and the sold strike +/- default_sl_atr x ATR(14) of 1-hour candles, as the backtest),
+stop / target / trailing stop on the coin price, close one side or one leg (close_legs: the trade stays open with
+the other leg), the loss e-mail and the AI levels. They close at the live bid/ask.
 
 Paper only: no order is ever sent, nothing is written to the option positions, and the result is kept only
-in ts_trades, so it never nets with another strategy's legs and is not part of the paper balance.
-Runs in its own background thread (start()), apart from the shared monitor loop.
+in ts_trades, so it never nets with another strategy's legs. Its settled results are listed in the paper balance
+(included, display only); other strategies never size from them and Daily premium's daily loss limit does not
+count them. Runs in its own background thread (start()), apart from the shared monitor loop.
 """
 import threading
 import time
@@ -280,15 +287,26 @@ def _enter(u, now):
 
 
 # ---------------------------------------------------------------- exit
-def _book(t, status, values, settle_price, note):
-    """Close the trade at values ({leg name: price per coin}); books the P&L (entry fees only)."""
+def open_legs(t):
+    """The legs not closed yet (a leg closed before expiry has its exit_price)."""
+    return [l for l in t.legs or [] if "exit_price" not in l]
+
+
+def _book(t, status, values, settle_price, note, exit_spot=None):
+    """Close the trade: its open legs at values ({leg name: price per coin}; a leg closed earlier keeps its exit);
+    books the P&L after fees_usd (the entry fees and those of legs closed before expiry). exit_spot: the coin
+    price of a close before expiry, kept on the legs closed now."""
     cv = bt.CONTRACT_VALUE[t.underlying]
     pnl = 0.0
     legs = []
     for l in t.legs:
-        x = float(values[l["leg"]])
+        if "exit_price" not in l:
+            l = {**l, "exit_price": float(values[l["leg"]])}
+            if exit_spot is not None:
+                l["exit_spot"] = exit_spot
+        x = float(l["exit_price"])
         pnl += (l["price"] - x if l["action"] == "sell" else x - l["price"]) * cv * t.lots
-        legs.append({**l, "exit_price": x})
+        legs.append(l)
     fees = float(t.fees_usd or 0.0)
     result = pnl - fees
     with db.begin() as conn:
@@ -317,12 +335,13 @@ def _manage(t, now):
         return
     _settle_try[t.id] = time.time()
     u = t.underlying
+    legs = open_legs(t)                  # a leg closed before expiry keeps its exit
     try:
-        vals = {l["leg"]: icp.delta_settlement(l["symbol"]) for l in t.legs}
+        vals = {l["leg"]: icp.delta_settlement(l["symbol"]) for l in legs}
     except Exception:
-        vals = {l["leg"]: None for l in t.legs}
-    if t.legs and all(v is not None for v in vals.values()):
-        itm = next((l for l in t.legs if vals[l["leg"]] > 0), None)
+        vals = {l["leg"]: None for l in legs}
+    if legs and all(v is not None for v in vals.values()):
+        itm = next((l for l in legs if vals[l["leg"]] > 0), None)
         if itm is not None:
             px = icp.price_from_settled(itm["strike"], itm["leg"].split("_")[1], vals[itm["leg"]])
         else:
@@ -338,15 +357,18 @@ def _manage(t, now):
     px = icp.index_settlement(u, int(exp.timestamp()))
     if px is None:
         raise NotReady("Delta's settlement and its index are not available yet.")
-    _book(t, "expired", {l["leg"]: _intrinsic(l, px) for l in t.legs}, px,
+    _book(t, "expired", {l["leg"]: _intrinsic(l, px) for l in legs}, px,
           f"{u} settled at {px:,.2f} (Delta's rule from its index; its own settlement was not published)")
 
 
-def _live_exits(t):
-    """{leg name: live price to close at}; ValueError when the sold option has no seller."""
+def _live_exits(t, names=None):
+    """{leg name: live price to close at} of the open legs (or of names among them); ValueError when the sold
+    option has no seller."""
     q = om.tickers(t.underlying)
     exits = {}
-    for l in t.legs:
+    for l in open_legs(t):
+        if names is not None and l["leg"] not in names:
+            continue
         x = (q.get(l["symbol"]) or {}).get("ask" if l["action"] == "sell" else "bid")
         if l["action"] == "sell" and not x:
             raise ValueError("No seller for the sold option right now - try again in a minute.")
@@ -354,29 +376,62 @@ def _live_exits(t):
     return exits
 
 
-def close_trade(trade_id, why="Closed by hand"):
-    """Close an open paper trade at the live bid/ask (the bought option at its bid, the sold one at its ask).
-    Closing costs Delta's fee on both legs."""
+def _open_trade(trade_id):
     with db.begin() as conn:
         t = conn.execute(select(ts_trades).where(ts_trades.c.id == trade_id)).first()
     if t is None:
         raise LookupError("Trade not found.")
     if t.status not in LIVE:
         raise ValueError("The trade is not open.")
-    now = datetime.now(timezone.utc)
-    if now >= _utc(t.expiry):
+    if datetime.now(timezone.utc) >= _utc(t.expiry):
         raise ValueError("The option has expired; the trade settles by itself within a few minutes.")
+    return t
+
+
+def close_trade(trade_id, why="Closed by hand"):
+    """Close an open paper trade at the live bid/ask (the bought option at its bid, the sold one at its ask):
+    every leg still open. Closing costs Delta's fee on each leg closed."""
+    t = _open_trade(trade_id)
     exits = _live_exits(t)
     spot = om.spot(t.underlying) or t.spot
     cv = bt.CONTRACT_VALUE[t.underlying]
-    close_fees = sum(bt.fee(spot, exits[l["leg"]], t.underlying) for l in t.legs) * cv * t.lots
+    close_fees = sum(bt.fee(spot, x, t.underlying) for x in exits.values()) * cv * t.lots
     with db.begin() as conn:
         conn.execute(update(ts_trades).where(ts_trades.c.id == t.id).values(
             fees_usd=float(t.fees_usd or 0.0) + close_fees))
         t = conn.execute(select(ts_trades).where(ts_trades.c.id == trade_id)).first()
-    pnl = _book(t, "closed", exits, spot, why)
+    pnl = _book(t, "closed", exits, spot, why, exit_spot=spot)
     return {"ok": True, "message": f"Twin spreads {t.underlying} {tb.RULE_NAMES.get(t.rule, t.rule)} #{t.id} "
                                    f"closed (paper): P&L {pnl:.2f} USD"}
+
+
+def close_legs(trade_id, names, why="Closed by hand"):
+    """Close some legs of an open paper trade at the live bid/ask; the trade stays open with the others (the
+    trade controls' close one side / one leg). Naming every leg still open closes the trade (close_trade).
+    Each leg closed costs Delta's fee."""
+    t = _open_trade(trade_id)
+    still = {l["leg"] for l in open_legs(t)}
+    names = set(names) & still
+    if not names:
+        raise ValueError("Those legs are already closed.")
+    if names == still:
+        return close_trade(trade_id, why)
+    exits = _live_exits(t, names)
+    spot = om.spot(t.underlying) or t.spot
+    cv = bt.CONTRACT_VALUE[t.underlying]
+    close_fees = sum(bt.fee(spot, x, t.underlying) for x in exits.values()) * cv * t.lots
+    legs = [{**l, "exit_price": float(exits[l["leg"]]), "exit_spot": spot} if l["leg"] in exits else l
+            for l in t.legs]
+    text = ", ".join(f"{l['leg']} {l['strike']:g} @ {exits[l['leg']]:g}" for l in t.legs if l["leg"] in exits)
+    note = ((t.note + " ") if t.note else "") + f"{why}: closed {text} at {t.underlying} {spot:,.2f}."
+    with db.begin() as conn:
+        n = conn.execute(update(ts_trades).where(ts_trades.c.id == t.id, ts_trades.c.status.in_(LIVE)).values(
+            legs=legs, fees_usd=float(t.fees_usd or 0.0) + close_fees, note=note)).rowcount
+    name = f"Twin spreads {t.underlying} {tb.RULE_NAMES.get(t.rule, t.rule)} #{t.id}"
+    if n:
+        rm.log_decision(t.underlying, "TWIN_SPREADS_ADJUST", f"{name}: {note}", {"trade_id": t.id, "legs": sorted(exits)},
+                        strategy=STRATEGY)
+    return {"ok": bool(n), "message": f"{name}: closed {text} (paper); the other leg stays open"}
 
 
 # ---------------------------------------------------------------- loop / view

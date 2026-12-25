@@ -1,7 +1,7 @@
 """
 Trade controls, AI settings and loss e-mail endpoints (trade_controls.py)
 
-  GET  /trade-controls/{kind}/{id}            levels, last AI suggestion, alert state (kind = dp / ic / gc)
+  GET  /trade-controls/{kind}/{id}            levels, last AI suggestion, alert state (kind = dp / ic / gc / ts)
   PUT  /trade-controls/{kind}/{id}/rules      set the coin-price levels (stop-loss, target, trailing stop)
   GET  /trade-controls/levels?keys=dp:12,ic:3  the levels and leg levels set on several trades (Open trades rows)
   POST /trade-controls/{kind}/{id}/close      close the sold legs, the bought legs or all (body: which, confirm)
@@ -32,7 +32,7 @@ import option_chain_levels as ocl
 import trade_controls as tc
 
 router = APIRouter(tags=["trade controls"])
-Kind = Literal["dp", "ic", "gc"]
+Kind = Literal["dp", "ic", "gc", "ts"]
 Provider = Literal["anthropic", "openai", "custom"]     # custom: an OpenAI-compatible API set up from a pasted curl
 
 

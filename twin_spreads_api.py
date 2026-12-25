@@ -23,6 +23,7 @@ from sqlalchemy import and_, select
 
 import app_logger
 import db
+import delta_margin
 import live_breakdown
 import twin_spreads as ts
 import twin_spreads_bt as tb
@@ -33,7 +34,7 @@ router = APIRouter(prefix="/twin-spreads", tags=["twin spreads"])
 MAX_BACKTEST_DAYS = 1200
 _jobs = {}
 _jobs_lock = threading.Lock()
-_bt_lock = threading.Lock()        # one backtest at a time (they share the data cache)
+_bt_lock = tb.RUN_LOCK             # one backtest at a time (they share the data cache)
 
 
 class SettingsIn(BaseModel):
@@ -48,6 +49,7 @@ class SettingsIn(BaseModel):
     trend_wing: Optional[float] = None
     counter_delta: Optional[float] = None
     counter_wing: Optional[float] = None
+    default_sl_atr: Optional[float] = None  # null or 0 = no default stop-loss
     capital_usd: Optional[float] = None
 
 
@@ -55,10 +57,8 @@ class CloseIn(BaseModel):
     confirm: bool = False
 
 
-class BacktestIn(BaseModel):
+class BacktestRulesIn(BaseModel):
     """The rules a backtest may change; the saved settings fill the rest."""
-    from_date: date
-    to_date: date
     coins: Optional[List[str]] = None
     trend: Optional[bool] = None
     counter: Optional[bool] = None
@@ -69,7 +69,21 @@ class BacktestIn(BaseModel):
     trend_wing: Optional[float] = Field(None, ge=0.1, le=5)
     counter_delta: Optional[float] = Field(None, ge=0.05, le=0.45)
     counter_wing: Optional[float] = Field(None, ge=0.1, le=5)
+    default_sl_atr: Optional[float] = Field(None, ge=0, le=5)  # null or 0 = no default stop-loss
     capital_usd: Optional[float] = Field(None, ge=10, le=10_000_000)
+
+
+class BacktestIn(BacktestRulesIn):
+    from_date: date
+    to_date: date
+
+
+def backtest_settings(rules: BacktestRulesIn):
+    """The saved settings with the rules sent (a 0 minimum IV/RV = no check). Raises ValueError."""
+    over = rules.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "share_pct"})
+    if over.get("min_iv_rv") == 0:
+        over["min_iv_rv"] = None
+    return tb.clean_settings(over, ts.get_settings())
 
 
 @router.get("/status", summary="Twin spreads settings, next entry, open trades and results so far")
@@ -121,6 +135,7 @@ TRADE_COLUMNS = {
     "fees_usd": Col(T.c.fees_usd, "number"),
     "pnl_usd": Col(T.c.pnl_usd, "number"),
     "settle_price": Col(T.c.settle_price, "number"),
+    "margin_usd": Col(T.c.margin_usd, "number"),
     "opened_at": Col(T.c.opened_at, "time"),
     "closed_at": Col(T.c.closed_at, "time"),
     "note": Col(T.c.note),
@@ -190,9 +205,11 @@ def trades_page(p: GridParams = Depends(grid_params),
         "result": lambda v: (T.c.pnl_usd > 0) if v == "win" else (T.c.pnl_usd < 0) if v == "loss" else None,
         **time_range_bar(T.c.opened_at),
     }
-    return query_table(T, p, TRADE_COLUMNS, search=("underlying", "rule", "status", "note", "trade_day"), bar=bar,
-                       default_sort="id", base_where=and_(*conds) if conds else None, row=_row,
-                       sums=("pnl_usd", "fees_usd", "max_profit_usd", "max_loss_usd"))
+    out = query_table(T, p, TRADE_COLUMNS, search=("underlying", "rule", "status", "note", "trade_day"), bar=bar,
+                      default_sort="id", base_where=and_(*conds) if conds else None, row=_row,
+                      sums=("pnl_usd", "fees_usd", "max_profit_usd", "max_loss_usd"))
+    delta_margin.fill_trades(T, out["items"])   # Capital used: Delta's margin rates at entry (an estimate)
+    return out
 
 
 @router.get("/trades/breakdown", summary="Twin spreads closed trades: summary, by month, by coin, by spread")
@@ -259,11 +276,8 @@ def start_backtest(body: BacktestIn):
         raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")
     if body.from_date < date.fromisoformat(tb.MIN_DATE):
         raise HTTPException(400, "Delta's daily option history starts in January 2024.")
-    over = body.model_dump(exclude_unset=True, exclude={"from_date", "to_date"})
-    if over.get("min_iv_rv") == 0:
-        over["min_iv_rv"] = None
     try:
-        settings = tb.clean_settings(over, ts.get_settings())
+        settings = backtest_settings(body)
     except ValueError as e:
         raise HTTPException(400, str(e))
     job_id = uuid.uuid4().hex[:12]

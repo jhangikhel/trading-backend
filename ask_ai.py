@@ -6,7 +6,7 @@ Per coin (BTC, ETH, XAUT) and the timeframe picked for it:
     expected move, put/call open-interest ratio, max pain, the call and put walls (option_chain_levels.analyse),
     the 25-delta skew, realized volatility (1-hour candles of the last 7 days) and IV / RV, and the quotes and
     greeks of the strikes near the price; plus what the app's own strategies would trade now (their preview
-    plans: Daily premium, the Iron condor section, the Gold condor section).
+    plans: Daily premium, the Iron condor section, the Gold condor section, Twin spreads).
   * prompt() / SCHEMA: what the AI is sent and the JSON it must answer with: a bias, stop-loss and targets T1-T3
     on the coin price for that timeframe, the best of the three strategies (scored), and the legs of a trade on
     that expiry.
@@ -26,6 +26,8 @@ import iron_condor_paper as icp
 import option_chain_levels as ocl
 import options_market as om
 import trade_controls as tc
+import twin_spreads as ts
+import twin_spreads_bt as tsbt
 
 COINS = ("BTC", "ETH", "XAUT")
 TIMEFRAMES = tuple(om.CANDLE_RES)            # 15m 1h 4h 1d
@@ -121,6 +123,29 @@ def strategy_plans(u):
                 out.append(_plan_view(f"{sec.title} section", sec.plan(u)))
             except Exception as e:
                 out.append({"strategy": f"{sec.title} section", "error": str(e)})
+    if u in tsbt.COINS:
+        out += _ts_views(u)
+    return out
+
+
+def _ts_views(u):
+    """Twin spreads' two spreads on `u` (trend + counter, paper only), each as a plan of its own."""
+    name = "Twin spreads (paper)"
+    try:
+        p = ts.plan(u)
+    except Exception as e:
+        return [{"strategy": name, "error": str(e)}]
+    chk = p.get("checks") or {}
+    out = []
+    for t in p.get("trades") or [{}]:
+        v = _plan_view(f"{name}: {t.get('name') or 'no spread'}",
+                       {**t, "expiry": p.get("expiry"), "entry_time": p.get("entry_time"), "estimate": p.get("estimate"),
+                        "iv_rv": chk.get("iv_rv"), "expected_move": chk.get("expected_move"),
+                        "problems": p.get("problems") or ([t["reason"]] if t.get("status") != "ready" and t.get("reason")
+                                                          else [])})
+        if t.get("status") != "ready":
+            v["would_trade"] = False
+        out.append(v)
     return out
 
 
