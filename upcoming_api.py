@@ -11,6 +11,13 @@ what is already known about it:
   * fly   the same section with structure "fly" (Iron butterfly). The section trades ONE structure: the other one
           is listed with traded=false and no entries.
   * gc    Gold condor section (XAUT, expiry 16:00 UTC), same rules as the Iron condor section.
+  * overnight  Daily premium Overnight ETH call spread (daily_premium_overnight, paper only): 17:00, 17:30, 18:30 and
+          20:30 UTC (30-minute windows) on the option that expires the next day at 12:00 UTC.
+  * trend2130  Daily premium Trend 21:30 spreads (daily_premium_trend21, paper only): BTC and ETH at 16:00 UTC
+          (21:30 IST, 30-minute window) on the option that expires the next day at 12:00 UTC.
+          Both run on their own switch: the same-day strategy's on/off, no-trade weekdays and losing-streak pause
+          don't apply to them, so no skip is certain before their entry (the cheap-evening check, the trend side
+          and the prices are known only then).
 Per entry: entry (start of its window), window_end, expiry, coins, and per coin a known outcome: a trade already
 taken in this window (status, id, note) or a skip that is certain now (a no-trade weekday, the losing-streak pause
 of that day). Whether the trade passes its market filters is known only at the entry: the frontend prices the next
@@ -19,10 +26,12 @@ one with the strategies' preview routes.
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 import daily_premium as dp
 import daily_premium_bt as dbt
+import daily_premium_overnight as ov
+import daily_premium_trend21 as t21
 import db
 import gold_condor_paper as gcp
 import iron_condor_paper as icp
@@ -90,6 +99,71 @@ def dp_entries(n, now=None):
             "pause": pause.get("message") if pause and (pause.get("paused") or pause.get("computing")) else None}
 
 
+def _dp_variant_taken(strategy, days):
+    """The trades of a paper Daily premium variant (overnight, trend2130) on those expiry days (trade_day),
+    {(trade_day, entry_hour, entry_minute, underlying): {id, status, note}}."""
+    if not days:
+        return {}
+    with db.begin() as conn:
+        rows = conn.execute(select(dp_trades.c.id, dp_trades.c.trade_day, dp_trades.c.entry_hour,
+                                   func.coalesce(dp_trades.c.entry_minute, 0).label("entry_minute"),
+                                   dp_trades.c.underlying, dp_trades.c.status, dp_trades.c.note).where(
+            dp_trades.c.strategy == strategy, dp_trades.c.trade_day.in_(days))).all()
+    return {(r.trade_day, r.entry_hour, int(r.entry_minute or 0), r.underlying):
+            {"id": r.id, "status": r.status, "note": r.note} for r in rows}
+
+
+def _variant_entries(times, win, coins, expiry_hour, strategy):
+    """Entries of a paper DP variant: each sells the option of the next day at expiry_hour UTC (its trade_day)."""
+    exps = [(t + timedelta(days=1)).replace(hour=expiry_hour, minute=0) for t in times]
+    taken = _dp_variant_taken(strategy, sorted({e.strftime("%Y-%m-%d") for e in exps}))
+    out = []
+    for t, exp in zip(times, exps):
+        day = exp.strftime("%Y-%m-%d")
+        coins_out = {}
+        for u in coins:
+            c = {"expiry": _iso(exp)}
+            got = taken.get((day, t.hour, t.minute, u))
+            if got:
+                c["trade"] = got
+            coins_out[u] = c
+        out.append({"entry": _iso(t), "window_end": _iso(t + win), "entry_hour_utc": t.hour,
+                    "entry_minute_utc": t.minute, "coins": coins_out})
+    return out
+
+
+def overnight_entries(n, now=None):
+    """The next n entries of the Daily premium Overnight ETH call spread (four a night, paper only)."""
+    s = ov.get_settings()
+    now = now or datetime.now(timezone.utc)
+    win = timedelta(minutes=ov.WINDOW_MIN)
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    times = [t for d in range(n // len(ov.ENTRIES) + 2) for t in ov._entry_times(day0 + timedelta(days=d))
+             if t + win > now][:n]
+    return {"key": "overnight", "name": "DP Overnight", "traded": True, "enabled": bool(s.get("enabled")),
+            "mode": "paper", "structure": "call_spread", "structure_name": "Call spread", "coins": [ov.U],
+            "window_min": ov.WINDOW_MIN, "entries": _variant_entries(times, win, [ov.U], ov.EXPIRY_HOUR, ov.STRATEGY),
+            "pause": None,
+            "note": (f"Paper only. Trades only on a cheap evening (checked at each entry); the night's risk is split "
+                     f"over its {len(ov.ENTRIES)} entries, each held to expiry.")}
+
+
+def trend21_entries(n, now=None):
+    """The next n entries of the Daily premium Trend 21:30 spreads (one a day per coin, paper only)."""
+    s = t21.get_settings()
+    now = now or datetime.now(timezone.utc)
+    first = t21.next_entry(now)
+    times = [first + timedelta(days=i) for i in range(n)]
+    win = timedelta(minutes=t21.WINDOW_MIN)
+    return {"key": "trend2130", "name": "DP Trend 21:30", "traded": True, "enabled": bool(s.get("enabled")),
+            "mode": "paper", "structure": "trend_spread", "structure_name": "Put or call spread (trend)",
+            "coins": list(t21.COINS), "window_min": t21.WINDOW_MIN,
+            "entries": _variant_entries(times, win, list(t21.COINS), t21.EXPIRY_HOUR, t21.STRATEGY),
+            "pause": None,
+            "note": (f"Paper only. Sells a put spread when the price is above its 24-hour average, else a call spread; "
+                     f"take profit at {t21.TP_X * 100:g}% of the credit, stop at {t21.STOP_X:g}x the credit.")}
+
+
 def condor_entries(sec, n, now=None):
     """The next n entries of a condor section (one a day), its structure and on/off."""
     s = sec.get_settings()
@@ -148,8 +222,8 @@ def section_views(sec, n, now=None, split=False):
             for k in ("ic", "fly")]
 
 
-@router.get("/upcoming-trades", summary="The next scheduled entries of Daily premium, Iron condor, Iron butterfly "
-                                         "and Gold condor (n per strategy)")
+@router.get("/upcoming-trades", summary="The next scheduled entries of Daily premium, Iron condor, Iron butterfly, "
+                                         "Gold condor, DP Overnight and DP Trend 21:30 (n per strategy)")
 def upcoming_trades(n: int = Query(5, ge=1, le=10)):
     now = datetime.now(timezone.utc)
     out, errors = [], {}
@@ -165,4 +239,12 @@ def upcoming_trades(n: int = Query(5, ge=1, le=10)):
         out += section_views(gcp.SECTION, n, now)
     except Exception as e:
         errors["gc"] = str(e)
+    try:
+        out.append(overnight_entries(n, now))
+    except Exception as e:
+        errors["overnight"] = str(e)
+    try:
+        out.append(trend21_entries(n, now))
+    except Exception as e:
+        errors["trend2130"] = str(e)
     return {"now": _iso(now), "n": n, "strategies": out, "errors": errors}
