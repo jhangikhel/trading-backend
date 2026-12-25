@@ -71,6 +71,7 @@ import pa_levels_api
 import upcoming_api
 import ask_ai_api
 import ask_ai_trade
+import closed_trades_api
 from trading_api import router as trading_router
 
 app = FastAPI(
@@ -316,6 +317,7 @@ app.include_router(chart_analysis_api.router)  # /trading/analysis/{symbol} (Cha
 app.include_router(pa_levels_api.router)  # /trading/pa-levels (top bar: Price Action levels on 4H / 1H / 15m)
 app.include_router(upcoming_api.router)  # /trading/upcoming-trades (Open trades: next entries of DP, condors, Gold)
 app.include_router(ask_ai_api.router)  # /ask-ai (Ask AI page: the AI's read of BTC / ETH / Gold options, nearest expiry)
+app.include_router(closed_trades_api.router)  # /reports/closed-trades/pdf (Overview -> Closed option trades: PDF)
 app.include_router(trading_router)
 
 

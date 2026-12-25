@@ -61,7 +61,8 @@ if JWT_SECRET_IS_EPHEMERAL:
 JWT_SECRET = _secret
 
 PUBLIC_PATHS = {"/health", "/auth/login", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json", "/"}
-SELF_SERVICE_PATHS = {"/auth/change-password"}   # non-GET, but allowed for any signed-in user
+# non-GET, but allowed for any signed-in user (/reports/closed-trades/pdf only renders the rows it is sent)
+SELF_SERVICE_PATHS = {"/auth/change-password", "/reports/closed-trades/pdf"}
 SELF_SERVICE_PREFIXES = ("/journal/",)            # the same: journal.py only ever touches the caller's own rows
 ADMIN_GET_PREFIXES = ("/logs", "/users", "/ai/", "/alerts/")
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
