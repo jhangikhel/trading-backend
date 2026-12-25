@@ -8,10 +8,15 @@ Up to four extra trades a night next to the same-day strategy (daily_premium.py)
     are for the whole night and each trade gets a quarter of them.
   * Expected move: the last 3 days' realized volatility and the price at
     13:00 UTC, scaled to the time left. Short strike nearest spot + 0.5 x the
-    expected move, long strike nearest spot + 1.5 x.
-  * Only on "cheap" evenings: the credit (as a share of the expected move)
-    must be below the median of the last 60 evenings that qualified at the same
-    entry time. Every qualifying evening is remembered, also without a trade.
+    expected move, bought strike nearest spot + 1.25 x (BUY_AT).
+  * Only on "cheap" evenings: the credit of the 0.5 x / 1.5 x spread (as a
+    share of the expected move) must be below the median of the last 60
+    evenings that qualified at the same entry time. Every qualifying evening is
+    remembered, also without a trade. The check keeps the 1.5 x strike, so the
+    nights traded are the same as before the bought strike moved to 1.25 x;
+    the closer bought call gives more credit for the same maximum loss
+    (backtest 2025-2026: reward:risk 1:7.9 instead of 1:9.5, win rate, profit
+    and drawdown about the same).
   * Held to expiry - no stop, no take profit (the tests showed both cost more
     than they save). The maximum loss is fixed by the bought strike.
 
@@ -39,7 +44,8 @@ WINDOW_MIN = 30          # not longer than the gap between two entries
 RETRY_MIN = 20           # keep trying this long when a quote is missing
 EXPIRY_HOUR = 12
 SETTLE_DELAY_MIN = 6     # let the last 5-minute candle finish
-SHORT_AT, LONG_AT = 0.5, 1.5
+SHORT_AT, LONG_AT = 0.5, 1.5    # strikes of the cheap-evening check (premium_z and its history)
+BUY_AT = 1.25            # the call actually bought: nearest spot + 1.25 x the expected move
 Z_WINDOW, Z_MIN = 60, 11
 SETTINGS_ID = 2          # dp_settings row (1 = the same-day strategy)
 DEFAULTS = {"enabled": False, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 500}   # per night
@@ -211,11 +217,12 @@ def expected_move(entry):
     return bt.expected_move(px[-1], bt.realized_sigma(px), hours) * (left / hours) ** 0.5
 
 
-def pick(spot, em, marks):
-    """(short, long) call strikes from {strike: mark}, or (None, reason)."""
+def pick(spot, em, marks, long_at=LONG_AT):
+    """(short, long) call strikes from {strike: mark}, or (None, reason). long_at: LONG_AT for the
+    cheap-evening check, BUY_AT for the call bought."""
     if len(marks) < 3:
         return None, "Fewer than 3 call strikes have a price."
-    a, b = spot + SHORT_AT * em, spot + LONG_AT * em
+    a, b = spot + SHORT_AT * em, spot + long_at * em
     k1, k2 = min(marks, key=lambda k: abs(k - a)), min(marks, key=lambda k: abs(k - b))
     if abs(k1 - a) > 0.3 * em or abs(k2 - b) > 0.3 * em or k2 <= k1:
         return None, "No listed strike is close enough to the planned ones."
@@ -269,6 +276,15 @@ def plan(now=None):
     if med is None or not z < med:
         p["problems"].append(f"Options are not cheap at this entry: credit is {100 * z:.1f}% of the expected move, "
                              f"needs to be below {100 * (med or 0):.1f}%.")
+    p["check_strikes"] = [k1, k2]        # the 0.5 x / 1.5 x spread of the check above
+    ks, why = pick(spot, em, marks, BUY_AT)
+    if ks is None:
+        p["problems"].append(why)
+        return p
+    k1, k2 = ks                          # the spread traded: the same short, the 1.25 x call bought
+    if premium_z(marks, k1, k2, em) is None:
+        p["problems"].append("The credit is too small or too large for the distance between the strikes.")
+        return p
     bid, ask = calls[k1].get("bid"), calls[k2].get("ask")
     if not bid or not ask:
         raise NotReady("No live bid/ask for one of the strikes.")
