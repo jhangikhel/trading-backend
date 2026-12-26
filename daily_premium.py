@@ -449,13 +449,21 @@ def open_today(u, s=None, hour=None):
         _insert_trade(u, day, mode, "skipped", p, note="; ".join(p["problems"]), hour=hour)
         rm.log_decision(u, "DAILY_PREMIUM_SKIP", text, {"plan": _brief(p)}, strategy="daily_premium")
         return {"ok": False, "message": text, "plan": p}
+    return _open_plan(u, s, p, day, hour)
+
+
+def _open_plan(u, s, p, day, hour, note=None):
+    """Open the plan p (ok) as the trade of trade_day `day`, entry hour `hour`: orders in the strategy's mode, longs
+    first, every filled leg undone if one fails. note (Trade now) is kept with the trade."""
+    mode = s["mode"]
     if p.get("track_only"):   # calm market: no orders, 0 lots, followed until take profit / expiry
         legs = [{**l, "contracts": 0, "price": l["bid"] if l["action"] == "sell" else l["ask"]} for l in p["legs"]]
-        tid = _insert_trade(u, day, mode, "tracking", {**p, "legs": legs}, note=p["size_note"], hour=hour)
+        tid = _insert_trade(u, day, mode, "tracking", {**p, "legs": legs},
+                            note=" ".join(x for x in (note, p["size_note"]) if x), hour=hour)
         text = f"Daily Premium {u} {day}: {p['size_note']}"
         rm.log_decision(u, "DAILY_PREMIUM_SKIP", text, {"trade_id": tid, "plan": _brief(p)}, strategy="daily_premium")
-        return {"ok": False, "message": text, "trade_id": tid}
-    tid = _insert_trade(u, day, mode, "opening", p, hour=hour)
+        return {"ok": False, "message": text, "trade_id": tid, "tracking": True}
+    tid = _insert_trade(u, day, mode, "opening", p, hour=hour, note=note)
     filled, failure = [], None
     for leg in p["legs"]:   # longs first: a short is never held uncovered
         try:
@@ -488,10 +496,12 @@ def open_today(u, s=None, hour=None):
     undone, errs = _close_legs(list(reversed(filled)), mode, why="undo")
     text = (f"Daily Premium {u} not opened - {failure}. Undid {len(undone)} leg(s)."
             + (f" COULD NOT UNDO: {'; '.join(errs)} - close these on the Options page." if errs else ""))
-    _update_trade(tid, status="failed", legs=filled, note=text, closed_at=db.now_utc())
+    # a Trade now (note) that failed does not take the entry's place: its scheduled time still trades
+    _update_trade(tid, status="failed", legs=filled, note=" ".join(x for x in (note, text) if x),
+                  closed_at=db.now_utc(), **({"entry_hour": None} if note else {}))
     rm.log_decision(u, "DAILY_PREMIUM_FAILED", text, {"trade_id": tid}, strategy="daily_premium")
     (app_logger.log_error if errs else app_logger.log_warning)("daily_premium", text)
-    return {"ok": False, "message": text}
+    return {"ok": False, "message": text, "trade_id": tid}
 
 
 def _close_legs(legs, mode, why):
@@ -723,6 +733,7 @@ def _pass():
             _update_trade(t.id, note=f"{t.note or ''} {locked}.".strip())
             close_trade(t.id, "profit lock")
     _follow_tracking(s)
+    _entry_now_pass(s)
     if not s["enabled"]:
         return
     pause = pause_now(s)
@@ -767,6 +778,94 @@ def _pass():
                                 {}, strategy="daily_premium")
                 continue
             open_today(u, s, h)
+
+
+def _entry_now_pass(s):
+    """Next trades -> Trade now requests of this strategy; an error there must not stop the scheduled entries."""
+    try:
+        import entry_now as en
+        en.process({"dp": lambda r, now, age: _entry_now(r, s, now, age)})
+    except Exception as e:
+        app_logger.log_error("daily_premium", f"Trade now pass failed: {e}", {"traceback": traceback.format_exc()})
+
+
+def _entry_now(r, s, now, age):
+    """Next trades -> Trade now (entry_now.py): this coin's next entry (r.entry) taken now, at the prices of now (the
+    preview's), with the entry's checks. Recorded as that entry (its trade day and hour), so it is not taken again
+    at its time - unless the option sold now is not that entry's (today's, before 12:00 UTC, while the next entry
+    is tomorrow's): then it is an extra trade of today and the next entry still runs. (status, message, trade ids)."""
+    import entry_now as en
+    u, slot = r.underlying, en._utc(r.entry)
+    if not s["enabled"]:
+        return "skipped", "Daily premium is off: nothing was opened.", None
+    mode = s["mode"]
+    if r.mode != mode:
+        return "skipped", (f"Daily premium is in {mode} mode now, not {r.mode} as confirmed: nothing was opened. "
+                           f"Press Trade now again."), None
+    if u not in s["underlyings"]:
+        return "skipped", f"Daily premium no longer trades {u}: nothing was opened.", None
+    if now >= slot + timedelta(minutes=ENTRY_WINDOW_MIN):
+        return "skipped", f"The {slot:%d %b %H:%M} UTC entry is over: nothing was opened.", None
+    if now >= slot:
+        return "skipped", f"The {slot:%H:%M} UTC entry's window is open: the strategy takes it as scheduled.", None
+    if slot.hour not in _hours(s):
+        return "skipped", f"{slot:%H:%M} UTC is no longer an entry hour: nothing was opened.", None
+
+    def option_of(t):          # the option an entry at t sells (as Next trades shows it)
+        e = t.replace(hour=bt.expiry_hour(u), minute=0, second=0, microsecond=0)
+        return e if t < e else e + timedelta(days=1)
+    exp_slot, exp_now = option_of(slot), option_of(now)
+    replaces = exp_now == exp_slot
+    at = slot if replaces else now
+    day, hour = at.strftime("%Y-%m-%d"), at.hour
+    with db.begin() as conn:
+        seen = conn.execute(select(dp_trades.c.id).where(
+            dp_trades.c.underlying == u, dp_trades.c.trade_day == slot.strftime("%Y-%m-%d"), dp_trades.c.mode == mode,
+            dp_trades.c.entry_hour == slot.hour, dp_trades.c.strategy.is_(None))).first()
+        busy = conn.execute(select(dp_trades.c.id).where(
+            dp_trades.c.underlying == u, dp_trades.c.mode == mode, dp_trades.c.strategy.is_(None),
+            dp_trades.c.status.in_(("open", "opening", "tracking")))).first()
+        opened = conn.execute(select(func.count()).select_from(dp_trades).where(
+            dp_trades.c.trade_day == day, dp_trades.c.mode == mode, dp_trades.c.strategy.is_(None),
+            dp_trades.c.status.in_(("open", "opening", "take_profit", "expired", "closed", "tracking",
+                                    "tracked")))).scalar() or 0
+    if replaces and seen is not None:
+        return "skipped", f"The {slot:%d %b %H:%M} UTC entry was already taken (#{seen.id}): nothing was opened.", None
+    if at.weekday() in {int(x) for x in (s.get("skip_weekdays") or [])}:
+        return "skipped", f"No trades on {bt.WEEKDAYS[at.weekday()]} (UTC): nothing was opened.", None
+    limit = int(s.get("max_trades_per_day") or 0)
+    if limit and opened >= limit:
+        return "skipped", f"{limit} trades already on {day}: nothing was opened.", None
+    if busy is not None:
+        return "skipped", f"The earlier trade on {u} (#{busy.id}) is still open (one trade per coin at a time).", None
+    pause = pause_now(s)
+    if pause and pause.get("computing"):
+        raise en.Retry("today's losing-streak pause is still being worked out.")
+    if pause and pause.get("paused"):
+        return "skipped", f"Not opened - {pause['message']}", None
+    try:
+        # No hour, as the preview behind "Would trade now": priced on the latest prices.
+        # The hour form ends the history at today's hh:00, wrong for an entry not reached yet.
+        p = plan(u, s, mode)
+    except Exception as e:     # network, a price not out: tried again on the next pass
+        raise en.Retry(f"no usable prices ({e}).")
+    if not p["ok"]:
+        return "skipped", "Not opened - " + "; ".join(p["problems"]), None
+    got = datetime.fromisoformat(str(p["expiry"]).replace("Z", "+00:00"))
+    if got != exp_now:
+        return "skipped", f"The option priced now expires {got:%d %b %H:%M} UTC, not {exp_now:%d %b %H:%M}: " \
+                          f"nothing was opened.", None
+    who = f"by {r.requested_by}, " if r.requested_by else ""
+    note = (f"Trade now ({who}{now:%d %b %H:%M} UTC): the {slot:%d %b %H:%M} UTC entry taken early." if replaces
+            else f"Trade now ({who}{now:%d %b %H:%M} UTC): an extra trade on the {exp_now:%d %b} option; the "
+                 f"{slot:%d %b %H:%M} UTC entry (the {exp_slot:%d %b} option) still runs.")
+    res = _open_plan(u, s, p, day, hour, note=note)
+    ids = [res["trade_id"]] if res.get("trade_id") else None
+    if res.get("ok"):
+        return "done", f"{note} {res['message']}", ids
+    if res.get("tracking"):
+        return "done", f"{note} {res['message']} (calm market: kept with 0 lots, as the entry would be).", ids
+    return "failed", res["message"], ids
 
 
 def _follow_tracking(s):

@@ -35,11 +35,11 @@ router = APIRouter(tags=["tables"])
 a = decisions.c.action
 
 _FAILED = or_(a.in_(("ERROR", "TRIGGER_FAILED", "OPTION_TRIGGER_FAILED")), a.like("%\\_FAILED", escape="\\"))
-_SKIPPED = a == "SKIP"
-_INFO = a.in_(("TRIGGER_CREATED", "TRIGGER_CANCELLED", "OPTION_TRIGGER_CREATED"))
+_SKIPPED = a.in_(("SKIP", "TRADE_NOW_SKIPPED"))
+_INFO = a.in_(("TRIGGER_CREATED", "TRIGGER_CANCELLED", "OPTION_TRIGGER_CREATED", "TRADE_NOW_REQUESTED"))
 _EXECUTED = or_(
     a.in_(("PAPER_ENTRY", "LIVE_ENTRY", "TRIGGER_ENTRY", "OPTION_BUY", "OPTION_SELL", "OPTION_TRIGGER_FIRED",
-           "OPTION_EXPIRED", "KILL_SWITCH", "KILL_SWITCH_OPTIONS", "OPTION_CONDOR_OPENED")),
+           "OPTION_EXPIRED", "KILL_SWITCH", "KILL_SWITCH_OPTIONS", "OPTION_CONDOR_OPENED", "TRADE_NOW_DONE")),
     a.like("CLOSE\\_%", escape="\\"), a.like("PARTIAL\\_%", escape="\\"), a.like("OPTION\\_EXIT\\_%", escape="\\"),
     a.like("LOCK\\_%", escape="\\"),  # profit lock: stop moved into profit
 )
@@ -100,6 +100,10 @@ _TITLES = {
     "CLOSE_STOP_MOVE_FAILED": "Stop could not be moved",
     "LOCK_PROFIT_LOCK": "Profit locked - stop moved into profit",
     "TRAIL_ATR": "Trailing stop moved (ATR, after T1)",
+    "TRADE_NOW_REQUESTED": "Trade now pressed (Next trades)",
+    "TRADE_NOW_DONE": "Trade now - trade opened",
+    "TRADE_NOW_SKIPPED": "Trade now - not opened",
+    "TRADE_NOW_FAILED": "Trade now failed",
 }
 
 

@@ -230,13 +230,55 @@ def _enter(u, now):
         rm.log_decision(u, "DAILY_PREMIUM_SKIP", f"21:30 {u} trend spread #{tid} skipped: {note}", None,
                         strategy="daily_premium")
         return
-    tid = _insert(u, day, "open", p)
+    _open(u, day, p, now)
+
+
+def _open(u, day, p, now, note=None):
+    """Book the plan p (no problems) as the coin's open paper trade of `day`; (trade id, log text)."""
+    tid = _insert(u, day, "open", p, note)
     _checked[tid] = int(now.timestamp()) // bt.BAR      # first stop check on the next candle
     lo, sh = p["legs"]
-    rm.log_decision(u, "DAILY_PREMIUM_OPEN",
-                    f"21:30 {u} trend spread #{tid} (paper): sold {p['side']} {sh['strike']:g} @ {sh['price']}, bought "
-                    f"{lo['strike']:g} @ {lo['price']}, {p['lots']} contracts, max loss {p['max_loss_usd']:.2f} USD",
-                    {"trade_id": tid, "capital": p.get("capital")}, strategy="daily_premium")
+    text = (f"21:30 {u} trend spread #{tid} (paper): sold {p['side']} {sh['strike']:g} @ {sh['price']}, bought "
+            f"{lo['strike']:g} @ {lo['price']}, {p['lots']} contracts, max loss {p['max_loss_usd']:.2f} USD")
+    rm.log_decision(u, "DAILY_PREMIUM_OPEN", text, {"trade_id": tid, "capital": p.get("capital"),
+                                                    "trade_now": bool(note)}, strategy="daily_premium")
+    return tid, text
+
+
+def _entry_now(r, now, age):
+    """Next trades -> Trade now (entry_now.py): the coin's next 16:00 UTC entry taken now, at the prices of now (the
+    preview's), with the entry's checks; booked as that entry's trade, so it is not taken again at its time.
+    (status, message, trade ids)."""
+    import entry_now as en
+    u, slot = r.underlying, en._utc(r.entry)
+    if not get_settings()["enabled"]:
+        return "skipped", "DP Trend 21:30 is off: nothing was opened.", None
+    if u not in COINS:
+        return "skipped", f"DP Trend 21:30 does not trade {u}: nothing was opened.", None
+    start = next_entry(now)
+    if slot != start:
+        return "skipped", (f"The {slot:%d %b %H:%M} UTC entry is no longer the next one (now {start:%d %b %H:%M} "
+                           f"UTC): nothing was opened."), None
+    if now >= start:
+        return "skipped", f"The {start:%H:%M} UTC entry's window is open: it is taken as scheduled.", None
+    day = (start + timedelta(days=1)).strftime("%Y-%m-%d")
+    with db.begin() as conn:
+        seen = conn.execute(select(dp_trades.c.id).where(dp_trades.c.strategy == STRATEGY, dp_trades.c.underlying == u,
+                                                         dp_trades.c.trade_day == day)).first()
+    if seen is not None:
+        return "skipped", f"The {start:%d %b} entry on {u} was already taken (#{seen.id}): nothing was opened.", None
+    try:
+        p = plan(u, now)
+    except Exception as e:     # missing quote, network: tried again on the next pass
+        raise en.Retry(f"no usable prices ({e}).")
+    if p["problems"]:
+        return "skipped", "Not opened - " + " ".join(p["problems"]), None
+    if p.get("trade_day") != day:
+        return "skipped", f"The plan is for {p.get('trade_day')}, not {day}: nothing was opened.", None
+    who = f"by {r.requested_by}, " if r.requested_by else ""
+    note = f"Trade now ({who}{now:%d %b %H:%M} UTC): the {start:%d %b %H:%M} UTC entry taken early."
+    tid, text = _open(u, day, p, now, note)
+    return "done", f"{note} {text}", [tid]
 
 
 # ---------------------------------------------------------------- exit
@@ -365,6 +407,8 @@ def run_pass(now=None):
             fn(x, now)
         except Exception as e:
             app_logger.log_error("daily_premium", f"21:30 {u} trend spread: {e}", {"step": fn.__name__})
+    import entry_now as en                                     # Next trades -> Trade now
+    en.process({"trend2130": _entry_now}, now)
 
 
 def info():

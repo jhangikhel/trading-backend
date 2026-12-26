@@ -290,13 +290,71 @@ def _enter(u, now):
             rm.log_decision(u, "TWIN_SPREADS_SKIP", f"Twin spreads {u} {tb.RULE_NAMES[r]} #{tid} skipped: {why}",
                             {"trade_id": tid}, strategy=STRATEGY)
             continue
-        tid = _insert(u, day, r, "open", p, row)
-        lo, sh = row["legs"]
-        rm.log_decision(u, "TWIN_SPREADS_OPEN",
-                        f"Twin spreads {u} {tb.RULE_NAMES[r]} #{tid} (paper): sold {row['side']} {sh['strike']:g} "
-                        f"@ {sh['price']}, bought {lo['strike']:g} @ {lo['price']}, {row['lots']} contracts, "
-                        f"max loss {row['max_loss_usd']:.2f} USD",
-                        {"trade_id": tid, "iv_rv": (p.get("checks") or {}).get("iv_rv")}, strategy=STRATEGY)
+        _open(u, day, r, p, row)
+
+
+def _open(u, day, r, p, row, note=None):
+    """Book spread r of the plan p (status ready) as an open paper trade; (trade id, log text)."""
+    tid = _insert(u, day, r, "open", p, row, note)
+    lo, sh = row["legs"]
+    text = (f"Twin spreads {u} {tb.RULE_NAMES[r]} #{tid} (paper): sold {row['side']} {sh['strike']:g} "
+            f"@ {sh['price']}, bought {lo['strike']:g} @ {lo['price']}, {row['lots']} contracts, "
+            f"max loss {row['max_loss_usd']:.2f} USD")
+    rm.log_decision(u, "TWIN_SPREADS_OPEN", text,
+                    {"trade_id": tid, "iv_rv": (p.get("checks") or {}).get("iv_rv"), "trade_now": bool(note)},
+                    strategy=STRATEGY)
+    return tid, text
+
+
+def _entry_now(r, now, age):
+    """Next trades -> Trade now (entry_now.py): the coin's next 10:00 UTC entry taken now, at the prices of now (the
+    preview's: the latest perp candle and the live marks), with the entry's checks. The spreads that are ready open as
+    that entry's trades (its trade day), so 10:00 does not take them again; a spread that is not ready opens nothing
+    and is left to the 10:00 entry. (status, message, trade ids)."""
+    import entry_now as en
+    u, slot = r.underlying, en._utc(r.entry)
+    s = get_settings()
+    if not s["enabled"]:
+        return "skipped", "Twin spreads is off: nothing was opened.", None
+    if u not in s["coins"] or u not in tb.COINS:
+        return "skipped", f"Twin spreads no longer trades {u}: nothing was opened.", None
+    start = next_entry(now)
+    if slot != start:
+        return "skipped", (f"The {slot:%d %b %H:%M} UTC entry is no longer the next one (now {start:%d %b %H:%M} "
+                           f"UTC): nothing was opened."), None
+    if now >= start:
+        return "skipped", f"The {start:%H:%M} UTC entry's window is open: it is taken as scheduled.", None
+    day = start.strftime("%Y-%m-%d")
+    want = [x for x in tb.RULES if s.get(x) and x not in _done_rules(u, day)]
+    if not want:
+        return "skipped", f"The {start:%d %b} spreads on {u} were already taken (or are switched off): nothing was opened.", None
+    try:
+        p = plan(u, now)
+    except Exception as e:      # a price not out yet, network: tried again on the next pass
+        raise en.Retry(f"no usable prices ({e}).")
+    if p["problems"]:
+        return "skipped", "Not opened - " + " ".join(p["problems"]), None
+    if p.get("trade_day") != day:
+        return "skipped", f"The plan is for {p.get('trade_day')}, not {day}: nothing was opened.", None
+    rows = {t["rule"]: t for t in p.get("trades") or []}
+    if age < en.WAIT_S and any((rows.get(x) or {}).get("status") == "retry" for x in want):
+        raise en.Retry("no live bid/ask for one of the strikes.")
+    ready = [x for x in want if (rows.get(x) or {}).get("status") == "ready"]
+    left = [f"{tb.RULE_NAMES[x]}: {(rows.get(x) or {}).get('reason') or 'no plan for this spread.'}"
+            for x in want if x not in ready]
+    if not ready:
+        return "skipped", "Not opened - " + " ".join(left), None
+    who = f"by {r.requested_by}, " if r.requested_by else ""
+    note = f"Trade now ({who}{now:%d %b %H:%M} UTC): the {start:%d %b %H:%M} UTC entry taken early."
+    ids, texts = [], []
+    for x in ready:
+        tid, text = _open(u, day, x, p, rows[x], note)
+        ids.append(tid)
+        texts.append(text)
+    msg = f"{note} " + " ".join(texts)
+    if left:
+        msg += f" Not opened (the {start:%H:%M} UTC entry still tries it): " + " ".join(left)
+    return "done", msg, ids
 
 
 # ---------------------------------------------------------------- exit
@@ -650,6 +708,11 @@ def run_pass(now=None):
             pass
         except Exception as e:
             app_logger.log_error("twin_spreads", f"Twin spreads {u}: {e}", {"step": fn.__name__})
+    try:                                                       # Next trades -> Trade now (entry_now.py)
+        import entry_now as en
+        en.process({"ts": _entry_now}, now)
+    except Exception as e:
+        app_logger.log_error("twin_spreads", f"Twin spreads Trade now: {e}")
 
 
 def _loop():

@@ -1,6 +1,9 @@
 """The next scheduled entries of the options strategies (Open trades -> Next trades).
 
-GET /trading/upcoming-trades?n=5  (any signed-in user)
+GET  /trading/upcoming-trades?n=5             (any signed-in user)
+POST /trading/upcoming-trades/trade-now       (admins) Trade now: take a strategy's next entry early on one coin;
+                                              the strategy's next pass opens it after the entry's checks (entry_now.py)
+GET  /trading/upcoming-trades/trade-now/{id}  that request and its outcome
 
 For each strategy, its next `n` entry times as the live loops will take them, with the option each entry sells and
 what is already known about it:
@@ -25,14 +28,18 @@ what is already known about it:
 Per entry: entry (start of its window), window_end, expiry, coins, and per coin a known outcome: a trade already
 taken in this window (status, id, note) or a skip that is certain now (a no-trade weekday, the losing-streak pause
 of that day). Whether the trade passes its market filters is known only at the entry: the frontend prices the next
-one with the strategies' preview routes.
+one with the strategies' preview routes. Each coin of the next entry also carries "trade_now": its newest Trade now
+request, when there is one.
 """
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
+import auth
 import daily_premium as dp
+import entry_now as en
 import daily_premium_bt as dbt
 import daily_premium_overnight as ov
 import daily_premium_trend21 as t21
@@ -267,6 +274,24 @@ def section_views(sec, n, now=None, split=False):
             for k in ("ic", "fly")]
 
 
+def _add_trade_now(views, now):
+    """Each coin of each strategy's next entry gets "trade_now": its newest Trade now request (or nothing)."""
+    firsts = []
+    for v in views:
+        e = next((x for x in v["entries"] if datetime.fromisoformat(x["window_end"]) > now), None)
+        if e:
+            firsts.append((v, e))
+    try:
+        got = en.latest_for([(v["key"], u, datetime.fromisoformat(e["entry"])) for v, e in firsts for u in e["coins"]])
+    except Exception:
+        return
+    for v, e in firsts:
+        for u, c in e["coins"].items():
+            r = got.get((v["key"], u, datetime.fromisoformat(e["entry"])))
+            if r:
+                c["trade_now"] = r
+
+
 @router.get("/upcoming-trades", summary="The next scheduled entries of Daily premium, Iron condor, Iron butterfly, "
                                          "Gold condor, DP Overnight, DP Trend 21:30 and Twin spreads (n per strategy)")
 def upcoming_trades(n: int = Query(5, ge=1, le=10)):
@@ -296,4 +321,90 @@ def upcoming_trades(n: int = Query(5, ge=1, le=10)):
         out.append(ts_entries(n, now))
     except Exception as e:
         errors["ts"] = str(e)
+    _add_trade_now(out, now)
     return {"now": _iso(now), "n": n, "strategies": out, "errors": errors}
+
+
+# ---------------------------------------------------------------- Trade now
+def _view(key, now):
+    """The strategy's view (its next entry only) for a Next trades key."""
+    if key == "dp":
+        return dp_entries(1, now)
+    if key in ("ic", "fly"):
+        return next(v for v in section_views(icp.SECTION, 1, now, split=True) if v["key"] == key)
+    if key == "gc":
+        return section_views(gcp.SECTION, 1, now)[0]
+    if key == "overnight":
+        return overnight_entries(1, now)
+    if key == "trend2130":
+        return trend21_entries(1, now)
+    if key == "ts":
+        return ts_entries(1, now)
+    raise ValueError(f"Unknown strategy {key!r}: one of {', '.join(en.NAMES)}.")
+
+
+# condor sections place the entry at hh:05 (its window opens at hh:00): Trade now ends with the window's start
+_LEAD_S = {"ic": icp.ENTRY_DELAY, "fly": icp.ENTRY_DELAY, "gc": icp.ENTRY_DELAY}
+
+
+class TradeNowIn(BaseModel):
+    strategy: str = Field(..., description="dp / ic / fly / gc / overnight / trend2130 / ts")
+    underlying: str = Field(..., description="the coin, e.g. BTC")
+    entry: str = Field(..., description="the next entry it takes early (ISO, as GET /trading/upcoming-trades gives it)")
+    mode: str = Field(..., description="paper / live: the strategy's mode as the confirm box showed it")
+
+
+@router.post("/upcoming-trades/trade-now", summary="Next trades -> Trade now: take a strategy's next entry early on one "
+                                                    "coin (admins). The strategy's next pass opens it, after its checks")
+def trade_now(body: TradeNowIn, user: dict = Depends(auth.current_user)):
+    """Stores the request (entry_now.py); the strategy's own loop takes it on its next pass (about 15 s) with the same
+    checks as the entry, at the prices of then, in the strategy's mode. Poll GET .../trade-now/{id} for the outcome."""
+    now = datetime.now(timezone.utc)
+    key, u = body.strategy.strip().lower(), body.underlying.strip().upper()
+    try:
+        v = _view(key, now)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Could not read the next entries: {e}")
+    name = en.NAMES[key]
+    if not v["traded"]:
+        raise HTTPException(400, v.get("note") or f"{name} is not traded now.")
+    if not v["enabled"]:
+        raise HTTPException(400, f"{name} is off: turn it on first.")
+    first = next((x for x in v["entries"] if datetime.fromisoformat(x["window_end"]) > now), None)
+    if first is None:
+        raise HTTPException(400, f"{name} has no next entry.")
+    try:
+        entry = datetime.fromisoformat(body.entry.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(400, "entry must be an ISO date-time.")
+    if entry.tzinfo is None:
+        entry = entry.replace(tzinfo=timezone.utc)
+    nxt = datetime.fromisoformat(first["entry"])
+    if entry != nxt:
+        raise HTTPException(409, f"The next {name} entry is now {nxt:%d %b %H:%M} UTC: refresh Next trades.")
+    if now >= nxt - timedelta(seconds=_LEAD_S.get(key, 0)):
+        raise HTTPException(400, f"The {nxt:%H:%M} UTC entry's window is open: {name} takes it as scheduled.")
+    c = first["coins"].get(u)
+    if c is None:
+        raise HTTPException(400, f"{name} does not trade {u}.")
+    if c.get("trade"):
+        raise HTTPException(400, f"The {nxt:%d %b %H:%M} UTC entry on {u} was already taken (#{c['trade']['id']}).")
+    if c.get("skip"):
+        raise HTTPException(400, f"The {nxt:%d %b %H:%M} UTC entry on {u} is skipped: {c['skip']}")
+    if body.mode != v["mode"]:
+        raise HTTPException(409, f"{name} is in {v['mode']} mode now, not {body.mode}: refresh Next trades.")
+    try:
+        return en.request(key, u, nxt, v["mode"], by=(user or {}).get("username"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/upcoming-trades/trade-now/{rid}", summary="A Trade now request and its outcome (pending / done / "
+                                                         "skipped / failed / expired)")
+def trade_now_status(rid: int):
+    r = en.get(rid)
+    if r is None:
+        raise HTTPException(404, f"No Trade now request #{rid}.")
+    return r

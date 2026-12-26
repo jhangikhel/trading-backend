@@ -351,12 +351,56 @@ def _enter(now):
         rm.log_decision(U, "DAILY_PREMIUM_SKIP", f"Overnight ETH call spread #{tid} skipped: {note}", None,
                         strategy="daily_premium")
         return
-    tid = _insert(start, day, "open", p)
+    _open(start, day, p)
+
+
+def _open(start, day, p, note=None):
+    """Book the plan p (no problems) as the open paper trade of entry `start`; (trade id, log text)."""
+    tid = _insert(start, day, "open", p, note)
     lo, sh = p["legs"]
-    rm.log_decision(U, "DAILY_PREMIUM_OPEN",
-                    f"Overnight ETH call spread #{tid} (paper): sold {sh['strike']:g} @ {sh['price']}, bought "
-                    f"{lo['strike']:g} @ {lo['price']}, {p['lots']} contracts, max loss {p['max_loss_usd']:.2f} USD",
-                    {"trade_id": tid, "capital": p.get("capital")}, strategy="daily_premium")
+    text = (f"Overnight ETH call spread #{tid} (paper): sold {sh['strike']:g} @ {sh['price']}, bought "
+            f"{lo['strike']:g} @ {lo['price']}, {p['lots']} contracts, max loss {p['max_loss_usd']:.2f} USD")
+    rm.log_decision(U, "DAILY_PREMIUM_OPEN", text, {"trade_id": tid, "capital": p.get("capital"),
+                                                    "trade_now": bool(note)}, strategy="daily_premium")
+    return tid, text
+
+
+def _entry_now(r, now, age):
+    """Next trades -> Trade now (entry_now.py): the next evening entry taken now, at the prices of now (the
+    preview's), with the entry's checks (its cheap-options check against the entry's own median); booked as that
+    entry's trade, so it is not taken again at its time. Its credit/expected-move figure is not added to the
+    entry's history (that is the entry time's figure). (status, message, trade ids)."""
+    import entry_now as en
+    slot = en._utc(r.entry)
+    if not get_settings()["enabled"]:
+        return "skipped", "DP Overnight is off: nothing was opened.", None
+    if r.underlying != U:
+        return "skipped", f"DP Overnight trades {U} only: nothing was opened.", None
+    start = next_entry(now)
+    if slot != start:
+        return "skipped", (f"The {slot:%d %b %H:%M} UTC entry is no longer the next one (now {start:%d %b %H:%M} "
+                           f"UTC): nothing was opened."), None
+    if now >= start:
+        return "skipped", f"The {start:%H:%M} UTC entry's window is open: it is taken as scheduled.", None
+    day = (start + timedelta(days=1)).strftime("%Y-%m-%d")
+    with db.begin() as conn:
+        seen = conn.execute(select(dp_trades.c.id).where(
+            dp_trades.c.strategy == STRATEGY, dp_trades.c.trade_day == day, dp_trades.c.entry_hour == start.hour,
+            func.coalesce(dp_trades.c.entry_minute, 0) == start.minute)).first()
+    if seen is not None:
+        return "skipped", f"The {start:%d %b %H:%M} UTC entry was already taken (#{seen.id}): nothing was opened.", None
+    try:
+        p = plan(now)
+    except Exception as e:     # missing quote, network: tried again on the next pass
+        raise en.Retry(f"no usable prices ({e}).")
+    if p["problems"]:
+        return "skipped", "Not opened - " + " ".join(p["problems"]), None
+    if p.get("trade_day") != day or p.get("entry_time") != start.isoformat():
+        return "skipped", f"The plan is for another entry ({p.get('entry_time')}): nothing was opened.", None
+    who = f"by {r.requested_by}, " if r.requested_by else ""
+    note = f"Trade now ({who}{now:%d %b %H:%M} UTC): the {start:%d %b %H:%M} UTC entry taken early."
+    tid, text = _open(start, day, p, note)
+    return "done", f"{note} {text}", [tid]
 
 
 # ---------------------------------------------------------------- exit
@@ -458,6 +502,8 @@ def run_pass(now=None):
     _settle(now)                       # also when switched off: an open trade must still finish
     if get_settings()["enabled"]:
         _enter(now)
+    import entry_now as en             # Next trades -> Trade now
+    en.process({"overnight": _entry_now}, now)
 
 
 def info():

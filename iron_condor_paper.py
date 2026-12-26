@@ -765,16 +765,89 @@ class CondorSection:
                 note += f" Options {p['iv_rv']:.2f}x the recent move."
             self._skip(u, day, {k: p.get(k) for k in ("expiry", "spot", "expected_move")}, s, note)
             return
-        tid = self._insert(u, day, "open", p, s, p.get("size_note"))
+        self._open(u, day, p, s, now)
+
+    def _open(self, u, day, p, s, now, note=None):
+        """Book the plan p (no problems) as the paper trade of `day`; note (Trade now) goes before its size note."""
+        tid = self._insert(u, day, "open", p, s, " ".join(x for x in (note, p.get("size_note")) if x) or None)
         self._checked[tid] = int(now.timestamp()) // bt.BAR      # first check on the next candle
         legs = ", ".join(f"{l['action']} {l['strike']:g}{'C' if l['leg'].endswith('call') else 'P'} @ {l['price']:,.2f}"
                          for l in p["legs"])
-        self._log(u, "OPEN", f"{STRUCTURES[s['structure']]} {u} #{tid} (paper): {legs}; {p['lots']} contracts, "
-                             f"max loss {p['max_loss_usd']:.2f} USD"
-                  + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else "")
-                  + (f"; {p['size_note']}" if p.get("size_note") else ""),
+        text = (f"{STRUCTURES[s['structure']]} {u} #{tid} (paper): {legs}; {p['lots']} contracts, "
+                f"max loss {p['max_loss_usd']:.2f} USD"
+                + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else "")
+                + (f"; {p['size_note']}" if p.get("size_note") else ""))
+        self._log(u, "OPEN", text,
                   {"trade_id": tid, "iv_rv": p.get("iv_rv"), "iv_atm": p.get("iv_atm"), "iv_rank": p.get("iv_rank"),
-                   "iv_rv24": p.get("iv_rv24"), "size": p.get("size"), "capital": p.get("capital")})
+                   "iv_rv24": p.get("iv_rv24"), "size": p.get("size"), "capital": p.get("capital"),
+                   "trade_now": bool(note)})
+        return tid, text
+
+    # ------------------------------------------------------------ Next trades -> Trade now
+    def trade_now_key(self, s):
+        """The key of this section on Next trades (entry_now): its structure in the Iron condor section, else "gc"."""
+        return s.get("structure", "ic") if self.key == "iron_condor" else "gc"
+
+    def _entry_now(self, r, now, s, age):
+        """Next trades -> Trade now (entry_now.py): this coin's next entry taken now, at the prices of now (the
+        preview's: the last closed 5-minute candle), with the entry's checks; booked as that entry's trade (its
+        trade day), so it is not taken again at its time. (status, message, trade ids)."""
+        import entry_now as en
+        u, slot = r.underlying, en._utc(r.entry)
+        if not s["enabled"]:
+            return "skipped", f"The {self.title} section is off: nothing was opened.", None
+        key = self.trade_now_key(s)
+        if r.strategy != key:
+            return "skipped", (f"The {self.title} section trades {STRUCTURES.get(s.get('structure'), key)} now: "
+                               f"nothing was opened."), None
+        if u not in s["coins"] or u not in self.coins:
+            return "skipped", f"The {self.title} section no longer trades {u}: nothing was opened.", None
+        start = self.next_entry(s, now)
+        if slot != start:
+            return "skipped", (f"The {slot:%d %b %H:%M} UTC entry is no longer the next one (now {start:%d %b %H:%M} "
+                               f"UTC): nothing was opened."), None
+        if now >= start - timedelta(seconds=ENTRY_DELAY):
+            return "skipped", (f"The {start:%H:%M} UTC entry is due within minutes: the section takes it as "
+                               f"scheduled."), None
+        exp = self.expiry_for(start)
+        day = exp.strftime("%Y-%m-%d")
+        T = self.trades_t
+        with db.begin() as conn:
+            seen = conn.execute(select(T.c.id).where(T.c.underlying == u, T.c.trade_day == day)).first()
+        if seen is not None:
+            return "skipped", f"The {exp:%d %b} trade on {u} was already taken (#{seen.id}): nothing was opened.", None
+        why = weekday_skip(s, exp.date())
+        if why:
+            return "skipped", f"Not opened - {why}", None
+        # the losing-streak pause and the IV rank (size) are worked out once the trade before this one has
+        # settled; before that they cannot be known, so nothing is opened (the scheduled entry would know them)
+        pz = self.pause_now(s, start, now=now)
+        if pz and pz.get("computing"):
+            if now < self.pause_window(start)[1]:
+                return "skipped", f"Not opened - {pz['message']} Press Trade now again after that.", None
+            raise en.Retry("the losing-streak pause could not be worked out in time - press Trade now again.")
+        if pz and pz.get("paused"):
+            return "skipped", f"Not opened - {pz['message']}", None
+        ivh = self.iv_history_now(s, exp, now)
+        if ivh and ivh.get("computing"):
+            ready = exp - timedelta(days=1) + timedelta(minutes=SETTLE_DELAY_MIN)
+            if now < ready:
+                return "skipped", (f"Not opened - the IV rank (it sets the size) is worked out from {ready:%d %b %H:%M} "
+                                   f"UTC, once the trade before this entry has settled. Press Trade now again after "
+                                   f"that."), None
+            raise en.Retry("the IV rank (it sets the size) could not be worked out in time - press Trade now again.")
+        try:
+            p = self.plan(u, now, s)
+        except Exception as e:     # missing quote, network: tried again on the next pass (as the scheduled entry)
+            raise en.Retry(f"no usable prices ({e}).")
+        if p["problems"]:
+            return "skipped", "Not opened - " + " ".join(p["problems"]), None
+        if p.get("trade_day") != day:
+            return "skipped", f"The plan is for {p.get('trade_day')}, not {day}: nothing was opened.", None
+        who = f"by {r.requested_by}, " if r.requested_by else ""
+        note = f"Trade now ({who}{now:%d %b %H:%M} UTC): the {start:%d %b %H:%M} UTC entry taken early."
+        tid, text = self._open(u, day, p, s, now, note)
+        return "done", f"{note} {text}", [tid]
 
     # ------------------------------------------------------------ exit
     def _adjust(self, t, side, spot):
@@ -1018,6 +1091,12 @@ class CondorSection:
             except Exception as e:
                 app_logger.log_error(self.key, f"{self.title} {u}: {e}", {"step": fn.__name__,
                                                                           "traceback": traceback.format_exc()})
+        try:                                                        # Next trades -> Trade now (entry_now.py)
+            import entry_now as en
+            handler = lambda r, t, age: self._entry_now(r, t, s, age)
+            en.process({k: handler for k in (("ic", "fly") if self.key == "iron_condor" else ("gc",))}, now)
+        except Exception as e:
+            app_logger.log_error(self.key, f"{self.title} Trade now: {e}", {"traceback": traceback.format_exc()})
 
     def monitor_pass(self, prices_for=None):
         """Called from the price-monitor loop (api.py adds it to price_triggers.EXTRA_PASSES)."""

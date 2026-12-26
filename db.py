@@ -899,6 +899,27 @@ ts_trades = Table(
 )
 
 
+# Next trades -> Trade now (entry_now.py): an admin asked a strategy to take its next scheduled entry on one coin
+# early. The strategy's own loop takes it on its next pass (the entry's checks at the prices of then) and records
+# the trade as that entry, so the entry is not taken again at its time.
+entry_now_requests = Table(
+    "entry_now_requests", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("strategy", String(12), nullable=False),           # dp / ic / fly / gc / overnight / trend2130 / ts
+    Column("underlying", String(8), nullable=False),          # BTC / ETH / XAUT
+    Column("entry", UtcDateTime, nullable=False),             # the scheduled entry it takes early (Next trades' entry)
+    Column("mode", String(10), nullable=False),               # paper / live, as confirmed when it was pressed
+    Column("status", String(12), nullable=False),             # pending / done / skipped / failed / expired
+    Column("message", Text, nullable=True),                   # what happened (or why nothing was opened)
+    Column("trade_ids", JSONText, nullable=True),             # the trades it opened, in the strategy's own table
+    Column("requested_by", String(64), nullable=True),
+    Column("requested_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("done_at", UtcDateTime, nullable=True),
+    Index("ix_entry_now_status", "status"),
+    Index("ix_entry_now_entry", "strategy", "underlying", "entry"),
+)
+
+
 # Trading journal (journal.py): each user's own notes, private to that user. One entry per user, section and
 # IST day; notes and mistake tags per trade (shared by the section's journal and the combined one); AI reviews.
 journal_entries = Table(

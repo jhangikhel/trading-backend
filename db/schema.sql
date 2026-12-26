@@ -153,6 +153,24 @@ CREATE TABLE IF NOT EXISTS dp_trades (
 CREATE INDEX ix_dp_trades_day ON dp_trades (underlying, trade_day, mode);
 CREATE INDEX ix_dp_trades_status ON dp_trades (status);
 
+CREATE TABLE IF NOT EXISTS entry_now_requests (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	strategy VARCHAR(12) NOT NULL, 
+	underlying VARCHAR(8) NOT NULL, 
+	entry DATETIME(6) NOT NULL, 
+	mode VARCHAR(10) NOT NULL, 
+	status VARCHAR(12) NOT NULL, 
+	message TEXT, 
+	trade_ids LONGTEXT, 
+	requested_by VARCHAR(64), 
+	requested_at DATETIME(6) NOT NULL, 
+	done_at DATETIME(6), 
+	PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_entry_now_entry ON entry_now_requests (strategy, underlying, entry);
+CREATE INDEX ix_entry_now_status ON entry_now_requests (status);
+
 CREATE TABLE IF NOT EXISTS gc_settings (
 	id INTEGER NOT NULL AUTO_INCREMENT, 
 	settings LONGTEXT NOT NULL, 
