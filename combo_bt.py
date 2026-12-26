@@ -18,8 +18,8 @@ in R, so no capital is needed yet). Then one pot holds all of them:
     another's trade sizes, so each strategy's trades here (the Strategy filter) are its own backtest's trades
     with share_pct % of the starting pot as its starting amount.
 
-Twin spreads (ts) sizes every spread from its fixed risk per spread (risk_usd, default $75, its own contracts
-cap), as its own backtest and paper trade do: its share of the pot changes nothing in its trades, and its trades
+Twin spreads (ts) sizes every spread from its fixed risk per spread of the coin (btc_risk_usd / eth_risk_usd,
+default $95 / $45, its own contracts cap), as its own backtest and paper trade do: its share of the pot changes nothing in its trades, and its trades
 here are its own backtest's trades (twin_spreads_bt.select_trades). A day's spreads are all sized before the day's
 results are known, so one strategy's results never change another's trades.
 
@@ -67,6 +67,11 @@ def _select(key, from_date, to_date, settings, progress, asof=None):
     trades, skips, s, coins, to_day = icbt.select_trades(from_date, to_date, settings, progress, section=sec,
                                                          asof=asof)
     return trades, skips, s, icbt.sizing_settings(s, coins), coins, to_day
+
+
+def _sized_from(key, part, t, base):
+    """What a trade was sized from: Twin spreads its coin's fixed risk per spread, the others their part of the pot."""
+    return tsbt.risk_for(part["sizing"], t["underlying"]) if key == "ts" else base
 
 
 def strategy_from(key, from_date):
@@ -119,8 +124,8 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
             p = sel[k]
             day_eq = max(float(start_capital) * p["share"] + cum[k], 0.0)   # its part of the pot now: its own results
             base = float(start_capital) * p["share"] if p["sizing"].get("size_from_start") else day_eq
-            if k == "ts":         # sized by its own backtest: the fixed risk per spread
-                base = float(p["sizing"].get("risk_usd") or 0)
+            if k == "ts":         # sized by its own backtest: the fixed risk per spread of each coin
+                base = None
                 sized = [(t, bt.CONTRACT_VALUE[t["underlying"]], t["lots"],
                           t["max_loss"] * bt.CONTRACT_VALUE[t["underlying"]]) for t in by_day[day][k]]
                 counted[k] = list(by_day[day][k])
@@ -132,7 +137,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
                 for t, cv, lots, per_lot_loss in sized:
                     if bt.is_open(t):
                         open_rows.append({**bt.open_row(t, cv, lots, per_lot_loss, start_eq),
-                                          "strategy": k, "sized_from": base})
+                                          "strategy": k, "sized_from": _sized_from(k, p, t, base)})
                 counted[k] = [c for c, x in zip(counted[k], sized) if not bt.is_open(x[0])]   # lined up (size_day)
                 sized = [x for x in sized if not bt.is_open(x[0])]
                 if not sized:
@@ -140,7 +145,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
             pnl_k = fee_k = 0.0
             for t, cv, lots, per_lot_loss in sized:
                 row = bt.sized_row(t, cv, lots, per_lot_loss, start_eq, 0.0)
-                row.update(strategy=k, sized_from=base)
+                row.update(strategy=k, sized_from=_sized_from(k, p, t, base))
                 pnl_k += row["pnl_usd"]
                 fee_k += row.get("fees_usd", 0)
                 rows.append(row)

@@ -11,8 +11,8 @@ expires at 12:00 UTC (17:30 IST) the same day, held to expiry unless the default
   * Expected move (EM) = at-the-money call + put / 0.8. Realized move = price x the realized volatility of
     the last 3 days' 5-minute closes x sqrt(time to expiry). Both trades are skipped when EM / realized
     move (IV/RV) is under 0.65: options cheap against how much the price is moving.
-  * Size: fixed dollar risk per trade (the most the spread can lose, fees included), at most max_lots
-    contracts. No compounding.
+  * Size: fixed dollar risk per trade, set per coin (btc_risk_usd $95, eth_risk_usd $45 by default: the most
+    the spread can lose, fees included), at most max_lots contracts. No compounding.
   * Default stop-loss (default_sl_atr, Daily premium's rule, dp_stop / daily_premium_bt.DefaultStop): the farther
     of the option chain's stop and the sold strike +/- default_sl_atr x ATR(14) of 1-hour perp candles. Checked
     at every 5-minute close from 10:05 to 11:55 UTC; on a hit both legs are bought / sold back at their marks
@@ -33,6 +33,11 @@ With the default stop at 2 x ATR (Dec 2026, 2024-01-01 to 2026-12-24, $75 a spre
 Research (Dec 2026, full Delta option history 2024-2026; rules picked on 2025-2026, then tested once on
 2024): at $75 risk per trade from $1,000, +166% / +194% / +131% a year (2024 / 2025 / 2026), largest drop
 19% / 17% / 20%.
+
+Size per coin (Dec 2026 study, the same trades resized): BTC earned about 3x what ETH did per trade in 2024 and
+in 2025-2026 alike (ETH's bid/ask is wider against its premium), so BTC $95 / ETH $45 replaced $75 for both
+coins: 2024-2026 +$5,344 against +$4,802, largest drop of each year from $1,000 12.4% / 16.8% / 21.3%
+against 15.2% / 17.7% / 21.4% (2024 / 2025 / 2026, 2 x ATR stop on).
 
 Data guards: no trade when the perp's price did not move during the last hour (Delta's early 2024 history
 has days with a frozen price), with fewer than 144 closes in the last 24 hours, or when the spread pays no
@@ -69,14 +74,15 @@ WALK_STEPS = 60          # at most this many grid steps from the price (strike s
 ATM_STEPS = 30
 
 DEFAULTS = {"enabled": True, "coins": ["BTC", "ETH"], "trend": True, "counter": True,
-            "risk_usd": 75.0, "max_lots": 500, "min_iv_rv": 0.65,
+            "btc_risk_usd": 95.0, "eth_risk_usd": 45.0, "max_lots": 500, "min_iv_rv": 0.65,
             "trend_delta": 0.20, "trend_wing": 0.5, "counter_delta": 0.30, "counter_wing": 1.5,
             "default_sl_atr": dp_stop.ATR_X, "capital_usd": 1000.0}
-LIMITS = {"risk_usd": (5.0, 100000.0), "max_lots": (1, 5000), "min_iv_rv": (0.1, 5.0),
+LIMITS = {"btc_risk_usd": (5.0, 100000.0), "eth_risk_usd": (5.0, 100000.0), "max_lots": (1, 5000), "min_iv_rv": (0.1, 5.0),
           "trend_delta": (0.05, 0.45), "counter_delta": (0.05, 0.45),
           "trend_wing": (0.1, 5.0), "counter_wing": (0.1, 5.0), "default_sl_atr": (0.5, 5.0),
           "capital_usd": (10.0, 10_000_000.0)}
-LABELS = {"risk_usd": "Max loss per spread", "max_lots": "Max contracts", "min_iv_rv": "Min IV/RV",
+LABELS = {"btc_risk_usd": "Max loss per BTC spread", "eth_risk_usd": "Max loss per ETH spread",
+          "max_lots": "Max contracts", "min_iv_rv": "Min IV/RV",
           "trend_delta": "Trend sold delta", "counter_delta": "Counter sold delta",
           "trend_wing": "Trend width", "counter_wing": "Counter width", "default_sl_atr": "Default stop (x ATR)",
           "capital_usd": "Capital"}
@@ -113,6 +119,11 @@ def clean_settings(updates, base=None):
     if not (s["trend"] or s["counter"]):
         raise ValueError("Switch on at least one of the two spreads.")
     return s
+
+
+def risk_for(s, u):
+    """Coin u's fixed risk per spread (the most it can lose, fees included): btc_risk_usd / eth_risk_usd."""
+    return float(s[f"{u.lower()}_risk_usd"])
 
 
 # ---------------------------------------------------------------- option maths
@@ -290,12 +301,12 @@ def pick_entry(u, s, te, texp, closes, price):
 
 
 def spread_numbers(u, spot, width, sell_px, buy_px, s):
-    """Credit, fees and the most the spread can lose per coin, and the size for the risk setting."""
+    """Credit, fees and the most the spread can lose per coin, and the size for the coin's risk setting."""
     fees = bt.fee(spot, sell_px, u) + bt.fee(spot, buy_px, u)
     credit = sell_px - buy_px
     ml = width - credit + fees
     cv = bt.CONTRACT_VALUE[u]
-    lots = int(min(int(s["max_lots"]), math.floor(float(s["risk_usd"]) / (ml * cv)))) if ml > 0 else 0
+    lots = int(min(int(s["max_lots"]), math.floor(risk_for(s, u) / (ml * cv)))) if ml > 0 else 0
     return {"credit": credit, "fees": fees, "width": width, "max_loss": ml, "lots": max(lots, 0),
             "max_loss_usd": ml * cv * max(lots, 0), "max_profit_usd": (credit - fees) * cv * max(lots, 0),
             "fees_usd": fees * cv * max(lots, 0)}
@@ -577,7 +588,7 @@ def report(trades, skips, s, from_date, to_date):
         worst_day_usd=_r2(min(days_.values())) if days_ else None,
         worst_month_usd=min((m["pnl_usd"] for m in by_month), default=None),
         losing_months=sum(1 for m in by_month if m["pnl_usd"] < 0), months=len(by_month),
-        skipped=len(skips), capital_usd=capital, risk_usd=float(s["risk_usd"]),
+        skipped=len(skips), capital_usd=capital, risk_usd_by_coin={u: risk_for(s, u) for u in s["coins"]},
         default_stop_exits=sum(1 for t in trades if t.get("reason") == "DEFAULT_STOP"))
     eq, peak, curve = capital, capital, []
     for t in trades:

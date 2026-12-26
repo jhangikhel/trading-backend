@@ -4,7 +4,7 @@ Twin spreads - paper strategy (PAPER ONLY)
 Two same-day credit spreads per coin (BTC, ETH) at 10:00 UTC (15:30 IST), held to the 12:00 UTC (17:30 IST)
 expiry unless a stop closes them first: the Trend spread (sells the side the price is moving away from, sold delta 0.20, width 0.5 x the
 expected move) and the Counter spread (the other side, sold delta 0.30, width 1.5 x). Both are skipped when
-IV/RV is under 0.65. Fixed dollar risk per trade ($75 by default), at most max_lots contracts. The rules,
+IV/RV is under 0.65. Fixed dollar risk per trade, per coin (BTC $95, ETH $45 by default), at most max_lots contracts. The rules,
 and the backtest, are in twin_spreads_bt.py.
 
 Strikes are picked from the same prices the backtest reads: the perp's close and each option's mark of the
@@ -208,7 +208,7 @@ def plan(u, now=None):
     order = {r: i for i, r in enumerate(tb.RULES)}
     p["trades"].sort(key=lambda x: order[x["rule"]])
     p["capital"] = float(s["capital_usd"])
-    p["risk_usd"] = float(s["risk_usd"])
+    p["risk_usd"] = tb.risk_for(s, u)              # this coin's risk per spread
     if not rules:
         p["problems"].append("Both spreads are switched off.")
     return p
