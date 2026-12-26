@@ -2,7 +2,7 @@
 Twin spreads - paper strategy (PAPER ONLY)
 ==========================================
 Two same-day credit spreads per coin (BTC, ETH) at 10:00 UTC (15:30 IST), held to the 12:00 UTC (17:30 IST)
-expiry unless a stop closes them first: the Trend spread (sells the side the price is moving away from, sold delta 0.20, width 0.5 x the
+expiry unless a stop closes them first or the trend spread is rolled: the Trend spread (sells the side the price is moving away from, sold delta 0.20, width 0.5 x the
 expected move) and the Counter spread (the other side, sold delta 0.30, width 1.5 x). Both are skipped when
 IV/RV is under 0.65. Fixed dollar risk per trade, per coin (BTC $95, ETH $45 by default), at most max_lots contracts. The rules,
 and the backtest, are in twin_spreads_bt.py.
@@ -18,6 +18,18 @@ Stops: the trade controls (trade_controls.py, kind "ts") as Daily premium's: the
 of the option chain's stop and the sold strike +/- default_sl_atr x ATR(14) of 1-hour candles, as the backtest),
 stop / target / trailing stop on the coin price, close one side or one leg (close_legs: the trade stays open with
 the other leg), the loss e-mail and the AI levels. They close at the live bid/ask.
+
+Roll (roll_delta, trend spread only, as the backtest): the sold option's |delta| at each 5-minute close from 11:00
+to 11:25 UTC (16:30-16:55 IST), read two minutes after the close from the same prices the backtest reads (the
+option's mark and the coin's mark price of that candle). At the first close at or under roll_delta the trade is
+closed at the live bid/ask (note "Rolled: ...", status closed) and a new trend spread opened on the same side: its
+strikes picked from that close's marks (twin_spreads_bt.pick_roll: the trend delta and width rules, the sold strike
+closer to the price), filled at the live bid / ask, sized by the same risk. The new trade has its own row
+(details.roll_of = the old trade; the old one's details.roll.to = the new one), gets the default stop like any open
+trade and is never rolled again. One try: no new spread from that close's prices (no strike closer to the money, no
+credit, under one contract) = no roll and the trade is held. Quotes or prices not out yet are tried again on the
+next passes up to 11:30 UTC, when Delta's settlement average starts. The closes looked at and each delta are kept
+in details.roll. Not when the strategy is switched off or a leg was closed by hand.
 
 Paper only: no order is ever sent, nothing is written to the option positions, and the result is kept only
 in ts_trades, so it never nets with another strategy's legs. Its settled results are listed in the paper balance
@@ -48,6 +60,7 @@ RETRY_MIN = 20           # a missing price or quote is tried again this long, th
 SETTLE_DELAY_MIN = icp.SETTLE_DELAY_MIN
 SETTLE_WAIT_MIN = icp.SETTLE_WAIT_MIN
 SETTLE_EVERY_S = 60      # one settlement look per trade per minute
+ROLL_FILL_BY_MIN = 30    # no roll fills in the last 30 minutes (Delta's settlement average of the index)
 CHECK_SECONDS = 15
 LIVE = ("open",)
 DONE = ("expired", "closed")
@@ -215,15 +228,15 @@ def plan(u, now=None):
 
 
 # ---------------------------------------------------------------- entry
-def _insert(u, day, rule, status, p, row=None, note=None):
+def _insert(u, day, rule, status, p, row=None, note=None, entry_hour=ENTRY_HOUR, extra=None):
     row = row or {}
     chk = p.get("checks") or {}
     details = {k: chk.get(k) for k in ("average_24h", "up", "sigma_3d", "realized_move", "atm", "atm_call", "atm_put")}
-    details.update(prices_at=p.get("prices_at"), model=row.get("model"), width=row.get("width"))
+    details.update(prices_at=p.get("prices_at"), model=row.get("model"), width=row.get("width"), **(extra or {}))
     with db.begin() as conn:
         r = conn.execute(insert(ts_trades).values(
             underlying=u, trade_day=day, rule=rule, side=row.get("side"), mode="paper", status=status,
-            entry_hour=ENTRY_HOUR, expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
+            entry_hour=entry_hour, expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
             lots=row.get("lots") if status == "open" else None, spot=chk.get("spot"),
             expected_move=chk.get("expected_move"), iv_rv=chk.get("iv_rv"),
             legs=row.get("legs") or None, credit=row.get("credit"),
@@ -434,6 +447,193 @@ def close_legs(trade_id, names, why="Closed by hand"):
     return {"ok": bool(n), "message": f"{name}: closed {text} (paper); the other leg stays open"}
 
 
+# ---------------------------------------------------------------- roll
+def _details(t):
+    return dict(t.details) if isinstance(t.details, dict) else {}
+
+
+def _save_roll(tid, st, live_only=True):
+    """Keep the roll's state in the trade's details.roll (read again first: other writers keep their keys)."""
+    with db.begin() as conn:
+        r = conn.execute(select(ts_trades.c.details).where(ts_trades.c.id == tid)).first()
+        det = dict(r.details) if r and isinstance(r.details, dict) else {}
+        q = update(ts_trades).where(ts_trades.c.id == tid)
+        if live_only:
+            q = q.where(ts_trades.c.status.in_(LIVE))
+        conn.execute(q.values(details={**det, "roll": st}))
+
+
+def _hhmm(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%H:%M")
+
+
+def _roll_delta(t, typ, short, long_, tc, texp):
+    """(coin mark price, sold option's |delta|) at the close tc, from the same candles the backtest reads (the
+    coin's MARK price and both legs' marks of the candle closing at tc); None while one of them is missing."""
+    got = bt._candles("MARK:" + bt.PERP[t.underlying], tc - 2 * BAR, tc).get(tc - BAR)
+    ms, ml = _candle_mark(short["symbol"], tc), _candle_mark(long_["symbol"], tc)
+    if not got or got <= 0 or ms is None or ml is None:
+        return None
+    S = float(got)
+    return S, tb.sold_delta(typ, S, float(short["strike"]), (texp - tc) / tb.YEAR, ms)
+
+
+def _roll_open(t, s, typ, hit):
+    """Try the roll found at hit = {t: close, delta, spot}: ("rolled", new trade id, text), ("none", reason), or
+    NotReady for a quote or price that may still come."""
+    u = t.underlying
+    exp = _utc(t.expiry)
+    tc, S, dl = int(hit["t"]), float(hit["spot"]), float(hit["delta"])
+    iso = next((e["expiry"] for e in om.expiries(u)
+                if datetime.fromisoformat(e["expiry"].replace("Z", "+00:00")) == exp), None)
+    if iso is None:
+        return "none", "The expiry is no longer listed."
+    ch = om.chain(u, iso)
+    listed = {tp: {int(round(r["strike"])): r[side] for r in ch["rows"] if r.get(side)}
+              for tp, side in (("C", "call"), ("P", "put"))}
+
+    def price(tp, k):
+        q = listed[tp].get(k)
+        return _candle_mark(q["symbol"], tc) if q else None
+
+    old_short = next(l for l in t.legs if l["action"] == "sell")
+    pk, why = tb.pick_roll(u, t.rule, typ, float(old_short["strike"]), S, (int(exp.timestamp()) - tc) / tb.YEAR,
+                           price, s)
+    if pk is None:
+        if "at-the-money" in why:
+            raise NotReady("The options' 5-minute prices at the roll are not out yet.")
+        return "none", why
+    ks, kl = pk["short"]["strike"], pk["long"]["strike"]
+    qs, ql = listed[typ][ks], listed[typ][kl]
+    bid, ask = qs.get("bid"), ql.get("ask")
+    if not bid or not ask:
+        raise NotReady("No live bid/ask for one of the new strikes.")
+    width = abs(kl - ks)
+    n = tb.spread_numbers(u, S, width, bid, ask, s)
+    if n["credit"] <= 0:
+        return "none", "The new spread pays no credit at live prices."
+    if n["lots"] < 1:
+        return "none", "The risk per trade is too small for one contract."
+    ms, mlg = pk["short"]["mark"], pk["long"]["mark"]
+    model = tb.spread_numbers(u, S, width, ms - bt.half_spread(u, ms), mlg + bt.half_spread(u, mlg), s)
+    side = "call" if typ == "C" else "put"
+    why = (f"Rolled: the sold {side}'s delta was {dl:.3f} at the {_hhmm(tc)} UTC close (roll at "
+           f"{float(s['roll_delta']):g}); a new trend spread was sold closer to the price")
+    try:
+        close_trade(t.id, why)
+    except ValueError as e:
+        if "No seller" in str(e):
+            raise NotReady(str(e))
+        return "none", f"The trade could not be closed: {e}"
+    with db.begin() as conn:
+        t2 = conn.execute(select(ts_trades).where(ts_trades.c.id == t.id)).first()
+    if t2 is None or t2.status != "closed" or t2.note != why:
+        return "none", "The trade was closed by something else first."
+    row = {"side": side, "model": {"credit": model["credit"], "lots": model["lots"], "max_loss": model["max_loss"]},
+           **n,
+           "legs": [{"leg": f"long_{side}", "symbol": ql["symbol"], "strike": kl, "action": "buy", "price": ask,
+                     "mark": mlg, "live_mark": ql.get("mark"), "contracts": n["lots"]},
+                    {"leg": f"short_{side}", "symbol": qs["symbol"], "strike": ks, "action": "sell", "price": bid,
+                     "mark": ms, "live_mark": qs.get("mark"), "delta": pk["short"]["delta"], "iv": pk["short"]["iv"],
+                     "contracts": n["lots"]}]}
+    p = {"checks": {"spot": S, "expected_move": pk["expected_move"], "iv_rv": None, "atm": pk["atm"]},
+         "prices_at": datetime.fromtimestamp(tc, timezone.utc).isoformat(), "expiry": exp.isoformat(),
+         "capital": float(s["capital_usd"]), "risk_usd": tb.risk_for(s, u)}
+    day = t.trade_day if isinstance(t.trade_day, str) else str(t.trade_day)
+    nid = _insert(u, day, t.rule, "open", p, row, f"Rolled from #{t.id} (its sold {side}'s delta {dl:.3f})",
+                  entry_hour=datetime.fromtimestamp(tc, timezone.utc).hour,
+                  extra={"roll_of": t.id, "rolled_at_delta": round(dl, 4)})
+    text = (f"Twin spreads {u} {tb.RULE_NAMES.get(t.rule, t.rule)} #{t.id} rolled (paper) at delta {dl:.3f} "
+            f"({_hhmm(tc)} UTC close) into #{nid}: sold {side} {ks:g} @ {bid}, bought {kl:g} @ {ask}, "
+            f"{n['lots']} contracts, max loss {n['max_loss_usd']:.2f} USD")
+    return "rolled", nid, text
+
+
+def _roll(t, now):
+    """The trend spread's roll (roll_delta; see the module notes): the sold option's delta at each 5-minute close
+    from 11:00 to 11:25 UTC, two minutes after it; at the first one at or under roll_delta, one try at a new
+    spread (_roll_open). Its state is kept in details.roll {checked, deltas, missed, hit, status, reason, to}."""
+    s = get_settings()
+    lim = float(s.get("roll_delta") or 0)
+    if lim <= 0 or t.rule not in tb.ROLL_RULES or t.expiry is None:
+        return
+    det = _details(t)
+    st = dict(det.get("roll") or {})
+    if det.get("roll_of") or st.get("status") in ("rolled", "none"):
+        return
+    exp = _utc(t.expiry)
+    texp = int(exp.timestamp())
+    times = list(tb.roll_times(int(exp.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())))
+    nowt = now.timestamp()
+    if nowt < times[0] + ENTRY_DELAY_S:
+        return
+    fill_by = texp - ROLL_FILL_BY_MIN * 60
+    u = t.underlying
+
+    def finish(status, reason, **kw):
+        st.update(status=status, reason=reason, **kw)
+        st.pop("hit", None) if status == "none" else None
+        _save_roll(t.id, st, live_only=status != "rolled")
+        if status == "none" and st.get("deltas"):
+            rm.log_decision(u, "TWIN_SPREADS_ROLL", f"Twin spreads {u} {tb.RULE_NAMES.get(t.rule, t.rule)} #{t.id}: "
+                            f"no roll - {reason}", {"trade_id": t.id, "roll": st}, strategy=STRATEGY)
+
+    legs = t.legs or []
+    short = next((l for l in legs if l["action"] == "sell"), None)
+    long_ = next((l for l in legs if l["action"] == "buy"), None)
+    if short is None or long_ is None or len(open_legs(t)) != len(legs):
+        return finish("none", "A leg was closed before the roll.")
+    typ = "C" if short["leg"].endswith("call") else "P"
+    hit = st.get("hit")
+    if hit is None:
+        checked, before = int(st.get("checked") or 0), dict(st)
+        for tc in times:
+            if tc <= checked:
+                continue
+            if nowt < tc + ENTRY_DELAY_S:
+                break
+            got = _roll_delta(t, typ, short, long_, tc, texp)
+            if got is None or got[1] is None:
+                if nowt < min(tc + BAR + ENTRY_DELAY_S, fill_by):
+                    if st != before:
+                        _save_roll(t.id, st)
+                    raise NotReady(f"The {_hhmm(tc)} UTC prices for the roll check are not out yet.")
+                st["missed"] = st.get("missed", []) + [_hhmm(tc)]     # as the backtest: that close is not looked at
+            else:
+                S, dl = got
+                st["deltas"] = {**st.get("deltas", {}), _hhmm(tc): round(dl, 4)}
+                if dl <= lim:
+                    hit = {"t": tc, "delta": dl, "spot": S}
+            checked = st["checked"] = tc
+            if hit:
+                st["hit"] = hit
+                break
+        if hit is None:
+            if checked >= times[-1]:
+                return finish("none", f"The sold option's delta stayed above {lim:g} from {_hhmm(times[0])} to "
+                                      f"{_hhmm(times[-1])} UTC.")
+            if st != before:
+                _save_roll(t.id, st)
+            return
+        _save_roll(t.id, st)
+    if nowt >= fill_by:
+        return finish("none", f"No fill before {_hhmm(fill_by)} UTC (Delta's settlement average starts).")
+    try:
+        got = _roll_open(t, s, typ, hit)
+    except NotReady as e:
+        st["retry"] = str(e)
+        _save_roll(t.id, st)
+        raise
+    if got[0] == "none":
+        return finish("none", got[1])
+    _, nid, text = got
+    st.pop("retry", None)
+    finish("rolled", None, to=nid, at=datetime.fromtimestamp(int(hit["t"]), timezone.utc).isoformat(),
+           delta=round(float(hit["delta"]), 4))
+    rm.log_decision(u, "TWIN_SPREADS_ROLL", text, {"trade_id": t.id, "new_trade_id": nid, "roll": st},
+                    strategy=STRATEGY)
+
+
 # ---------------------------------------------------------------- loop / view
 def run_pass(now=None):
     now = now or datetime.now(timezone.utc)
@@ -441,6 +641,7 @@ def run_pass(now=None):
         rows = conn.execute(select(ts_trades).where(ts_trades.c.status.in_(LIVE))).all()
     on = get_settings()["enabled"]
     jobs = [(_manage, t, t.underlying) for t in rows]          # also when switched off: an open trade must still settle
+    jobs += [(_roll, t, t.underlying) for t in rows] if on else []   # after the settlement look; the trend spread only
     jobs += [(_enter, u, u) for u in tb.COINS] if on else []
     for fn, x, u in jobs:                                      # one coin's error must not stop the other
         try:
@@ -488,11 +689,13 @@ def info():
         "settings": s, "defaults": tb.DEFAULTS, "limits": tb.LIMITS, "mode": "paper", "coins": list(tb.COINS),
         "rules": [{"rule": r, "name": tb.RULE_NAMES[r]} for r in tb.RULES],
         "entry_hour_utc": ENTRY_HOUR, "expiry_hour_utc": EXPIRY_HOUR, "next_entry": next_entry().isoformat(),
+        "roll_window_utc": [f"{tb.ROLL_FIRST // 3600:02d}:{tb.ROLL_FIRST % 3600 // 60:02d}",
+                            f"{tb.ROLL_LAST // 3600:02d}:{tb.ROLL_LAST % 3600 // 60:02d}"],
         "running": running(),
         "open_trades": [{"id": r.id, "underlying": r.underlying, "rule": r.rule, "side": r.side, "lots": r.lots,
                          "spot": r.spot, "credit": r.credit, "legs": r.legs, "expiry": db.iso(r.expiry),
                          "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd,
-                         "opened_at": db.iso(r.opened_at)}
+                         "opened_at": db.iso(r.opened_at), "roll_of": _details(r).get("roll_of")}
                         for r in sorted(rows, key=lambda x: x.id) if r.status in LIVE],
         "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
                   "win_rate": round(100 * wins / len(pnls), 1) if pnls else None,

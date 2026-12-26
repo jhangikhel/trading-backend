@@ -51,6 +51,7 @@ class SettingsIn(BaseModel):
     counter_delta: Optional[float] = None
     counter_wing: Optional[float] = None
     default_sl_atr: Optional[float] = None  # null or 0 = no default stop-loss
+    roll_delta: Optional[float] = None      # null or 0 = no roll of the trend spread
     capital_usd: Optional[float] = None
 
 
@@ -72,6 +73,7 @@ class BacktestRulesIn(BaseModel):
     counter_delta: Optional[float] = Field(None, ge=0.05, le=0.45)
     counter_wing: Optional[float] = Field(None, ge=0.1, le=5)
     default_sl_atr: Optional[float] = Field(None, ge=0, le=5)  # null or 0 = no default stop-loss
+    roll_delta: Optional[float] = Field(None, ge=0, le=0.2)    # null or 0 = no roll of the trend spread
     capital_usd: Optional[float] = Field(None, ge=10, le=10_000_000)
 
 
@@ -163,7 +165,11 @@ def _row(r):
     legs = d.get("legs") or []
     short = next((l for l in legs if l.get("action") == "sell"), None)
     long_ = next((l for l in legs if l.get("action") == "buy"), None)
-    d["rule_name"] = tb.RULE_NAMES.get(d.get("rule"), d.get("rule"))
+    det = d.get("details") if isinstance(d.get("details"), dict) else {}
+    # "in": the new spread of a roll (details.roll_of = the old trade); "out": closed to roll (details.roll.to)
+    d["roll"] = "in" if det.get("roll_of") else "out" if (det.get("roll") or {}).get("status") == "rolled" else None
+    d["roll_of"], d["rolled_to"] = det.get("roll_of"), (det.get("roll") or {}).get("to")
+    d["rule_name"] = tb.RULE_NAMES.get(d.get("rule"), d.get("rule")) + (" (rolled)" if d["roll"] == "in" else "")
     d["short_leg"], d["long_leg"] = _leg_text(short), _leg_text(long_)
     d["short_delta"] = short.get("delta") if short else None
     d["width"] = abs(short["strike"] - long_["strike"]) if short and long_ else None
@@ -222,16 +228,22 @@ def trades_breakdown(coins: Optional[str] = Query(None), statuses: Optional[str]
     out = live_breakdown.breakdown(T, conds, _csv(statuses), CLOSED)
     chosen = [s for s in _csv(statuses) if s in CLOSED] or list(CLOSED)
     with db.begin() as conn:
-        rows = conn.execute(select(T.c.rule, T.c.pnl_usd).where(
+        rows = conn.execute(select(T.c.rule, T.c.pnl_usd, T.c.details).where(
             and_(*conds, T.c.status.in_(chosen), T.c.pnl_usd.isnot(None)))).all()
+
+    def group(x):                    # the new spreads of rolls apart, as the backtest's by_rule
+        det = x.details if isinstance(x.details, dict) else {}
+        return "roll" if det.get("roll_of") else x.rule
+
+    names = {**tb.RULE_NAMES, "roll": "Rolled trend spread"}
     out["by_rule"] = []
-    for r in tb.RULES:
-        pn = [x.pnl_usd for x in rows if x.rule == r]
+    for r in (*tb.RULES, "roll"):
+        pn = [x.pnl_usd for x in rows if group(x) == r]
         if not pn:
             continue
         w = sum(1 for x in pn if x > 0)
         gain, loss = sum(x for x in pn if x > 0), -sum(x for x in pn if x < 0)
-        out["by_rule"].append({"id": r, "rule": r, "name": tb.RULE_NAMES[r], "trades": len(pn), "wins": w,
+        out["by_rule"].append({"id": r, "rule": r, "name": names[r], "trades": len(pn), "wins": w,
                                "losses": len(pn) - w, "win_rate": round(100 * w / len(pn), 1),
                                "pnl": round(sum(pn), 2), "profit_factor": round(gain / loss, 2) if loss else None})
     return out
