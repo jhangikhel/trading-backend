@@ -7,10 +7,9 @@ GET  /combo/backtest/{id}  progress (per strategy too), then the report
 
 Each strategy's part takes the same rules as its own backtest endpoint and builds its settings the
 same way (saved settings + the rules sent + the live contracts cap), plus share_pct: the % of the
-pot it sizes its trades from - Daily premium from the balance at the start of each day, a condor
-from the starting pot, as their own backtests do (100 = that strategy's own backtest from the same
-starting amount). Twin spreads sizes every spread from its fixed risk per spread, as its own backtest
-does: its share_pct only labels its part.
+pot it sizes its trades from, all of them a % of the balance at the start of each day, as their own
+backtests do (100 = that strategy's own backtest from the same starting amount); a condor with a
+fixed amount set (account_usd): of the starting pot.
 
 Iron condor (ic) and Iron butterfly (fly) are both run on the BTC/ETH Iron condor section, each with
 its structure fixed (combo_bt.CONDOR_STRUCTURE) whatever the body says.
@@ -51,7 +50,7 @@ class DpPartIn(dpapi.BacktestRulesIn):
 
 
 class TsPartIn(tsapi.BacktestRulesIn):
-    """Twin spreads rules (as its own backtest takes them); share_pct only labels its part (fixed $ per spread)."""
+    """Twin spreads rules (as its own backtest takes them); sized as a % of its part of the pot."""
     share_pct: float = Field(100.0, gt=0, le=100)
 
 

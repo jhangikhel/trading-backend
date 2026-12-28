@@ -21,8 +21,8 @@ Each pass (at most every CHECK_SECONDS):
      expiring at 12:00 UTC the same day (an evening entry hour, 13-17 UTC, comes
      after that expiry and takes the next day's option). Lots: max loss <= risk_pct of the strategy capital
      (capital_usd + this strategy's own P&L of the days before today, as the backtest compounds; not set:
-     capital_pct of the account equity), capped by max_lots and the risk
-     config's max_option_contracts. Skipped when options are cheap: the straddle's expected
+     capital_pct of the account equity), capped by max_lots (its own setting;
+     the shared max_option_contracts is for manual trades only). Skipped when options are cheap: the straddle's expected
      move below min_iv_rv x the move the last 3 days' price swings imply, and when they are
      expensive: above max_iv_rv x that move. No entries on skip_weekdays (UTC; default Sunday).
      Calm market (the straddle's annual IV <= low_iv): low_iv_size x the lots; at 0 no orders - the trade
@@ -77,6 +77,8 @@ LIMITS = {"entry_hour_utc": (0, 17), "k": (0.25, 3.0), "short_premium": (0.03, 0
           "risk_pct": (0.5, 50.0), "trend_hours": (2, 66), "capital_pct": (1.0, 100.0), "max_lots": (1, 10000),
           "max_trades_per_day": (1, 20), "pause_below_avg_days": (2, 30), "low_iv_size": (0.0, 1.0),
           "default_sl_atr": (0.5, 5.0)}
+SIZE_RULES = 2   # 2: sized as a % of the capital only (risk_pct 2, no $ cap); older saved sizes take the new defaults once
+SIZE_KEYS = ("risk_pct", "max_risk_usd")
 PAUSE_LOOKBACK_DAYS = bt.PAUSE_LOOKBACK_DAYS   # days of simulated trades behind the losing-streak pause (40)
 
 _lock = threading.Lock()
@@ -90,13 +92,15 @@ def get_settings():
     s = dict(SETTING_DEFAULTS)
     if row and isinstance(row.settings, dict):
         saved = dp_stop.upgrade_saved(row.settings, 2.0, dp_stop.ATR_X)
-        s.update({k: v for k, v in saved.items() if k in SETTING_DEFAULTS})
+        old_size = int(row.settings.get("size_rules") or 1) < SIZE_RULES
+        s.update({k: v for k, v in saved.items() if k in SETTING_DEFAULTS and not (old_size and k in SIZE_KEYS)})
     return s
 
 
 def _stored(s):
-    """The settings as saved, marked with the default stop's rules version (dp_stop.upgrade_saved)."""
-    return {**s, "stop_rules": dp_stop.RULES_VERSION}
+    """The settings as saved, marked with the default stop's rules version (dp_stop.upgrade_saved) and the
+    size rules' (SIZE_RULES)."""
+    return {**s, "stop_rules": dp_stop.RULES_VERSION, "size_rules": SIZE_RULES}
 
 
 def save_settings(updates, phrase=None):
@@ -196,9 +200,12 @@ def reset_to_defaults():
 
 # ---------------------------------------------------------------- equity
 def account_equity(mode):
+    """(balance, source) every option strategy's capital_pct is taken of. Paper: the paper balance with all the
+    strategies' settled results, as live, where every strategy trades from the one real balance."""
     cfg = rm.get_config()
     if mode == "paper":
-        return float(cfg["paper_starting_equity"]) + rm.total_paper_pnl(), "paper"
+        own = sum(x["pnl"] for x in rm.paper_strategy_results())
+        return float(cfg["paper_starting_equity"]) + rm.total_paper_pnl() + own, "paper"
     creds = cs.load_credentials()
     if not creds:
         return None, "no API key"
@@ -421,7 +428,7 @@ def plan(u, s=None, mode=None, hour=None, double=False):
     sz = size_per_lot if size_per_lot and size_per_lot > 0 else per_lot
     lots_1x = int(capital * float(s["risk_pct"]) / 100 // sz) if sz > 0 else 0
     lots = lots_1x * (ld.FACTOR if double else 1)    # 2x after 3 losses: 2x before the caps
-    cap = min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
+    cap = int(s["max_lots"])
     if s.get("max_risk_usd") and sz > 0:   # $ cap: the trade's max loss never above max_risk_usd
         cap = min(cap, int(float(s["max_risk_usd"]) // sz))
     out.update(capital=capital, max_loss_per_lot=per_lot, size_loss_per_lot=sz, lots_by_risk=lots, lots_cap=cap)

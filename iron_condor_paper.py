@@ -26,8 +26,8 @@ One trade per coin (BTC, ETH) a day, on Delta's daily option:
     its index over the last 30 minutes; the backtest uses the same values). Delta
     charges its fee on the options that expire in the money (both use bt.fee).
   * Size: max loss at entry (widest wing - credit + fees) = risk_pct of the
-    strategy capital (capital_pct of account_usd, $1,000 by default - what the backtest sizes
-    from; account_usd empty = of the paper account's balance now), never more than max_loss_usd.
+    strategy capital (capital_pct of the account's balance now, so the size grows and shrinks
+    with it; account_usd set = of that fixed amount), never more than max_loss_usd when set.
 
   * Rules taken over from Daily Premium:
     - option-price filter: skip when the straddle's expected move is below
@@ -81,7 +81,9 @@ to pick it). Older settings keep everything but k (and risk_pct). Version 5 only
 switched 2x after 3 losses on (double_after_losses, loss_double.py), version 6 only
 switched it off again: in the 12 months to 2026-12-28 it added next to nothing (15 trades
 of 184; from $200, without the contracts cap, +$360 / 37% max drawdown with it, +$349 / 31%
-without). Older settings keep the rest. Version 1 was
+without). Older settings keep the rest. Version 7 sizes by % only: risk 3% of the capital
+(was 7.5%), no $400 cap, and the capital follows the account's balance (was a fixed $1,000;
+a saved amount other than that is kept). Version 1 was
 "study version B" of research/dp_condor_fly.py (iron condor, k 0.8, w 1.0, close
 the tested side at 0.25 x EM, take profit 70%), which lost money in 2025.
 
@@ -96,8 +98,8 @@ leg is a real order on Delta (source = the section's key), bought legs first, a 
 does not fill undoes the others; exits are real orders (sold legs first); Delta settles the
 expiry itself and the trade is booked from its positions (P&L and fees as filled). Live
 sizing: the capital comes from account_usd capped by the live balance (the live balance
-when empty), and the Risk management 'max option contracts' caps the contracts - Gold's only by its own
-max_lots (one contract is 0.001 oz; options_trading.contracts_cap), as in paper.
+when empty), and the contracts are capped by the section's own max_lots (options_trading.contracts_cap),
+as in paper.
 Each trade keeps the mode it opened in until it is done.
 """
 import json
@@ -132,15 +134,15 @@ SETTLE_WAIT_MIN = 30     # Delta's settlement still not published this long afte
 INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD", "XAUT": ".DEXAUTUSD"}   # Delta's settlement index of each coin's options
 LAST_HOUR = 3600         # no adjustment this close to expiry
 CHECK_SECONDS = 15
-RULES_VERSION = 6        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
+RULES_VERSION = 7        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
 RULE_CHANGES = {3: ("risk_pct",), 4: ("k",), 5: ("double_after_losses",),
-                6: ("double_after_losses",)}   # a version that changed only these defaults: older settings keep the rest
+                6: ("double_after_losses",), 7: ("risk_pct", "max_loss_usd")}   # a version that changed only these defaults: older settings keep the rest
 DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entry_hour_utc": 16,
             "k": 0.25, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
             "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
             "min_quiet_range": None, "quiet_hours": 12,
             "iv_rank_below": 0.2, "iv_rv24_above": 1.4, "iv_size": 0.5,
-            "risk_pct": 7.5, "max_loss_usd": 400.0, "capital_pct": 20.0, "account_usd": 1000.0, "max_lots": 1000,
+            "risk_pct": 3.0, "max_loss_usd": None, "capital_pct": 20.0, "account_usd": None, "max_lots": 1000,
             "double_after_losses": False,   # 2x after 3 losses (loss_double.py): off by default (rules version 6)
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "account_usd", "max_lots")
@@ -459,9 +461,8 @@ def settle_legs(t, now):
 
 
 def strategy_capital(s, live=False):
-    """What a trade's size comes from: capital_pct of account_usd (a fixed amount, $1,000 by default, as the
-    backtest sizes from its start capital and not from results), or of the paper account's balance now when
-    account_usd is empty. Shared with the backtest page (iron_condor_api). live: of the live account's available
+    """What a trade's size comes from: capital_pct of the paper account's balance now, or of account_usd (a
+    fixed amount) when it is set. Shared with the backtest page (iron_condor_api). live: of the live account's available
     balance instead, and account_usd never more than that balance; None when the balance can't be read."""
     base = float(s.get("account_usd") or 0)
     if live:
@@ -473,10 +474,6 @@ def strategy_capital(s, live=False):
         import daily_premium as dp
         base = dp.account_equity("paper")[0] or 0
     return base * float(s["capital_pct"]) / 100
-
-
-def _lots_cap(s):
-    return min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
 
 
 _data_lock = threading.Lock()      # the pause and the IV history read the same cached days: one at a time
@@ -521,7 +518,7 @@ class CondorSection:
     tables and running state. The rules are the functions above, shared by every section."""
 
     def __init__(self, key, title, coins, expiry_hour, entry_hours, defaults, limits, keep_on_upgrade,
-                 settings_table, trades_table, own_lots_cap=False, rule_changes=None):
+                 settings_table, trades_table, rule_changes=None, balance_version=None):
         self.key = key                          # strategy name in the decision log, app-log source
         self.act = key.upper()                  # decision actions: <KEY>_OPEN, _SKIP, _DONE, ...
         self.title = title                      # "Iron condor" - in messages
@@ -536,7 +533,7 @@ class CondorSection:
         self.keep_on_upgrade = tuple(keep_on_upgrade)
         self.rule_changes = dict(rule_changes or {})   # {rules version: the only defaults it changed}
         self.settings_t, self.trades_t = settings_table, trades_table
-        self.own_lots_cap = bool(own_lots_cap)  # True: only max_lots caps the contracts (see lots_cap)
+        self.balance_version = balance_version  # rules version from which the capital follows the balance (_load)
         self._checked = {}            # {trade id: 5-minute candle of the last check}
         self._lock = threading.Lock()
         self._last = {"at": 0.0, "error": None, "checked_at": None}
@@ -544,11 +541,9 @@ class CondorSection:
         self._ivh = {"key": None, "hist": None, "running": False, "error": None, "error_at": 0.0}
 
     def lots_cap(self, s):
-        """Max contracts per leg, paper, live and in the backtest: max_lots and the Risk management
-        max_option_contracts - or only max_lots when the section has its own cap (Gold: one contract
-        is 0.001 oz, so a cap sized for BTC/ETH contracts would cut every trade to ~$0.40 of risk). Its
-        real orders are held to the same max_lots (options_trading.contracts_cap)."""
-        return int(s["max_lots"]) if self.own_lots_cap else _lots_cap(s)
+        """Max contracts per leg, paper, live and in the backtest: the section's own max_lots (its real orders
+        are held to the same: options_trading.contracts_cap)."""
+        return int(s["max_lots"])
 
     def _log(self, symbol, what, msg, details=None):
         rm.log_decision(symbol, f"{self.act}_{what}", msg, details, strategy=self.key)
@@ -567,6 +562,8 @@ class CondorSection:
                 d = {k: x for k, x in d.items() if k != "rules_version" and not any(k in c for c in changes)}
             else:               # older rules: the new tested defaults apply
                 d = {k: d[k] for k in self.keep_on_upgrade if k in d}
+            if self.balance_version and old < self.balance_version and d.get("account_usd") == 1000.0:
+                d.pop("account_usd")    # the old default amount: follow the account's balance now
         return {**{k: d.get(k, v) for k, v in self.defaults.items()}, "mode": mode}, row is not None
 
     def get_settings(self):
@@ -1286,5 +1283,6 @@ class CondorSection:
 
 # The BTC/ETH Iron Condor section.
 SECTION = CondorSection("iron_condor", "Iron condor", COINS, EXPIRY_HOUR, ENTRY_HOURS, DEFAULTS, LIMITS,
-                        KEEP_ON_UPGRADE, ic_settings, ic_trades, rule_changes=RULE_CHANGES)
+                        KEEP_ON_UPGRADE, ic_settings, ic_trades, rule_changes=RULE_CHANGES,
+                        balance_version=7)
 monitor_pass = SECTION.monitor_pass        # api.py adds it to the price-monitor loop

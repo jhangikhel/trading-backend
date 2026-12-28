@@ -42,8 +42,9 @@ class SettingsIn(BaseModel):
     coins: Optional[List[str]] = None
     trend: Optional[bool] = None
     counter: Optional[bool] = None
-    btc_risk_usd: Optional[float] = None    # max loss per BTC spread
-    eth_risk_usd: Optional[float] = None    # max loss per ETH spread
+    btc_risk_pct: Optional[float] = None    # max loss per BTC spread, % of the strategy capital
+    eth_risk_pct: Optional[float] = None    # max loss per ETH spread, % of the strategy capital
+    capital_pct: Optional[float] = None     # strategy capital: % of the account's balance
     max_lots: Optional[int] = None
     min_iv_rv: Optional[float] = None      # null = no IV/RV check
     trend_delta: Optional[float] = None
@@ -66,8 +67,8 @@ class BacktestRulesIn(BaseModel):
     coins: Optional[List[str]] = None
     trend: Optional[bool] = None
     counter: Optional[bool] = None
-    btc_risk_usd: Optional[float] = Field(None, ge=5, le=100000)
-    eth_risk_usd: Optional[float] = Field(None, ge=5, le=100000)
+    btc_risk_pct: Optional[float] = Field(None, ge=0.1, le=50)
+    eth_risk_pct: Optional[float] = Field(None, ge=0.1, le=50)
     max_lots: Optional[int] = Field(None, ge=1, le=5000)
     min_iv_rv: Optional[float] = Field(None, ge=0, le=5)     # null or 0 = no IV/RV check
     trend_delta: Optional[float] = Field(None, ge=0.05, le=0.45)

@@ -13,7 +13,7 @@ paper; in live mode every leg is also a real order on Delta Exchange (options_tr
     closed again (20% past the touch) and the trade is "failed" - "COULD NOT UNDO" in its note when that
     failed too (close those on the Options page). Before any order: no leg may be an option that already has
     an open live position (any source: options_trading keeps one position per option and mode, so two
-    trades on one option would net) and no leg may exceed the Risk management 'max option contracts';
+    trades on one option would net) and no leg may exceed the strategy's own Max contracts (max_lots);
     otherwise nothing is sent and the trade is "skipped".
   * Closing (close_legs): sold legs first; a bought leg is not sold while a sold leg it covers could not be
     bought back. Each leg is closed with up to three immediate-or-cancel orders (10%, 20%, 35% past the

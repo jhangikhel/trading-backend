@@ -417,8 +417,7 @@ def backtest_settings(body, s=None):
     over = body.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "start_capital"})
     settings = {k: s[k] for k in bt.DEFAULTS if k in s}
     settings.update({k: v for k, v in over.items() if v is not None or k in ("max_credit_ratio", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "skip_weekdays", "low_iv", "default_sl_atr")})
-    # same size limit as real entries: max contracts of the strategy and of the risk settings
-    settings["lots_cap"] = min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
+    settings["lots_cap"] = int(s["max_lots"])      # same size limit as real entries: the strategy's max contracts
     return settings
 
 

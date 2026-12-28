@@ -11,16 +11,16 @@ in R, so no capital is needed yet). Then one pot holds all of them:
     share - daily_premium_bt.size_day) exactly as its own backtest started with that share does:
       - Daily premium from its part at the start of the day (it compounds on its own results, as its own
         backtest and paper trade do);
-      - the condors from share_pct % of the starting pot (their own backtest and paper trade size from the
-        strategy capital and not from their own results: iron_condor_bt.sizing_settings); a condor trade too
+      - the condors the same way, or from share_pct % of the starting pot when a fixed amount is set for them
+        (account_usd: iron_condor_bt.sizing_settings); a condor trade too
         small for one contract is skipped, as there;
   * the day's P&L of all of them is added up in the one pot. One strategy's wins and losses do not change
     another's trade sizes, so each strategy's trades here (the Strategy filter) are its own backtest's trades
     with share_pct % of the starting pot as its starting amount.
 
-Twin spreads (ts) sizes every spread from its fixed risk per spread of the coin (btc_risk_usd / eth_risk_usd,
-default $95 / $45, its own contracts cap), as its own backtest and paper trade do: its share of the pot changes nothing in its trades, and its trades
-here are its own backtest's trades (twin_spreads_bt.select_trades). A day's spreads are all sized before the day's
+Twin spreads (ts) sizes every spread as a % of its part of the pot (btc_risk_pct / eth_risk_pct, its own contracts
+cap), compounding on its own results: its trades here are its own backtest's trades from share_pct % of the
+starting pot (twin_spreads_bt.select_trades). A day's spreads are all sized before the day's
 results are known, so one strategy's results never change another's trades.
 
 Iron condor and Iron butterfly are both the BTC/ETH Iron condor section's engine (iron_condor_bt),
@@ -54,15 +54,15 @@ CONDOR_STRUCTURE = {"ic": "ic", "fly": "fly"}   # parts on the Iron condor secti
 GOLD_FROM = "2026-07-24"      # Delta's Gold options began 24 Jul 2026
 
 
-def _select(key, from_date, to_date, settings, progress, asof=None):
+def _select(key, from_date, to_date, settings, progress, asof=None, capital=None):
     """(trades, skips, settings to show, settings to size with, coins, last day) of one strategy. asof: up to
-    now (daily_premium_bt.asof_for)."""
+    now (daily_premium_bt.asof_for). capital: the strategy's part of the starting pot (Twin spreads is sized here)."""
     if key == "dp":
         trades, skips, s, unders, to_day = bt.select_trades(from_date, to_date, settings, progress, asof=asof)
         return trades, skips, s, s, unders, to_day
-    if key == "ts":           # already sized (fixed risk per spread); only settled days
+    if key == "ts":           # already sized (% of its part, compounding); only settled days
         with tsbt.RUN_LOCK:
-            trades, skips, s, to_day = tsbt.select_trades(from_date, to_date, settings, progress)
+            trades, skips, s, to_day = tsbt.select_trades(from_date, to_date, settings, progress, capital=capital)
         return trades, skips, s, s, list(s["coins"]), to_day
     sec = gcp.SECTION if key == "gc" else icp.SECTION
     trades, skips, s, coins, to_day = icbt.select_trades(from_date, to_date, settings, progress, section=sec,
@@ -71,8 +71,8 @@ def _select(key, from_date, to_date, settings, progress, asof=None):
 
 
 def _sized_from(key, part, t, base):
-    """What a trade was sized from: Twin spreads its coin's fixed risk per spread, the others their part of the pot."""
-    return tsbt.risk_for(part["sizing"], t["underlying"]) if key == "ts" else base
+    """What a trade was sized from: the strategy's part of the pot."""
+    return t["sized_from"] if key == "ts" else base
 
 
 def strategy_from(key, from_date):
@@ -97,11 +97,13 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
             notes.append(f"{TITLES[k]}: no option history in this period (it starts on {GOLD_FROM}).")
             continue
         cb = (lambda done, total, k=k: progress(k, done, total)) if progress else None
-        trades, skips, shown, sizing, coins, to_day = _select(k, f, to_date, parts[k].get("settings") or {}, cb, asof)
+        share = float(parts[k].get("share_pct") or 100) / 100
+        trades, skips, shown, sizing, coins, to_day = _select(k, f, to_date, parts[k].get("settings") or {}, cb, asof,
+                                                              float(start_capital) * share)
         if k != "ts":
             trades = bt.drop_calm(trades, sizing, skips)
         sel[k] = {"trades": trades, "skips": skips, "shown": shown, "sizing": sizing, "coins": coins,
-                  "from": f, "to": to_day, "share": float(parts[k].get("share_pct") or 100) / 100}
+                  "from": f, "to": to_day, "share": share}
         if f != from_date:
             notes.append(f"{TITLES[k]}: tested from {f} (its options began then).")
     last = max((p["to"] for p in sel.values()), default=to_date)
@@ -127,7 +129,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
             p = sel[k]
             day_eq = max(float(start_capital) * p["share"] + cum[k], 0.0)   # its part of the pot now: its own results
             base = float(start_capital) * p["share"] if p["sizing"].get("size_from_start") else day_eq
-            if k == "ts":         # sized by its own backtest: the fixed risk per spread of each coin
+            if k == "ts":         # sized by its own backtest from its part (sized_from)
                 base = None
                 sized = [(t, bt.CONTRACT_VALUE[t["underlying"]], t["lots"],
                           t["max_loss"] * bt.CONTRACT_VALUE[t["underlying"]]) for t in by_day[day][k]]

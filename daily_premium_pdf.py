@@ -135,14 +135,6 @@ def _example_table(r, P):
     return _style_table(t)
 
 
-def _is_default(st):
-    import daily_premium_bt as bt
-    d = bt.DEFAULTS
-    keys = ("k", "w", "tp", "strike_rule", "short_premium", "risk_pct", "trend_hours", "em_source", "max_trades_per_day", "max_risk_usd", "min_iv_rv", "max_iv_rv", "pause_below_avg_days", "skip_weekdays", "low_iv", "low_iv_size", "default_sl_atr")
-    return (sorted(st.get("entry_hours_utc") or []) == sorted(d["entry_hours_utc"])
-            and all(str(st.get(k)) == str(d[k]) for k in keys) and sorted(st["underlyings"]) == ["BTC", "ETH"])
-
-
 def build_pdf(report, path=None):
     os.makedirs(OUT_DIR, exist_ok=True)
     s, st, trades, months = report["summary"], report["settings"], report["trades"], report["months"]
@@ -284,7 +276,7 @@ def build_pdf(report, path=None):
         f"in the backtest, every 15 seconds live); otherwise the options settle at expiry. No stop-loss.",
         f"Size: lots so that one trade's maximum loss = <b>{st['risk_pct']}%</b> of the strategy capital (per coin), "
         f"compounding. Strategy capital = <b>{st.get('capital_pct', 50)}%</b> of the account. Lots are not capped in "
-        f"the backtest; live trades are capped by Max lots and the risk config's max option contracts.",
+        f"the backtest; live trades are capped by the strategy's own Max lots.",
     ]
     for i, r in enumerate(rules, 1):
         story.append(Paragraph(f"{i}. {r}", P))
@@ -342,12 +334,10 @@ def build_pdf(report, path=None):
         "<b>Tuned on this year</b>: the entry times, strike distances and risk size were chosen on Dec 2025 - Dec 2026 "
         "data (checked on Dec-Jul and Aug-Dec separately), so live results will very likely be lower than this report.",
         "<b>Tail risk</b>: most trades win small; one loss costs several wins. "
-        + ("With these (default) settings, shuffling the order of the trading days 2,000 times gave a median max "
-           "drawdown of about 16% and about a 1% chance of exceeding 30%." if _is_default(st) else
-           "The drawdown above is the one this exact sequence of days produced; another order of the same days "
-           "can produce a deeper one."),
+          "The drawdown above is the one this exact sequence of days produced; another order of the same days "
+          "can produce a deeper one.",
         "<b>Live differences</b>: fills can be worse than the modelled spread on fast days; lots are capped live "
-        "(max option contracts), which lowers both profit and risk versus this report.",
+        "(the strategy's Max lots), which lowers both profit and risk versus this report.",
         "Past results do not guarantee future returns. This report is a simulation, not trading advice.",
     ]
     for n in notes:

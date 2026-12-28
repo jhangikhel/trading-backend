@@ -19,8 +19,8 @@ Fills
          filled is recorded, at the exchange's average fill price and fee.
 
 Safety
-  - max_option_contracts (risk config) caps any one position's open contracts -
-    Gold condor's own positions: its Max contracts setting instead (contracts_cap).
+  - max_option_contracts (risk config) caps any one manual or Ask AI position's open
+    contracts; a strategy's own positions: its Max contracts setting instead (contracts_cap).
   - The daily loss circuit breaker blocks new/added exposure (reducing is
     always allowed). Realized option P&L (after fees) counts toward it.
   - Live orders need confirm=true; opening or adding to a SHORT (selling an
@@ -136,14 +136,37 @@ def _check_owner(pos, effect, source):
                            f"it can only be reduced or closed here, not added to.")
 
 
-def contracts_cap(source=None):
-    """(max open contracts of one option position, where that is set): Risk management's max_option_contracts,
-    or for Gold condor's own orders its Max contracts setting (max_lots) - one XAUT contract is 0.001 oz, so a
-    Gold trade takes hundreds while the Risk management cap is sized for BTC/ETH contracts. Only server code
-    sets an order's source."""
+def _strategy_max_lots(source):
+    """(max_lots, page) of a strategy's own Max contracts setting."""
+    if source == "daily_premium":
+        import daily_premium as m
+        return m.get_settings()["max_lots"], "Daily premium"
+    if source == "dp_overnight":
+        import daily_premium_overnight as m
+        return m.get_settings()["max_lots"], "DP Overnight"
+    if source == "dp_trend2130":
+        import daily_premium_trend21 as m
+        return m.get_settings()["max_lots"], "DP Trend 21:30"
+    if source == "iron_condor":
+        import iron_condor_paper as m
+        return m.SECTION.get_settings()["max_lots"], "Iron condor"
     if source == "gold_condor":
-        import gold_condor_paper as gc
-        return int(gc.SECTION.get_settings()["max_lots"]), "Max contracts on the Gold condor page"
+        import gold_condor_paper as m
+        return m.SECTION.get_settings()["max_lots"], "Gold condor"
+    if source == "twin_spreads":
+        import twin_spreads as m
+        return m.get_settings()["max_lots"], "Twin spreads"
+    return None
+
+
+def contracts_cap(source=None):
+    """(max open contracts of one option position, where that is set). A strategy's own orders: that strategy's
+    Max contracts setting (max_lots) - its trades are sized as a % of its capital, so the shared limit does not
+    apply to them. Everything else (manual and Ask AI trades): Risk management's max_option_contracts. Only
+    server code sets an order's source."""
+    own = _strategy_max_lots(source)
+    if own is not None:
+        return int(own[0]), f"Max contracts in the {own[1]} settings"
     return int(rm.get_config().get("max_option_contracts", 10)), "'max_option_contracts' on the Risk Management page"
 
 

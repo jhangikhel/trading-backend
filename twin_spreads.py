@@ -4,7 +4,7 @@ Twin spreads - paper or live (Strategy control)
 Two same-day credit spreads per coin (BTC, ETH) at 10:00 UTC (15:30 IST), held to the 12:00 UTC (17:30 IST)
 expiry unless a stop closes them first or the trend spread is rolled: the Trend spread (sells the side the price is moving away from, sold delta 0.20, width 0.5 x the
 expected move) and the Counter spread (the other side, sold delta 0.30, width 1.5 x). Both are skipped when
-IV/RV is under 0.65. Fixed dollar risk per trade, per coin (BTC $95, ETH $45 by default), at most max_lots contracts. The rules,
+IV/RV is under 0.65. Max loss per trade a % of the strategy capital, per coin (BTC 3%, ETH 1.4%), at most max_lots contracts. The rules,
 and the backtest, are in twin_spreads_bt.py.
 
 Strikes are picked from the same prices the backtest reads: the perp's close and each option's mark of the
@@ -34,9 +34,9 @@ in details.roll. Not when the strategy is switched off or a leg was closed by ha
 Paper or live (the "mode" setting, Strategy control; going live needs the phrase SELL OPTIONS and a saved
 exchange API key). Paper: no order is ever sent, nothing is written to the option positions, and the result is
 kept only in ts_trades, so it never nets with another strategy's legs. Its settled results are listed in the paper
-balance (included, display only); other strategies never size from them and Daily premium's daily loss limit does
+balance, which every option strategy sizes from (capital_pct of it); Daily premium's daily loss limit does
 not count them. Live (live_options.py): every leg is a real order on Delta Exchange (bought leg first; a leg that
-does not fill in full undoes the other: the trade is "failed"), at most Risk management's 'max option contracts'
+does not fill in full undoes the other: the trade is "failed"), at most its own Max contracts (max_lots)
 per leg, never on an option that already has an open live position; every exit (stops, close by hand, the roll)
 is a real order too, and the P&L and fees are those of the live positions. Delta settles expired options itself
 (options_trading.settle_expired); a leg whose position was closed outside the strategy (Options page, kill switch,
@@ -167,7 +167,7 @@ def plan(u, now=None):
         raise ValueError(f"Coin must be one of {', '.join(tb.COINS)}.")
     now = now or datetime.now(timezone.utc)
     s = get_settings()
-    sz = _sizing(s)
+    capital = _capital(s, s["mode"])
     entry = next_entry(now)
     exp = entry.replace(hour=EXPIRY_HOUR)
     at_entry = now >= entry
@@ -216,7 +216,7 @@ def plan(u, now=None):
         # what the backtest would have filled at (the mark less / plus Delta's usual half spread)
         ms, mlg = pk["short"]["mark"], pk["long"]["mark"]
         model = tb.spread_numbers(u, chk["spot"], abs(kl - ks), ms - bt.half_spread(u, ms),
-                                  mlg + bt.half_spread(u, mlg), s)
+                                  mlg + bt.half_spread(u, mlg), s, capital)
         row["model"] = {"credit": model["credit"], "lots": model["lots"], "max_loss": model["max_loss"]}
         row["legs"] = [
             {"leg": f"long_{side}", "symbol": ql["symbol"], "strike": kl, "action": "buy", "price": ask,
@@ -228,7 +228,7 @@ def plan(u, now=None):
             row.update(status="retry", reason="No live bid/ask for one of the strikes.")
             p["trades"].append(row)
             continue
-        n = tb.spread_numbers(u, chk["spot"], abs(kl - ks), bid, ask, sz)
+        n = tb.spread_numbers(u, chk["spot"], abs(kl - ks), bid, ask, s, capital)
         for lg in row["legs"]:
             lg["contracts"] = n["lots"]
         row.update(n)
@@ -236,26 +236,28 @@ def plan(u, now=None):
             row.update(status="skip", reason="The spread pays no credit at live prices.")
         elif n["lots"] < 1:
             row.update(status="skip", reason="The risk per trade is too small for one contract.")
-        elif sz is not s and _short_of_balance(n):
+        elif s["mode"] == "live" and _short_of_balance(n):
             row.update(status="skip", reason=_short_of_balance(n))
         else:
             row["status"] = "ready"
         p["trades"].append(row)
     order = {r: i for i, r in enumerate(tb.RULES)}
     p["trades"].sort(key=lambda x: order[x["rule"]])
-    p["capital"] = float(s["capital_usd"])
-    p["risk_usd"] = tb.risk_for(s, u)              # this coin's risk per spread
+    p["capital"] = capital
+    p["risk_usd"] = tb.risk_for(s, u, capital)              # this coin's risk per spread
     if not rules:
         p["problems"].append("Both spreads are switched off.")
     return p
 
 
-def _sizing(s):
-    """The settings the size is worked out from: live = max_lots no more than Risk management's 'max option
-    contracts' (one live position per option)."""
-    if s.get("mode") != "live":
-        return s
-    return {**s, "max_lots": min(int(s["max_lots"]), lv.lots_cap())}
+def _capital(s, mode):
+    """What the risk % is taken of: capital_pct of the account's balance now (paper: the paper balance, live: the
+    available balance), as the other option strategies. NotReady when the live balance can't be read."""
+    import daily_premium as dp
+    eq, src = dp.account_equity(mode)
+    if eq is None:
+        raise NotReady(f"The live balance could not be read ({src}).")
+    return float(eq) * float(s["capital_pct"]) / 100
 
 
 def _short_of_balance(n):
@@ -696,7 +698,7 @@ def _roll_open(t, s, typ, hit):
 
     if t.mode == "live" and s.get("mode") != "live":
         return "none", "Twin spreads was switched to paper: no new live spread is opened."
-    sz = _sizing({**s, "mode": t.mode})
+    capital = _capital(s, t.mode)
     old_short = next(l for l in t.legs if l["action"] == "sell")
     pk, why = tb.pick_roll(u, t.rule, typ, float(old_short["strike"]), S, (int(exp.timestamp()) - tc) / tb.YEAR,
                            price, s)
@@ -710,7 +712,7 @@ def _roll_open(t, s, typ, hit):
     if not bid or not ask:
         raise NotReady("No live bid/ask for one of the new strikes.")
     width = abs(kl - ks)
-    n = tb.spread_numbers(u, S, width, bid, ask, sz)
+    n = tb.spread_numbers(u, S, width, bid, ask, s, capital)
     if n["credit"] <= 0:
         return "none", "The new spread pays no credit at live prices."
     if n["lots"] < 1:
@@ -718,7 +720,7 @@ def _roll_open(t, s, typ, hit):
     if t.mode == "live" and _short_of_balance(n):
         return "none", _short_of_balance(n)
     ms, mlg = pk["short"]["mark"], pk["long"]["mark"]
-    model = tb.spread_numbers(u, S, width, ms - bt.half_spread(u, ms), mlg + bt.half_spread(u, mlg), s)
+    model = tb.spread_numbers(u, S, width, ms - bt.half_spread(u, ms), mlg + bt.half_spread(u, mlg), s, capital)
     side = "call" if typ == "C" else "put"
     why = (f"Rolled: the sold {side}'s delta was {dl:.3f} at the {_hhmm(tc)} UTC close (roll at "
            f"{float(s['roll_delta']):g}); a new trend spread was sold closer to the price")
@@ -741,7 +743,7 @@ def _roll_open(t, s, typ, hit):
                      "contracts": n["lots"]}]}
     p = {"checks": {"spot": S, "expected_move": pk["expected_move"], "iv_rv": None, "atm": pk["atm"]},
          "prices_at": datetime.fromtimestamp(tc, timezone.utc).isoformat(), "expiry": exp.isoformat(),
-         "capital": float(s["capital_usd"]), "risk_usd": tb.risk_for(s, u), "mode": t.mode}
+         "capital": capital, "risk_usd": tb.risk_for(s, u, capital), "mode": t.mode}
     day = t.trade_day if isinstance(t.trade_day, str) else str(t.trade_day)
     nid, err = _place(u, day, t.rule, p, row, f"Rolled from #{t.id} (its sold {side}'s delta {dl:.3f})",
                       entry_hour=datetime.fromtimestamp(tc, timezone.utc).hour,
@@ -897,6 +899,8 @@ def info():
     done = [r for r in rows if r.status in DONE]
     pnls = [r.pnl_usd or 0.0 for r in done]
     wins = sum(1 for x in pnls if x > 0)
+    # the results in % of the capital the first of these trades was sized from
+    first = min((r for r in done if r.capital_usd), key=lambda r: r.id, default=None)
     return {
         "settings": s, "defaults": tb.DEFAULTS, "limits": tb.LIMITS, "mode": s["mode"], "coins": list(tb.COINS),
         "rules": [{"rule": r, "name": tb.RULE_NAMES[r]} for r in tb.RULES],
@@ -911,5 +915,5 @@ def info():
                         for r in sorted(rows, key=lambda x: x.id) if r.status in LIVE],
         "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
                   "win_rate": round(100 * wins / len(pnls), 1) if pnls else None,
-                  "return_pct": round(100 * sum(pnls) / float(s["capital_usd"]), 1) if pnls else None},
+                  "return_pct": round(100 * sum(pnls) / first.capital_usd, 1) if first is not None else None},
     }

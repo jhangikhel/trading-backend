@@ -12,8 +12,10 @@ trend spread is rolled:
   * Expected move (EM) = at-the-money call + put / 0.8. Realized move = price x the realized volatility of
     the last 3 days' 5-minute closes x sqrt(time to expiry). Both trades are skipped when EM / realized
     move (IV/RV) is under 0.65: options cheap against how much the price is moving.
-  * Size: fixed dollar risk per trade, set per coin (btc_risk_usd $95, eth_risk_usd $45 by default: the most
-    the spread can lose, fees included), at most max_lots contracts. No compounding.
+  * Size: the most a spread can lose, fees included, is a % of the strategy capital, set per coin (btc_risk_pct 3,
+    eth_risk_pct 1.4 by default), at most max_lots contracts. Strategy capital: live and paper capital_pct of the
+    account's balance now; the backtest starts from capital_usd and compounds (a day's spreads are all sized from
+    the balance at the start of the day). The dollar figures in the studies below are from the fixed-$ size before.
   * Default stop-loss (default_sl_atr, 4 by default, Daily premium's rule, dp_stop / daily_premium_bt.DefaultStop):
     the farther of the option chain's stop and the sold strike +/- default_sl_atr x ATR(14) of 1-hour perp candles.
     Checked at every 5-minute close from 10:05 to 11:55 UTC; on a hit both legs are bought / sold back at their
@@ -95,18 +97,19 @@ ROLL_FIRST = 11 * 3600             # first roll look: the 5-minute candle closin
 ROLL_LAST = 11 * 3600 + 25 * 60    # last: the one closing at 11:25 UTC (the fill before Delta's 11:30-12:00 average)
 
 DEFAULTS = {"enabled": True, "coins": ["BTC", "ETH"], "trend": True, "counter": True,
-            "btc_risk_usd": 95.0, "eth_risk_usd": 45.0, "max_lots": 500, "min_iv_rv": 0.65,
+            "btc_risk_pct": 3.0, "eth_risk_pct": 1.4, "capital_pct": 20.0, "max_lots": 500, "min_iv_rv": 0.65,
             "trend_delta": 0.20, "trend_wing": 0.5, "counter_delta": 0.30, "counter_wing": 1.5,
             "default_sl_atr": 4.0, "roll_delta": 0.05, "capital_usd": 1000.0}
-LIMITS = {"btc_risk_usd": (5.0, 100000.0), "eth_risk_usd": (5.0, 100000.0), "max_lots": (1, 5000), "min_iv_rv": (0.1, 5.0),
+LIMITS = {"btc_risk_pct": (0.1, 50.0), "eth_risk_pct": (0.1, 50.0), "capital_pct": (1.0, 100.0), "max_lots": (1, 5000), "min_iv_rv": (0.1, 5.0),
           "trend_delta": (0.05, 0.45), "counter_delta": (0.05, 0.45),
           "trend_wing": (0.1, 5.0), "counter_wing": (0.1, 5.0), "default_sl_atr": (0.5, 5.0),
           "roll_delta": (0.01, 0.2), "capital_usd": (10.0, 10_000_000.0)}
-LABELS = {"btc_risk_usd": "Max loss per BTC spread", "eth_risk_usd": "Max loss per ETH spread",
+LABELS = {"btc_risk_pct": "Max loss per BTC spread (%)", "eth_risk_pct": "Max loss per ETH spread (%)",
+          "capital_pct": "Share of the account (%)",
           "max_lots": "Max contracts", "min_iv_rv": "Min IV/RV",
           "trend_delta": "Trend sold delta", "counter_delta": "Counter sold delta",
           "trend_wing": "Trend width", "counter_wing": "Counter width", "default_sl_atr": "Default stop (x ATR)",
-          "roll_delta": "Roll at sold delta", "capital_usd": "Capital"}
+          "roll_delta": "Roll at sold delta", "capital_usd": "Backtest start amount"}
 OPTIONAL = ("min_iv_rv", "default_sl_atr", "roll_delta")   # empty = off
 
 
@@ -142,9 +145,16 @@ def clean_settings(updates, base=None):
     return s
 
 
-def risk_for(s, u):
-    """Coin u's fixed risk per spread (the most it can lose, fees included): btc_risk_usd / eth_risk_usd."""
-    return float(s[f"{u.lower()}_risk_usd"])
+def risk_for(s, u, capital):
+    """Coin u's risk per spread in USD (the most it can lose, fees included): btc_risk_pct / eth_risk_pct of capital."""
+    return max(float(capital), 0.0) * float(s[f"{u.lower()}_risk_pct"]) / 100
+
+
+def lots_for(s, u, max_loss, capital):
+    """Contracts of a spread that can lose max_loss per coin: the risk over one contract's loss, at most max_lots."""
+    if max_loss <= 0:
+        return 0
+    return int(min(int(s["max_lots"]), math.floor(risk_for(s, u, capital) / (max_loss * bt.CONTRACT_VALUE[u]))))
 
 
 # ---------------------------------------------------------------- option maths
@@ -357,16 +367,16 @@ def pick_roll(u, rule, typ, ks, S, T, price, s):
     return {"side": typ, "short": short, "long": {"strike": kl, "mark": ml}, "expected_move": em, "atm": atm[0]}, None
 
 
-def spread_numbers(u, spot, width, sell_px, buy_px, s):
-    """Credit, fees and the most the spread can lose per coin, and the size for the coin's risk setting."""
+def spread_numbers(u, spot, width, sell_px, buy_px, s, capital=0.0):
+    """Credit, fees and the most the spread can lose per coin, and the size for the coin's risk % of capital
+    (the backtest sizes later, from each day's balance: size_trades)."""
     fees = bt.fee(spot, sell_px, u) + bt.fee(spot, buy_px, u)
     credit = sell_px - buy_px
     ml = width - credit + fees
     cv = bt.CONTRACT_VALUE[u]
-    lots = int(min(int(s["max_lots"]), math.floor(risk_for(s, u) / (ml * cv)))) if ml > 0 else 0
-    return {"credit": credit, "fees": fees, "width": width, "max_loss": ml, "lots": max(lots, 0),
-            "max_loss_usd": ml * cv * max(lots, 0), "max_profit_usd": (credit - fees) * cv * max(lots, 0),
-            "fees_usd": fees * cv * max(lots, 0)}
+    lots = lots_for(s, u, ml, capital)
+    return {"credit": credit, "fees": fees, "width": width, "max_loss": ml, "lots": lots,
+            "max_loss_usd": ml * cv * lots, "max_profit_usd": (credit - fees) * cv * lots, "fees_usd": fees * cv * lots}
 
 
 # ---------------------------------------------------------------- backtest data (own cache)
@@ -470,8 +480,8 @@ def roll_check(u, d, rule, typ, ks, kl, stop, s):
     from its mark and the coin's mark price) at each 5-minute close from 11:00 to 11:25 UTC, until a stop closes
     it. At the first close at or under roll_delta: the old spread closed at that close's marks (the sold leg at the
     offer, the bought one at the bid: less / plus the half spread, Delta's fee on each) and the new one (pick_roll)
-    sold at that close's marks less / plus the half spread, sized as at entry. One look only: no new spread there
-    = no roll. None, or {t, delta, spot, exit_short, exit_long, exit_fees, spread_cost, pick, sell, buy, n}."""
+    sold at that close's marks less / plus the half spread. One look only: no new spread there = no roll (one too
+    small for one contract: size_trades). None, or {t, delta, spot, exit_short, exit_long, exit_fees, spread_cost, pick, sell, buy, n}."""
     lim = float(s.get("roll_delta") or 0)
     if lim <= 0 or rule not in ROLL_RULES:
         return None
@@ -503,7 +513,7 @@ def roll_check(u, d, rule, typ, ks, kl, stop, s):
         ms, ml = pk["short"]["mark"], pk["long"]["mark"]
         sell, buy = ms - bt.half_spread(u, ms), ml + bt.half_spread(u, ml)
         n = spread_numbers(u, S, abs(pk["long"]["strike"] - pk["short"]["strike"]), sell, buy, s)
-        if n["credit"] <= 0 or n["lots"] < 1:
+        if n["credit"] <= 0 or n["max_loss"] <= 0:
             return None
         xs, xl = a[key] + bt.half_spread(u, a[key]), max(b[key] - bt.half_spread(u, b[key]), 0.0)
         return {"t": tc, "delta": dl, "spot": S, "exit_short": xs, "exit_long": xl,
@@ -548,7 +558,8 @@ def _trade(u, d, ds, rule, typ, ks, kl, ms, mlg, short, sell, buy, n, entry_t, m
 
 
 def simulate_day(u, day, s):
-    """{"trades": [...], "skips": [...]} of one coin's expiry day (per-coin numbers and the size)."""
+    """{"trades": [...], "skips": [...]} of one coin's expiry day, per coin and not sized yet (size_trades). A
+    rolled spread carries "held": the same trade had it not been rolled."""
     d = TsDay(u, day)
     try:
         closes = d.perp()
@@ -581,10 +592,6 @@ def simulate_day(u, day, s):
             if n["credit"] <= 0:
                 skips.append({"day": ds, "underlying": u, "rule": p["rule"], "reason": "The spread pays no credit."})
                 continue
-            if n["lots"] < 1:
-                skips.append({"day": ds, "underlying": u, "rule": p["rule"],
-                              "reason": "The risk per trade is too small for one contract."})
-                continue
             stop = default_stop(u, day, d, typ, ks, kl, n["credit"], chk["expected_move"], s)
             ro = roll_check(u, d, p["rule"], typ, ks, kl, stop, s)
             if ro is None:
@@ -594,8 +601,8 @@ def simulate_day(u, day, s):
             out = {"reason": "ROLLED", "exit_t": ro["t"], "exit_short": ro["exit_short"], "exit_long": ro["exit_long"],
                    "exit_fees": ro["exit_fees"], "spread_cost": ro["spread_cost"], "settle": None, "settle_src": None,
                    "default_stop": None, "roll_at_delta": ro["delta"]}
-            trades.append(_trade(u, d, ds, p["rule"], typ, ks, kl, ms, mlg, p["short"], sell, buy, n, d.te, mkt, out,
-                                 "out"))
+            args = (u, d, ds, p["rule"], typ, ks, kl, ms, mlg, p["short"], sell, buy, n, d.te, mkt)
+            trades.append({**_trade(*args, out, "out"), "held": _trade(*args, ending(stop))})
             pk, n2 = ro["pick"], ro["n"]
             ks2, kl2 = pk["short"]["strike"], pk["long"]["strike"]
             stop2 = default_stop(u, day, d, typ, ks2, kl2, n2["credit"], pk["expected_move"], s, start=ro["t"])
@@ -630,9 +637,44 @@ def run_backtest(from_date, to_date, settings=None, progress=None, workers=4):
     return report(trades, skips, s, from_date, last)
 
 
-def select_trades(from_date, to_date, settings=None, progress=None, workers=4):
-    """(trades, skips, settings, last day) of from/to, unrounded and already sized (contracts in each trade:
-    the fixed risk per spread). The Combined backtest takes these as they are."""
+def size_trades(trades, s, capital, skips):
+    """The trades (in day order) with their contracts and USD amounts. All of a day's spreads are sized from the
+    balance at the start of that day ("sized_from"): capital + the days before. Too small for one contract: a skip;
+    a roll whose new spread is too small: the old one is held instead ("held"), as live."""
+    out, bal, days = [], float(capital), OrderedDict()
+    for t in trades:
+        days.setdefault(t["day"], []).append(t)
+
+    def sized(t, lots):
+        x = lots * bt.CONTRACT_VALUE[t["underlying"]]
+        t = {k: v for k, v in t.items() if k != "held"}
+        t.update(lots=lots, max_loss_usd=t["max_loss"] * x, max_profit_usd=(t["credit"] - t["fees"]) * x,
+                 fees_usd=(t["fees"] + t["exit_fees"]) * x, pnl_usd=t["pnl"] * x, sized_from=start)
+        return t
+
+    for day, rows in days.items():
+        start, i = bal, 0
+        while i < len(rows):
+            t, new = rows[i], rows[i + 1] if rows[i].get("roll") == "out" else None
+            i += 1 if new is None else 2
+            lots = lots_for(s, t["underlying"], t["max_loss"], start)
+            if lots < 1:
+                skips.append({"day": day, "underlying": t["underlying"], "rule": t["rule"],
+                              "reason": "The risk per trade is too small for one contract."})
+                continue
+            lots2 = lots_for(s, new["underlying"], new["max_loss"], start) if new is not None else 0
+            if new is not None and lots2 < 1:
+                got = [sized(t["held"], lots)]
+            else:
+                got = [sized(t, lots)] + ([sized(new, lots2)] if new is not None else [])
+            out += got
+            bal += sum(x["pnl_usd"] for x in got)
+    return out
+
+
+def select_trades(from_date, to_date, settings=None, progress=None, workers=4, capital=None):
+    """(trades, skips, settings, last day) of from/to, unrounded and already sized (size_trades) from capital
+    (default the settings' capital_usd). The Combined backtest takes these as they are."""
     s = clean_settings(settings or {})
     days = backtest_days(from_date, to_date)
     jobs = [(u, d) for d in days for u in s["coins"]]
@@ -661,6 +703,7 @@ def select_trades(from_date, to_date, settings=None, progress=None, workers=4):
         trades += results[job]["trades"]
         skips += results[job]["skips"]
     last = days[-1].strftime("%Y-%m-%d") if days else to_date
+    trades = size_trades(trades, s, float(s["capital_usd"]) if capital is None else float(capital), skips)
     return trades, skips, s, last
 
 
@@ -715,7 +758,14 @@ def report(trades, skips, s, from_date, to_date):
         months.setdefault(t["day"][:7], []).append(t)
         years.setdefault(t["day"][:4], []).append(t)
         days_[t["day"]] = days_.get(t["day"], 0.0) + t["pnl_usd"]
-    by_month = [{"month": m, **_block(v, capital)} for m, v in months.items()]
+
+    def in_turn(groups):
+        """_block of each period, from the balance it started with (the size compounds)."""
+        bal = capital
+        for k, v in groups.items():
+            yield k, _block(v, bal)
+            bal += sum(t["pnl_usd"] for t in v)
+    by_month = [{"month": m, **b} for m, b in in_turn(months)]
     summ.update(
         avg_win=_r2(sum(wins) / len(wins)) if wins else None,
         avg_loss=_r2(sum(losses) / len(losses)) if losses else None,
@@ -723,7 +773,7 @@ def report(trades, skips, s, from_date, to_date):
         worst_day_usd=_r2(min(days_.values())) if days_ else None,
         worst_month_usd=min((m["pnl_usd"] for m in by_month), default=None),
         losing_months=sum(1 for m in by_month if m["pnl_usd"] < 0), months=len(by_month),
-        skipped=len(skips), capital_usd=capital, risk_usd_by_coin={u: risk_for(s, u) for u in s["coins"]},
+        skipped=len(skips), capital_usd=capital, risk_pct_by_coin={u: s[f"{u.lower()}_risk_pct"] for u in s["coins"]},
         default_stop_exits=sum(1 for t in trades if t.get("reason") == "DEFAULT_STOP"),
         rolls=sum(1 for t in trades if t.get("roll") == "out"))
     eq, peak, curve = capital, capital, []
@@ -743,7 +793,7 @@ def report(trades, skips, s, from_date, to_date):
             rows[-1]["default_stop"] = {k: _r2(v) for k, v in t["default_stop"].items()}
     return {
         "from_date": from_date, "to_date": to_date, "settings": s, "summary": summ,
-        "by_year": [{"year": y, **_block(v, capital)} for y, v in years.items()],
+        "by_year": [{"year": y, **b} for y, b in in_turn(years)],
         "by_month": by_month,
         "by_coin": [{"underlying": u, **_block([t for t in trades if t["underlying"] == u], capital)}
                     for u in s["coins"]],

@@ -720,30 +720,13 @@ def paper_balance():
     """equity = paper_starting_equity + every realized paper trade (futures, and options after fees)
     + the settled P&L of Iron condor, Gold condor, Daily Premium Overnight, DP Trend 21:30, Twin spreads and the
     paper Ask AI option trades (simulated on their own, listed under included).
-    account_equity = without them: the number Daily Premium / Iron condor / Gold condor size their paper trades from.
+    The option strategies size their paper trades from a % of this equity. account_equity = without them (futures).
     Only trades placed in paper mode: a strategy's live trades are real Delta positions (the live account).
     separate is kept (empty) for older clients."""
-    import db
-    from sqlalchemy import func, select
     cfg = rm.get_config()
     start = float(cfg.get("paper_starting_equity") or 0)
     realized = rm.total_paper_pnl()
-    done = ("expired", "take_profit", "stop_loss", "closed")
-    ic, gc, dp, ai, tw = db.ic_trades, db.gc_trades, db.dp_trades, db.ai_trades, db.ts_trades
-    included, separate = [], []
-    with db.begin() as conn:
-        for label, table, where, into in (
-                ("Iron condor", ic, ic.c.status.in_(done) & (ic.c.mode == "paper"), included),
-                ("Gold condor", gc, gc.c.status.in_(done) & (gc.c.mode == "paper"), included),
-                ("DP Overnight", dp, dp.c.status.in_(done) & (dp.c.strategy == "overnight") & (dp.c.mode == "paper"),
-                 included),
-                ("DP Trend 21:30", dp, dp.c.status.in_(done) & (dp.c.strategy == "trend2130") & (dp.c.mode == "paper"),
-                 included),
-                ("Twin spreads", tw, tw.c.status.in_(done) & (tw.c.mode == "paper"), included),
-                ("Ask AI options", ai, ai.c.status.in_(done) & (ai.c.mode == "paper"), included)):
-            n, pnl = conn.execute(select(func.count(), func.coalesce(func.sum(table.c.pnl_usd), 0.0)).where(where)).one()
-            if n:
-                into.append({"name": label, "trades": n, "pnl": round(float(pnl or 0), 2)})
+    included, separate = rm.paper_strategy_results(), []
     extra = sum(x["pnl"] for x in included)
     return {"starting": round(start, 2), "realized_pnl": round(realized, 2),
             "account_equity": round(start + realized, 2), "equity": round(start + realized + extra, 2),

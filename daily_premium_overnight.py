@@ -64,10 +64,11 @@ SHORT_AT, LONG_AT = 0.5, 1.5    # strikes of the cheap-evening check (premium_z 
 BUY_AT = 1.25            # the call actually bought: nearest spot + 1.25 x the expected move
 Z_WINDOW, Z_MIN = 60, 11
 SETTINGS_ID = 2          # dp_settings row (1 = the same-day strategy)
-DEFAULTS = {"enabled": False, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 500,   # per night
+DEFAULTS = {"enabled": False, "risk_pct": 4.0, "max_loss_usd": None, "max_lots": 500,   # per night
             "mode": "paper",     # paper / live (Strategy control)
             "double_after_losses": False}   # 2x after 3 losses (loss_double), per entry time: off by default
 DOUBLE_V = 2             # stored with the settings; older ones (2x on by default, 2026-12-28) take 2x off once
+SIZE_RULES = 2           # 2: sized as a % of the capital only (risk_pct 4 a night = 1 per entry, no $ cap)
 SETTLED = ("expired", "closed")    # dp_trades statuses of a trade that has ended
 SOURCE = lv.SOURCES["overnight"]   # the live orders' source
 
@@ -153,6 +154,8 @@ def _load():
     with db.begin() as conn:
         row = conn.execute(select(dp_settings.c.settings).where(dp_settings.c.id == SETTINGS_ID)).first()
     d = row.settings if row and isinstance(row.settings, dict) else {}
+    if int(d.get("size_rules") or 1) < SIZE_RULES:      # older saved sizes take the new % defaults, once
+        d = {k: v for k, v in d.items() if k not in ("risk_pct", "max_loss_usd")}
     s = {k: d.get(k, v) for k, v in DEFAULTS.items()}
     if d.get("double_v") != DOUBLE_V:   # saved while 2x was on by default: switched off once
         s["double_after_losses"] = DEFAULTS["double_after_losses"]
@@ -165,7 +168,7 @@ def _load():
 
 
 def _store(s, z, exists):
-    data = {**s, "double_v": DOUBLE_V, "z": {k: [list(x) for x in v[-200:]] for k, v in z.items()}}
+    data = {**s, "double_v": DOUBLE_V, "size_rules": SIZE_RULES, "z": {k: [list(x) for x in v[-200:]] for k, v in z.items()}}
     with db.begin() as conn:
         if exists:
             conn.execute(update(dp_settings).where(dp_settings.c.id == SETTINGS_ID).values(
@@ -226,7 +229,7 @@ def _capital(mode="paper"):
 
 def _lots_cap(s):
     """Contract limit of one trade: its share of the night's limit."""
-    return min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10))) // len(ENTRIES)
+    return int(s["max_lots"]) // len(ENTRIES)
 
 
 def _key(entry):

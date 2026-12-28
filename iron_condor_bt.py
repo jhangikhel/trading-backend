@@ -9,9 +9,9 @@ candle (hh:05, when the paper trade enters), checked once per 5-minute candle
 for take profit, stop and the tested-side close, otherwise settled at Delta's
 own settlement price (settlement: read from Delta's settled options, as the
 paper trade does) with the fee on the options that expire in the money.
-Sizing: daily_premium_bt._report with size_from_start (max loss at entry = risk
-% of the start capital, as the paper trade sizes from the account's strategy
-capital and not from its own results; capped in USD and contracts); a trade too
+Sizing: daily_premium_bt._report (max loss at entry = risk % of the balance at
+the start of the day, compounding as the account does; of the start capital when
+account_usd fixes the amount; capped in contracts, and in USD when set); a trade too
 small for one contract is a skipped day, as in the paper trade.
 Strikes are picked the way the paper trade picks them from the live chain
 (iron_condor_paper.pick): the at-the-money strike is the listed strike nearest
@@ -553,9 +553,9 @@ def run_backtest(from_date, to_date, settings=None, start_capital=1000.0, progre
 
 def sizing_settings(s, coins):
     """The settings daily_premium_bt sizes a condor with: max_loss_usd is its $ cap per trade; sized from
-    the start capital (the paper trade sizes from the account's strategy capital, not from its own results);
-    a trade too small for one contract is skipped, as in the paper trade."""
-    return {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd"), "size_from_start": True,
+    the balance at the start of the day, as the paper trade follows the account's balance - or from the start
+    capital when a fixed amount is set (account_usd); a trade too small for one contract is skipped, as in the paper trade."""
+    return {**s, "underlyings": coins, "max_risk_usd": s.get("max_loss_usd"), "size_from_start": bool(s.get("account_usd")),
             "skip_zero_lots": True}
 
 

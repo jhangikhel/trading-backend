@@ -149,7 +149,7 @@ DEFAULTS = {
                                    # trade has the same number of contracts as with strike_rule "em";
                                    # False = counted from the real max loss of the spread sold (width - credit)
     "tp": 0.8,               # take profit when 80% of the credit is kept
-    "risk_pct": 10.0,        # max loss of one trade, % of the strategy capital (per coin)
+    "risk_pct": 2.0,         # max loss of one trade, % of the strategy capital (per coin)
     "capital_pct": 20.0,     # share of the account the strategy uses
     "underlyings": ["BTC", "ETH"],
     "em_source": "straddle",  # expected move from the ATM straddle (market) or "realized" volatility
@@ -168,7 +168,7 @@ DEFAULTS = {
     "size_on_stop": False,    # size by the loss at the stop instead of the full max loss
     "sl_confirm": 1,          # stop only after this many 5-minute checks in a row at/above the stop
     "usd_stop": None,         # close a trade when its open loss reaches this many USD (checked every 5 min)
-    "max_risk_usd": 100.0,    # size cap: a trade's maximum possible loss never above this many USD (None = off)
+    "max_risk_usd": None,     # optional size cap in USD on a trade's maximum possible loss (None = off: % only)
     "max_trades_per_day": 5,  # at most this many trades open in one day (all coins together)
     "skip_weekdays": [6],     # no entries on these UTC weekdays (0 = Monday, 6 = Sunday); the pause still
                               # counts their trades as if they were taken
@@ -1191,8 +1191,7 @@ def open_summary(summary, open_rows, asof):
 def _report(trades, skips, s, unders, start_capital, from_date, to_date, asof=None):
     """Sizes every condor (lots: max loss <= risk% of current capital),
     compounds, and summarizes. s["size_from_start"]: sized from the start capital
-    instead (iron condor: the paper trade sizes from the account's strategy capital,
-    not from its own results); s["skip_zero_lots"]: a trade too small for one
+    instead (iron condor with a fixed amount set, account_usd); s["skip_zero_lots"]: a trade too small for one
     contract is a skipped day, not a 0-lot trade (as the iron condor paper trade).
     Open trades (a backtest up to now, is_open) are sized as the others but listed apart in "open_trades", with
     no effect on the balance, the curve, the months or the summary's figures (summary: open_trades, open_pnl,
@@ -1305,7 +1304,7 @@ def _capped_lots(t, s, risk_usd, per_lot_loss, mult=1):
     lots = int(risk_usd // per_lot_loss) * mult if per_lot_loss > 0 else 0
     if s.get("max_risk_usd") and per_lot_loss > 0:
         lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
-    if s.get("lots_cap"):        # live limit (max option contracts / max lots)
+    if s.get("lots_cap"):        # live limit (the strategy's max lots)
         lots = min(lots, int(s["lots_cap"]))
     return int(lots * iv_size(s, t.get("atm_iv")) * float(t.get("size_mult", 1.0)))   # calm market / the trade's own size share
 
