@@ -5,9 +5,10 @@ phrase LIVE_PHRASE; it places real orders on Delta Exchange.
 
 Option trade (the card's "Trade on this expiry" legs), kept in ai_trades:
   quote_option  the saved answer's legs priced now: credit, width, max profit / loss, the lots that risk the
-                Risk management risk per trade (editable), the default coin-price stop (the AI's stop on the
-                side the structure loses on), the default coin-price target (the AI's T1: every leg closes
-                there), and what the trade makes or loses if the coin reached T1 / T2 / T3 or the stop NOW,
+                Risk management risk per trade (editable), a default coin-price stop on EVERY side the structure
+                loses on (_default_stops: the AI's stop when it is past the sold strike, else the option rule
+                of Daily premium), the default coin-price target (the AI's T1 when the structure gains on that
+                side: every leg closes there), and what the trade makes or loses if the coin reached T1 / T2 / T3 or the stop NOW,
                 worked out from each leg's Greeks (delta + gamma for the move; theta shown as $ per hour of
                 waiting), held between the trade's max loss and max profit; a level past the target shows what
                 closing at the target makes.
@@ -217,25 +218,68 @@ def _if_hit(legs, level, spot, years, cv, lots, open_fees, max_profit, max_loss,
             "how": "greeks" if how == {"greeks"} else "iv" if "greeks" not in how else "greeks+iv"}
 
 
-def _default_stops(structure, levels, spot):
-    """(sl_above, sl_below, note): the AI's stop when it is on a side the structure loses on."""
-    sides = STOP_SIDES.get(structure, ())
-    sl, d = _num(levels.get("stop_loss")), levels.get("direction")
-    if sl is None or d is None:
-        return None, None, "The AI gave no stop-loss: the trade is held to expiry unless you set one."
-    side = "below" if sl < spot else "above"
-    if side not in sides:
-        return None, None, (f"The AI's stop {sl:g} is {side} the price, where this {structure.replace('_', ' ')} "
-                            f"does not lose: the trade is held to expiry unless you set a stop.")
-    return (sl, None, None) if side == "above" else (None, sl, None)
+def _rule_stop(coin, legs, q, sold, credit, spot):
+    """The option rule's stop on one losing side (q +1 above / -1 below), as Daily premium's default stop
+    (dp_stop): the farther of the sold strike +/- ATR_X x ATR(14, 1-hour candles) and the option chain's stop.
+    What can't be read is left out; with neither, the break-even. None when the price is already past it."""
+    bar = int(time.time()) // 300 * 300
+    levels = []
+    try:
+        levels.append(dp_stop.atr_level(q, sold, tc._atr_at(coin, bar)))
+    except Exception as e:
+        app_logger.log_warning("ask_ai", f"{coin}: ATR for the default stop not read ({e})")
+    try:
+        rows, marks, at = tc._chain_at(coin, om.product(legs[0]["symbol"]).get("expiry"), bar)
+        levels.append(dp_stop.chain_level(rows, at or spot, q, sold, credit, lambda k: marks.get(k, (None, None))))
+    except Exception as e:
+        app_logger.log_warning("ask_ai", f"{coin}: option chain for the default stop not read ({e})")
+    lvl = dp_stop.farther(q, levels)
+    if lvl is None:
+        lvl = sold + q * credit
+    return round(lvl, 2) if q * (lvl - spot) > 0 else None
 
 
-def _default_target(levels, spot):
-    """(tp_above, tp_below, note): the AI's T1 on its side of the price - every leg closes when the coin gets there."""
+def _default_stops(structure, levels, spot, coin, legs, credit):
+    """({"above": stop or None, "below": ...}, {side: "ai" / "rule"}, notes): one stop on every side the structure
+    loses on. The AI's stop is a chart level for its direction, on one side only, and may lie before the sold
+    strike, where the trade is still winning: it is used only when it is past the sold strike on a losing side;
+    the option rule (_rule_stop) gives the others."""
+    out, src, notes = {"above": None, "below": None}, {}, []
+    sl = _num(levels.get("stop_loss"))
+    ai_side = None if sl is None or sl == spot else "above" if sl > spot else "below"
+    name = structure.replace("_", " ")
+    for side in STOP_SIDES.get(structure, ()):
+        q, kind = (1, "call") if side == "above" else (-1, "put")
+        sold = next(l["strike"] for l in legs if l["action"] == "sell" and l["type"] == kind)
+        if ai_side == side and q * (sl - sold) >= 0:
+            out[side], src[side] = sl, "ai"
+            continue
+        out[side] = _rule_stop(coin, legs, q, sold, credit, spot)
+        if out[side] is None:
+            notes.append(f"NO STOP {side} the price: it is already past the level the option rule gives. Set one, or "
+                         f"the trade is held to expiry on that side.")
+            continue
+        src[side] = "rule"
+        if ai_side == side:
+            notes.append(f"The AI's stop {sl:.10g} is before the sold {kind} {sold:.10g}, where this {name} is still "
+                         f"winning: the stop {side} is set past the strike, at {out[side]:.10g}.")
+    if ai_side is not None and ai_side not in STOP_SIDES.get(structure, ()):
+        notes.append(f"The AI's stop {sl:.10g} is {ai_side} the price, where this {name} does not lose: the stop is "
+                     f"set on its losing side instead.")
+    return out, src, notes
+
+
+def _default_target(structure, levels, spot):
+    """(tp_above, tp_below, note): the AI's T1 when the structure gains on that side of the price - every leg closes
+    when the coin gets there. On a side it loses on there is none: closing there would book a loss as a target."""
     t1 = _num(levels.get("t1"))
     if t1 is None or not spot or t1 == spot:
         return None, None, "The AI gave no T1: no target, unless you set one."
-    return (t1, None, None) if t1 > spot else (None, t1, None)
+    side = "above" if t1 > spot else "below"
+    if side in STOP_SIDES.get(structure, ()):
+        return None, None, (f"The AI's T1 {t1:.10g} is on a side this {structure.replace('_', ' ')} loses on: no target, "
+                            f"unless you set one (it earns from time, to expiry).")
+    return (t1, None, None) if side == "above" else (None, t1, None)
 
 
 def _stop_arg(v, default, what="stop"):
@@ -355,16 +399,16 @@ def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False, tp_
     mg = _margin_estimate(legs, n, spot)
     out.update(margin_usd=mg, margin_pct_of_equity=round(100 * mg / equity, 2) if mg is not None and equity else None)
 
-    d_above, d_below, note = _default_stops(st, a.get("levels") or {}, spot)
+    stops, out["sl_src"], notes = _default_stops(st, a.get("levels") or {}, spot, coin, legs, credit)
+    d_above, d_below = stops["above"], stops["below"]
     out["default_sl_above"], out["default_sl_below"] = d_above, d_below
-    if note:
-        out["notes"].append(note)
+    out["notes"] += notes
     try:
         sa, sb = _stop_arg(sl_above, d_above), _stop_arg(sl_below, d_below)
     except TradeError as e:
         out["problems"].append(str(e))
         sa = sb = None
-    t_above, t_below, t_note = _default_target(a.get("levels") or {}, spot)
+    t_above, t_below, t_note = _default_target(st, a.get("levels") or {}, spot)
     out["default_tp_above"], out["default_tp_below"] = t_above, t_below
     if t_note:
         out["notes"].append(t_note)
@@ -531,11 +575,18 @@ def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=
                     failure = f"{l['leg']} {l['symbol']}: {got} of {n} filled"
                     break
         if failure is not None:
-            errs = []
-            for l in reversed(filled):
-                _, err = _live_close_leg(l, tid, "undo")
+            errs, uncovered = [], set()
+            for l in reversed(filled):       # shorts first; a long stays while the short it covers is not closed
+                if l["action"] == "buy" and l["type"] in uncovered:
+                    errs.append(f"{l['symbol']}: kept, it covers the sold {l['type']}")
+                    continue
+                f, err = _live_close_leg(l, tid, "undo")
+                if not err and int(f["contracts"]) < f["asked"]:
+                    err = f"{l['symbol']}: {f['contracts']} of {f['asked']} closed"
                 if err:
                     errs.append(err)
+                    if l["action"] == "sell":
+                        uncovered.add(l["type"])
             text = (f"Ask AI {coin} option trade not opened - {failure}. Undid {len(filled) - len(errs)} leg(s)."
                     + (f" COULD NOT UNDO: {'; '.join(errs)} - close these on the Options page." if errs else ""))
             _update(tid, status="failed", legs=filled, note=text, closed_at=db.now_utc())
@@ -574,19 +625,23 @@ def _brief(q):
                                   "tp_above", "tp_below", "max_profit_usd", "max_loss_usd", "open_fees", "asked_at")}
 
 
+GONE = "position left to close"   # the leg is no longer held (closed elsewhere): nothing to retry
+
+
 def _live_close_leg(l, tid, why):
-    """Closes this trade's contracts of a live leg with the opposite Delta order: (fill or None, error or None).
+    """Closes this trade's contracts of a live leg still held with the opposite Delta order: (fill or None, error or
+    None). The order can fill in part: the fill's contracts against its "asked".
     Only what is still held on that side is closed (another trade may have closed the netted position)."""
-    n = int(l.get("contracts") or 0)
+    n = int(l.get("contracts") or 0) - int((l.get("part") or {}).get("contracts") or 0)
     if n <= 0:
-        return None, None
+        return None, f"{l['symbol']}: no {GONE}"
     with db.begin() as conn:
         pos = conn.execute(select(option_positions).where(
             option_positions.c.mode == "live", option_positions.c.status == "open",
             option_positions.c.product_symbol == l["symbol"])).first()
     want = "short" if l["action"] == "sell" else "long"
     if pos is None or pos.side != want:
-        return None, f"{l['symbol']}: no live {want} position left to close"
+        return None, f"{l['symbol']}: no live {want} {GONE}"
     n = min(n, int(pos.contracts))
     back = "buy" if l["action"] == "sell" else "sell"
     try:
@@ -597,7 +652,25 @@ def _live_close_leg(l, tid, why):
     f = r.get("fill")
     if not (f or {}).get("contracts"):
         return None, f"{l['symbol']}: {r.get('message')}"
-    return f, None
+    return {**f, "asked": n}, None
+
+
+def _add_part(l, contracts, price, fee):
+    """Contracts of a leg closed by an order that filled in part: kept on the leg (part) until the rest is closed."""
+    p = l.get("part") or {"contracts": 0, "price": 0.0, "fee": 0.0}
+    n = p["contracts"] + contracts
+    l["part"] = {"contracts": n, "price": (p["price"] * p["contracts"] + price * contracts) / n, "fee": p["fee"] + fee}
+
+
+def _book_exit(l, price, fee, **extra):
+    """The rest of a leg closed at `price`: its exit is the average over the parts closed before."""
+    p = l.pop("part", None)
+    n = int(l.get("contracts") or 0)
+    if p and n:
+        k = min(p["contracts"], n)
+        price, fee = (p["price"] * k + price * (n - k)) / n, fee + p["fee"]
+    l.pop("closing", None)
+    l.update(exit_price=price, exit_fee=fee, **extra)
 
 
 def _pnl(legs):
@@ -616,13 +689,16 @@ def _claim(tid):
 def close_trade(tid, why="manual", spot=None):
     """Closes every leg still open now: paper at Delta's touch (buy back at the ask, sell at the bid) with its
     fee, live with the opposite Delta orders (shorts first). why: manual / stop_loss / take_profit /
-    profit_lock (booked as take_profit)."""
+    profit_lock (booked as take_profit).
+    Live: a bought leg is sold only once the sold leg it covers is closed. A close that could not finish (an order
+    not filled, or filled in part) leaves the trade open with "closing" on its legs, and monitor_pass goes on with
+    it, wherever the price is by then."""
     if not _claim(tid):
         r = _get(tid)
         raise TradeError(f"Ask AI trade #{tid} is {r.status}, not open.")
     r = _get(tid)
     legs = [dict(l) for l in (r.legs or [])]
-    errs = []
+    errs, retry, uncovered = [], False, set()
     try:
         spot = spot or om.spot(r.underlying)
         quotes = (_fresh_quotes(l["symbol"] for l in legs if l.get("exit_price") is None)
@@ -641,14 +717,29 @@ def close_trade(tid, why="manual", spot=None):
                     px = q.get("bid") or 0.0          # no bid: worth nothing to sell
                 l.update(exit_price=px, exit_fee=ot.estimate_fee(om.product(l["symbol"]), px, l["contracts"], spot))
             else:
+                if l["action"] == "buy" and l["type"] in uncovered:
+                    errs.append(f"{l['symbol']}: kept, it covers the sold {l['type']} not closed yet")
+                    continue
                 f, err = _live_close_leg(l, tid, why)
+                if not err and int(f["contracts"]) < f["asked"]:
+                    _add_part(l, int(f["contracts"]), f.get("price"), f.get("fee") or 0.0)
+                    err = f"{l['symbol']}: {f['contracts']} of {f['asked']} closed"
                 if err:
                     errs.append(err)
+                    if GONE not in err:
+                        retry = True
+                        if l["action"] == "sell":
+                            uncovered.add(l["type"])
                     continue
-                l.update(exit_price=f.get("price"), exit_fee=f.get("fee") or 0.0)
+                _book_exit(l, f.get("price"), f.get("fee") or 0.0)
     except Exception as e:
         errs.append(f"{type(e).__name__}: {e}")
+        retry = True
     if errs:
+        for l in legs:
+            l.pop("closing", None)
+            if retry and l.get("exit_price") is None:
+                l["closing"] = why
         text = f"Ask AI #{tid} {r.underlying}: could not close every leg - {'; '.join(errs)}"
         _update(tid, status="open", legs=legs, note=text)
         rm.log_decision(r.underlying, "ASK_AI_CLOSE_FAILED", text, {"trade_id": tid}, strategy=SOURCE)
@@ -680,7 +771,7 @@ def _settle(r, now):
         if got is None:
             return False                   # not published yet
         value, price, src = got
-        l.update(exit_price=value, exit_fee=0.0, settled=src, settle_price=price)
+        _book_exit(l, value, 0.0, settled=src, settle_price=price)
     pnl, fees = _pnl(legs)
     with db.begin() as conn:
         done = conn.execute(ai_trades.update().where(ai_trades.c.id == r.id, ai_trades.c.status == "open").values(
@@ -714,6 +805,10 @@ def monitor_pass(mark_prices=None):
                 if now >= exp:
                     if now >= exp + timedelta(minutes=ot.SETTLE_DELAY_MIN):
                         _settle(r, now)
+                    continue
+                why = next((l["closing"] for l in r.legs or [] if l.get("closing")), None)
+                if why:                    # a close that could not finish: gone on with, wherever the price is now
+                    close_trade(r.id, why)
                     continue
                 if r.sl_above is None and r.sl_below is None and r.tp_above is None and r.tp_below is None:
                     continue
