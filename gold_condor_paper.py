@@ -49,7 +49,8 @@ from db import gc_settings, gc_trades
 COINS = ("XAUT",)
 EXPIRY_HOUR = 16
 ENTRY_HOURS = tuple(range(0, 15)) + tuple(range(17, 24))   # UTC; 17-23 take the next day's option
-RULES_VERSION = 1
+RULES_VERSION = 2
+RULE_CHANGES = {2: ("double_after_losses",)}   # version 2 only switched 2x after 3 losses on: saved settings keep the rest
 DEFAULTS = {"enabled": False, "coins": ["XAUT"], "structure": "fly", "entry_hour_utc": 17,
             "k": 0.5, "w": 1.25, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
             "min_iv_rv": 1.2, "max_iv_rv": None, "max_pre_move": None, "pause_days": None,
@@ -57,10 +58,10 @@ DEFAULTS = {"enabled": False, "coins": ["XAUT"], "structure": "fly", "entry_hour
             "iv_rank_below": None, "iv_rv24_above": None, "iv_size": 0.5,
             "skip_weekdays": [], "iv_off_weekdays": [5],
             "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "account_usd": 1000.0, "max_lots": 1000,
-            "double_after_losses": False,   # 2x after 3 losses (loss_double.py): off until switched on
+            "double_after_losses": True,    # 2x after 3 losses (loss_double.py): on by default (rules version 2)
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = icp.KEEP_ON_UPGRADE
 
 SECTION = icp.CondorSection("gold_condor", "Gold condor", COINS, EXPIRY_HOUR, ENTRY_HOURS, DEFAULTS, icp.LIMITS,
-                            KEEP_ON_UPGRADE, gc_settings, gc_trades, own_lots_cap=True)
+                            KEEP_ON_UPGRADE, gc_settings, gc_trades, own_lots_cap=True, rule_changes=RULE_CHANGES)
 monitor_pass = SECTION.monitor_pass        # api.py adds it to the price-monitor loop

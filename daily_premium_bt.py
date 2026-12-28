@@ -189,9 +189,10 @@ DEFAULTS = {
     "default_sl_atr": dp_stop.ATR_X,  # default stop-loss on the coin price (dp_stop): the farther of the option
                                       # chain's stop and the sold strike +/- this x ATR(14) of 1-hour candles,
                                       # worked out every 5 minutes (None / 0 = off). Live: every DP strategy
-    "double_after_losses": False,  # 2x after 3 losses (loss_double): after 3 losing trades in a row at the same
+    "double_after_losses": True,   # 2x after 3 losses (loss_double): after 3 losing trades in a row at the same
                                    # coin and entry time, that slot's next 2 trades take 2x the contracts (then
-                                   # the caps), then 1x again and the count starts over
+                                   # the caps), then 1x again and the count starts over. On by default (the
+                                   # 2026 backtests: never fired for Daily premium; see loss_double)
 }
 
 _sess = requests.Session()
