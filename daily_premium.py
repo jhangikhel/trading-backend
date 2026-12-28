@@ -484,6 +484,16 @@ def _open_plan(u, s, p, day, hour, note=None):
         text = f"Daily Premium {u} {day}: {p['size_note']}"
         rm.log_decision(u, "DAILY_PREMIUM_SKIP", text, {"trade_id": tid, "plan": _brief(p)}, strategy="daily_premium")
         return {"ok": False, "message": text, "trade_id": tid, "tracking": True}
+    if mode == "live":   # an option another trade holds live would net into it: nothing is sent
+        import live_options as lo
+        why = lo.conflict(p["legs"], p["lots"])
+        if why:
+            text = f"Daily Premium {u} {day}: no trade - {why}"
+            # a Trade now that was skipped does not take the entry's place: its scheduled time still trades
+            tid = _insert_trade(u, day, mode, "skipped", p, note=" ".join(x for x in (note, why) if x),
+                                hour=None if note else hour)
+            rm.log_decision(u, "DAILY_PREMIUM_SKIP", text, {"trade_id": tid, "plan": _brief(p)}, strategy="daily_premium")
+            return {"ok": False, "message": text, "trade_id": tid}
     tid = _insert_trade(u, day, mode, "opening", p, hour=hour, note=note)
     filled, failure = [], None
     for leg in p["legs"]:   # longs first: a short is never held uncovered
@@ -714,7 +724,7 @@ def monitor_pass(prices_for=None):
 
 
 def _overnight_pass():
-    """The paper-only overnight ETH trade; an error there must not stop this strategy."""
+    """The overnight ETH trade (paper or live, its own setting); an error there must not stop this strategy."""
     try:
         import daily_premium_overnight as ov
         ov.run_pass()
@@ -723,7 +733,7 @@ def _overnight_pass():
 
 
 def _trend21_pass():
-    """The paper-only 21:30 IST trend spreads; an error there must not stop this strategy."""
+    """The 21:30 IST trend spreads (paper or live, their own setting); an error there must not stop this strategy."""
     try:
         import daily_premium_trend21 as t21
         t21.run_pass()

@@ -75,9 +75,12 @@ class SettingsIn(BaseModel):
 
 
 class PaperTradeIn(BaseModel):
+    """DP Overnight / DP Trend 21:30 settings."""
     enabled: Optional[bool] = None
     risk_pct: Optional[float] = None
     max_loss_usd: Optional[float] = None   # null = no $ limit
+    mode: Optional[str] = None             # paper / live (real Delta orders)
+    phrase: Optional[str] = None           # "SELL OPTIONS": needed to switch it on in live mode
 
 
 class CloseIn(BaseModel):
@@ -151,10 +154,13 @@ def preview(underlying: str = Query("BTC")):
         raise HTTPException(502, f"Could not price today's spread: {e}")
 
 
-@router.put("/overnight", summary="Overnight ETH call spread (paper only): on/off and risk per trade")
+@router.put("/overnight", summary="Overnight ETH call spread: on/off, paper or live, risk per trade (live needs "
+                                  "phrase SELL OPTIONS)")
 def put_overnight(body: PaperTradeIn):
     try:
         return ov.save_settings(body.model_dump(exclude_unset=True))
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -167,10 +173,13 @@ def overnight_preview():
         raise HTTPException(502, f"Could not price the overnight trade: {e}")
 
 
-@router.put("/trend2130", summary="21:30 IST trend spreads on BTC and ETH (paper only): on/off and risk per trade")
+@router.put("/trend2130", summary="21:30 IST trend spreads on BTC and ETH: on/off, paper or live, risk per trade "
+                                  "(live needs phrase SELL OPTIONS)")
 def put_trend2130(body: PaperTradeIn):
     try:
         return t21.save_settings(body.model_dump(exclude_unset=True))
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -290,7 +299,7 @@ def _csv(v):
 
 CLOSED = ("take_profit", "stop_loss", "stop_hedge", "expired", "closed")   # closed with a result
 # the Strategy chip: main = the same-day strategy (strategy null, the one the backtest models), and the
-# paper-only overnight ETH trade and 21:30 IST trend spreads kept in the same table
+# overnight ETH trade and 21:30 IST trend spreads (paper or live) kept in the same table
 STRATEGIES = {"main": None, "overnight": ov.STRATEGY, "trend2130": t21.STRATEGY}
 
 

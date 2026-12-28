@@ -1,6 +1,6 @@
 """
 Gold condor endpoints (/gold-condor/...): the Iron condor API (iron_condor_api.build_router)
-for the Gold-only section gold_condor_paper.SECTION. Paper only.
+for the Gold-only section gold_condor_paper.SECTION. Paper or live (Strategy control).
 """
 from datetime import date
 

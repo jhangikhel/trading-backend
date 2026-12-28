@@ -60,6 +60,14 @@ MIN_MINUTES_TO_EXPIRY = 10
 _lock = threading.Lock()  # one order at a time: netting reads then writes the position
 
 
+# the strategies that trade options live: a strategy's position is its own - no other order may add to it, and
+# a strategy never trades into a position it does not own (live_options.py checks before it sends anything)
+STRATEGY_SOURCES = ("daily_premium", "dp_overnight", "dp_trend2130", "iron_condor", "gold_condor", "twin_spreads")
+# what may still reduce or close a strategy's live position: by hand (Options page, kill switch), the
+# liquidation guard, option triggers / exit plans, the trade controls' leg levels
+CLOSERS = ("manual", "liq_guard", "option_trigger", "option_exit", "leg_level")
+
+
 class OptionsError(ValueError):
     """Refused request - the API returns its message as a 400."""
 
@@ -109,6 +117,19 @@ def _plan(pos, action, contracts):
         raise OptionsError(f"That would flip your {pos.side} position of {pos.contracts} contract(s). "
                            f"Close it first (at most {pos.contracts} contract(s) in this direction).")
     return ("close" if contracts == pos.contracts else "reduce"), pos.side
+
+
+def _check_owner(pos, effect, source):
+    """Live only: options_trading keeps one position per option, so an order on an option a strategy holds would
+    net into that strategy's trade (and a strategy's order into someone else's position)."""
+    if pos is None or (pos.source or "manual") == source:
+        return
+    if source in STRATEGY_SOURCES:
+        raise OptionsError(f"{pos.product_symbol} already has an open live position (#{pos.id}, {pos.source or 'manual'}): "
+                           f"a strategy only trades its own positions.")
+    if pos.source in STRATEGY_SOURCES and not (effect in ("reduce", "close") and source in CLOSERS):
+        raise OptionsError(f"{pos.product_symbol} is held by the {pos.source} strategy (live position #{pos.id}): "
+                           f"it can only be reduced or closed here, not added to.")
 
 
 def _check_new_exposure(pos, effect, contracts, mode):
@@ -185,6 +206,8 @@ def place_order(symbol, action, contracts, order_type="market", limit_price=None
         with db.begin() as conn:
             pos = _open_position(conn, mode, symbol)
         effect, new_side = _plan(pos, action, contracts)
+        if mode == "live":
+            _check_owner(pos, effect, source)
         _check_new_exposure(pos, effect, contracts, mode)
         if not skip_confirmation:
             _check_confirmation(mode, effect, new_side, confirm, phrase)

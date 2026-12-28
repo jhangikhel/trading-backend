@@ -721,6 +721,7 @@ def paper_balance():
     + the settled P&L of Iron condor, Gold condor, Daily Premium Overnight, DP Trend 21:30, Twin spreads and the
     paper Ask AI option trades (simulated on their own, listed under included).
     account_equity = without them: the number Daily Premium / Iron condor / Gold condor size their paper trades from.
+    Only trades placed in paper mode: a strategy's live trades are real Delta positions (the live account).
     separate is kept (empty) for older clients."""
     import db
     from sqlalchemy import func, select
@@ -732,10 +733,12 @@ def paper_balance():
     included, separate = [], []
     with db.begin() as conn:
         for label, table, where, into in (
-                ("Iron condor", ic, ic.c.status.in_(done), included),
-                ("Gold condor", gc, gc.c.status.in_(done), included),
-                ("DP Overnight", dp, dp.c.status.in_(done) & (dp.c.strategy == "overnight"), included),
-                ("DP Trend 21:30", dp, dp.c.status.in_(done) & (dp.c.strategy == "trend2130"), included),
+                ("Iron condor", ic, ic.c.status.in_(done) & (ic.c.mode == "paper"), included),
+                ("Gold condor", gc, gc.c.status.in_(done) & (gc.c.mode == "paper"), included),
+                ("DP Overnight", dp, dp.c.status.in_(done) & (dp.c.strategy == "overnight") & (dp.c.mode == "paper"),
+                 included),
+                ("DP Trend 21:30", dp, dp.c.status.in_(done) & (dp.c.strategy == "trend2130") & (dp.c.mode == "paper"),
+                 included),
                 ("Twin spreads", tw, tw.c.status.in_(done) & (tw.c.mode == "paper"), included),
                 ("Ask AI options", ai, ai.c.status.in_(done) & (ai.c.mode == "paper"), included)):
             n, pnl = conn.execute(select(func.count(), func.coalesce(func.sum(table.c.pnl_usd), 0.0)).where(where)).one()

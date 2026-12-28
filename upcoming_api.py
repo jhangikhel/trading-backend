@@ -14,14 +14,14 @@ what is already known about it:
   * fly   the same section with structure "fly" (Iron butterfly). The section trades ONE structure: the other one
           is listed with traded=false and no entries.
   * gc    Gold condor section (XAUT, expiry 16:00 UTC), same rules as the Iron condor section.
-  * overnight  Daily premium Overnight ETH call spread (daily_premium_overnight, paper only): 17:00, 17:30, 18:30 and
+  * overnight  Daily premium Overnight ETH call spread (daily_premium_overnight, paper or live): 17:00, 17:30, 18:30 and
           20:30 UTC (30-minute windows) on the option that expires the next day at 12:00 UTC.
-  * trend2130  Daily premium Trend 21:30 spreads (daily_premium_trend21, paper only): BTC and ETH at 16:00 UTC
+  * trend2130  Daily premium Trend 21:30 spreads (daily_premium_trend21, paper or live): BTC and ETH at 16:00 UTC
           (21:30 IST, 30-minute window) on the option that expires the next day at 12:00 UTC.
           Both run on their own switch: the same-day strategy's on/off, no-trade weekdays and losing-streak pause
           don't apply to them, so no skip is certain before their entry (the cheap-evening check, the trend side
           and the prices are known only then).
-  * ts    Twin spreads (twin_spreads, paper only, its own section): BTC and ETH at 10:00 UTC (15:30 IST, 30-minute
+  * ts    Twin spreads (twin_spreads, paper or live, its own section): BTC and ETH at 10:00 UTC (15:30 IST, 30-minute
           window), two spreads per coin (trend + counter) on the option that expires the same day at 12:00 UTC.
           A coin lists both spreads already taken in the window under "trades" (rule, status, id, note) and the
           first of them under "trade". Its own switch and spread switches only: no pause or weekday skip applies.
@@ -145,8 +145,12 @@ def _variant_entries(times, win, coins, expiry_hour, strategy):
     return out
 
 
+def _mode_note(s):
+    return "Live: real Delta orders. " if s.get("mode") == "live" else "Paper. "
+
+
 def overnight_entries(n, now=None):
-    """The next n entries of the Daily premium Overnight ETH call spread (four a night, paper only)."""
+    """The next n entries of the Daily premium Overnight ETH call spread (four a night, paper or live)."""
     s = ov.get_settings()
     now = now or datetime.now(timezone.utc)
     win = timedelta(minutes=ov.WINDOW_MIN)
@@ -154,31 +158,31 @@ def overnight_entries(n, now=None):
     times = [t for d in range(n // len(ov.ENTRIES) + 2) for t in ov._entry_times(day0 + timedelta(days=d))
              if t + win > now][:n]
     return {"key": "overnight", "name": "DP Overnight", "traded": True, "enabled": bool(s.get("enabled")),
-            "mode": "paper", "structure": "call_spread", "structure_name": "Call spread", "coins": [ov.U],
+            "mode": s["mode"], "structure": "call_spread", "structure_name": "Call spread", "coins": [ov.U],
             "window_min": ov.WINDOW_MIN, "entries": _variant_entries(times, win, [ov.U], ov.EXPIRY_HOUR, ov.STRATEGY),
             "pause": None,
-            "note": (f"Paper only. Trades only on a cheap evening (checked at each entry); the night's risk is split "
+            "note": (f"{_mode_note(s)}Trades only on a cheap evening (checked at each entry); the night's risk is split "
                      f"over its {len(ov.ENTRIES)} entries, each held to expiry.")}
 
 
 def trend21_entries(n, now=None):
-    """The next n entries of the Daily premium Trend 21:30 spreads (one a day per coin, paper only)."""
+    """The next n entries of the Daily premium Trend 21:30 spreads (one a day per coin, paper or live)."""
     s = t21.get_settings()
     now = now or datetime.now(timezone.utc)
     first = t21.next_entry(now)
     times = [first + timedelta(days=i) for i in range(n)]
     win = timedelta(minutes=t21.WINDOW_MIN)
     return {"key": "trend2130", "name": "DP Trend 21:30", "traded": True, "enabled": bool(s.get("enabled")),
-            "mode": "paper", "structure": "trend_spread", "structure_name": "Put or call spread (trend)",
+            "mode": s["mode"], "structure": "trend_spread", "structure_name": "Put or call spread (trend)",
             "coins": list(t21.COINS), "window_min": t21.WINDOW_MIN,
             "entries": _variant_entries(times, win, list(t21.COINS), t21.EXPIRY_HOUR, t21.STRATEGY),
             "pause": None,
-            "note": (f"Paper only. Sells a put spread when the price is above its 24-hour average, else a call spread; "
+            "note": (f"{_mode_note(s)}Sells a put spread when the price is above its 24-hour average, else a call spread; "
                      f"take profit at {t21.TP_X * 100:g}% of the credit, stop at {t21.STOP_X:g}x the credit.")}
 
 
 def ts_entries(n, now=None):
-    """The next n entries of Twin spreads (one a day at 10:00 UTC, two spreads per coin, paper only)."""
+    """The next n entries of Twin spreads (one a day at 10:00 UTC, two spreads per coin, paper or live)."""
     s = ts.get_settings()
     now = now or datetime.now(timezone.utc)
     first = ts.next_entry(now)
@@ -209,10 +213,10 @@ def ts_entries(n, now=None):
         out.append({"entry": _iso(t), "window_end": _iso(t + win), "entry_hour_utc": t.hour, "coins": coins_out})
     names = " + ".join(tsbt.RULE_NAMES[r] for r in rules) or "no spread switched on"
     return {"key": "ts", "name": "Twin spreads", "section": "Twin spreads", "traded": True,
-            "enabled": bool(s.get("enabled")) and bool(rules), "mode": "paper", "structure": "twin_spreads",
+            "enabled": bool(s.get("enabled")) and bool(rules), "mode": s["mode"], "structure": "twin_spreads",
             "structure_name": "Two credit spreads (trend + counter)", "coins": coins, "window_min": ts.WINDOW_MIN,
             "entries": out, "pause": None,
-            "note": (f"Paper only. {names} per coin on the option expiring the same day at 12:00 UTC; skipped when "
+            "note": (f"{_mode_note(s)}{names} per coin on the option expiring the same day at 12:00 UTC; skipped when "
                      f"IV/RV is under the minimum; held to expiry unless a stop closes it.")}
 
 
@@ -261,7 +265,7 @@ def section_views(sec, n, now=None, split=False):
     structure it trades gets the entries; else (Gold condor) one strategy whatever its structure."""
     s, entries, pause = condor_entries(sec, n, now)
     st = s.get("structure", "ic")
-    base = {"section": sec.title, "enabled": bool(s.get("enabled")), "mode": "paper", "structure": st,
+    base = {"section": sec.title, "enabled": bool(s.get("enabled")), "mode": s.get("mode") or "paper", "structure": st,
             "structure_name": STRUCT.get(st, st), "coins": [u for u in (s.get("coins") or sec.coins) if u in sec.coins],
             "window_min": icp.WINDOW_MIN}
     if not split:

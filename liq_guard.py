@@ -469,16 +469,17 @@ def _watch_paper_future(pos, price, s):
 # with no bought leg of the same type open is not estimated. The option
 # backtests apply the same rule (setting liq_close_at).
 def _paper_option_trades():
-    """(kind, trade) of every open paper options trade: Daily Premium (all
-    but live same-day trades, which the live watchdog reads from Delta),
-    Iron condor and Gold condor."""
+    """(kind, trade) of every open paper options trade: Daily Premium,
+    Iron condor, Gold condor, Twin spreads. Trades placed in live mode are
+    real Delta positions: the live watchdog reads those from Delta."""
     import trade_controls as tc
     out = []
     for kind in tc.KINDS:
         T = tc._table(kind)
         with db.begin() as conn:
             rows = conn.execute(select(T).where(T.c.status.in_(("open", "stop_hedge")))).all()
-        out += [(kind, t) for t in rows if tc._live(kind, t) and tc._leg_mode(kind, t) != "live"]
+        out += [(kind, t) for t in rows if tc._live(kind, t) and tc._leg_mode(kind, t) != "live"
+                and getattr(t, "mode", None) != "live"]
     return out
 
 
@@ -649,15 +650,19 @@ def _live_short_options():
                                                            option_positions.c.contracts > 0)).all()
 
 
-def _dp_trade_of(position_id):
-    """The open live Daily Premium trade holding this option position, or None."""
-    from db import dp_trades
-    with db.begin() as conn:
-        rows = conn.execute(select(dp_trades).where(dp_trades.c.status == "open", dp_trades.c.mode == "live")).all()
-    for t in rows:
-        if any(l.get("position_id") == position_id for l in (t.legs or [])):
-            return t
-    return None
+def _trade_of(position_id):
+    """(kind, trade) of the open live options trade holding this option
+    position (Daily Premium and its overnight / 21:30 trend trades, Iron
+    condor, Gold condor, Twin spreads), or (None, None)."""
+    import trade_controls as tc
+    for kind in tc.KINDS:
+        T = tc._table(kind)
+        with db.begin() as conn:
+            rows = conn.execute(select(T).where(T.c.status.in_(("open", "stop_hedge")), T.c.mode == "live")).all()
+        for t in rows:
+            if any(l.get("position_id") == position_id for l in (t.legs or [])):
+                return kind, t
+    return None, None
 
 
 def _spread_width(t, short_leg):
@@ -669,12 +674,15 @@ def _spread_width(t, short_leg):
     return min(abs(float(l["strike"]) - float(short_leg["strike"])) for l in longs)
 
 
-def _close_option(row, t, why, kind):
+def _close_option(row, owner, why, kind):
+    """Closes a short option: the whole trade holding it (owner = (trade kind,
+    trade) from _trade_of), or only the short when no trade holds it."""
     symbol = row.product_symbol
+    tkind, t = owner
     try:
         if t is not None:
-            r = _close_options_trade("dp", t, why)
-            done = f"Daily Premium trade #{t.id} closed: {r.get('message')}"
+            r = _close_options_trade(tkind, t, why)
+            done = f"{'Daily Premium' if tkind == 'dp' else tkind.upper()} trade #{t.id} closed: {r.get('message')}"
             ok = True
         else:
             import options_trading as ot
@@ -699,7 +707,8 @@ def _watch_option(row, dpos, s):
     liq = _num(dpos.get("liquidation_price"))
     if not (mark and liq) or liq <= entry:
         return
-    t = _dp_trade_of(row.id)
+    owner = _trade_of(row.id)
+    t = owner[1]
     opened = row.opened_at if row.opened_at.tzinfo else row.opened_at.replace(tzinfo=timezone.utc)
     if (t is not None and row.id not in _option_checked
             and datetime.now(timezone.utc) - opened < timedelta(minutes=NEW_OPTION_MINUTES)):
@@ -708,13 +717,13 @@ def _watch_option(row, dpos, s):
         if width:
             need = entry + s["buffer_x"] * max(width - entry, 0)
             if liq < need:
-                _close_option(row, t, f"short leg liquidation price {liq:g} is under {need:g} (entry {entry:g} + "
+                _close_option(row, owner, f"short leg liquidation price {liq:g} is under {need:g} (entry {entry:g} + "
                                       f"{s['buffer_x']:g}x the {width:g} spread width less the premium)", "entry_too_close")
                 return
         _option_checked.add(row.id)
     used = _used_share("short", entry, mark, liq)
     if used is not None and used >= s["close_at"]:
-        _close_option(row, t, f"short leg mark {mark:g} has used {used * 100:.0f}% of the way from the entry {entry:g} "
+        _close_option(row, owner, f"short leg mark {mark:g} has used {used * 100:.0f}% of the way from the entry {entry:g} "
                               f"to the liquidation price {liq:g} (closes at {s['close_at'] * 100:.0f}%)",
                       "near_liquidation")
 

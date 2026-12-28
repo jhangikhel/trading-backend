@@ -129,8 +129,8 @@ def strategy_plans(u):
 
 
 def _ts_views(u):
-    """Twin spreads' two spreads on `u` (trend + counter, paper only), each as a plan of its own."""
-    name = "Twin spreads (paper)"
+    """Twin spreads' two spreads on `u` (trend + counter, in the strategy's mode), each as a plan of its own."""
+    name = f"Twin spreads ({ts.get_settings().get('mode') or 'paper'})"
     try:
         p = ts.plan(u)
     except Exception as e:

@@ -1,6 +1,6 @@
 """
-Daily Premium - overnight ETH call spread (PAPER ONLY)
-======================================================
+Daily Premium - overnight ETH call spread (paper or live)
+=========================================================
 Up to four extra trades a night next to the same-day strategy (daily_premium.py):
   * 17:00, 17:30, 18:30 and 20:30 UTC (22:30, 23:00, 00:00 and 02:00 IST): sell
     an ETH call spread on the option that expires the next day at 12:00 UTC
@@ -20,18 +20,28 @@ Up to four extra trades a night next to the same-day strategy (daily_premium.py)
   * Held to expiry - no stop, no take profit (the tests showed both cost more
     than they save). The maximum loss is fixed by the bought strike.
 
-The trade is kept only in dp_trades (strategy="overnight"): options_trading
-nets positions by symbol, and tomorrow's same-day trades use the same expiry,
-so shared strikes would be merged. Fills are the live bid/ask; no order is
-ever sent to the exchange and the result is not part of the account P&L.
+Paper or live (the "mode" setting, Strategy control; going live needs the
+phrase SELL OPTIONS and a saved exchange API key). The trade is kept in
+dp_trades (strategy="overnight"). Paper: fills are the live bid/ask, no order is
+sent and nothing is written to the option positions (options_trading nets
+positions by symbol, and tomorrow's same-day trades use the same expiry). Live
+(live_options.py): both legs are real orders (bought call first; one that does
+not fill in full undoes the other - the trade is "failed"), never on an option
+that already has an open live position; sized from the live balance; every
+close is a real order and the P&L and fees are the live positions'. Delta
+settles the options (options_trading.settle_expired); a leg closed outside the
+strategy (Options page, kill switch, liquidation guard) is booked at that
+position's exit price. A trade keeps the mode it opened in.
 """
 import statistics
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, insert, select, update
 
+import app_logger
 import daily_premium_bt as bt
 import db
+import live_options as lv
 import options_market as om
 import risk_manager as rm
 from db import dp_settings, dp_trades
@@ -48,7 +58,9 @@ SHORT_AT, LONG_AT = 0.5, 1.5    # strikes of the cheap-evening check (premium_z 
 BUY_AT = 1.25            # the call actually bought: nearest spot + 1.25 x the expected move
 Z_WINDOW, Z_MIN = 60, 11
 SETTINGS_ID = 2          # dp_settings row (1 = the same-day strategy)
-DEFAULTS = {"enabled": False, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 500}   # per night
+DEFAULTS = {"enabled": False, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 500,   # per night
+            "mode": "paper"}     # paper / live (Strategy control)
+SOURCE = lv.SOURCES["overnight"]   # the live orders' source
 
 # credit / expected move of the last qualifying evenings in the backtest, per entry time (UTC)
 SEED_Z = {
@@ -133,6 +145,8 @@ def _load():
         row = conn.execute(select(dp_settings.c.settings).where(dp_settings.c.id == SETTINGS_ID)).first()
     d = row.settings if row and isinstance(row.settings, dict) else {}
     s = {k: d.get(k, v) for k, v in DEFAULTS.items()}
+    if s["mode"] not in lv.MODES:
+        s["mode"] = "paper"
     z = d.get("z") or {}
     if isinstance(z, list):              # saved before there were several entry times
         z = {"17:00": z}
@@ -154,7 +168,11 @@ def get_settings():
 
 
 def save_settings(updates):
+    """mode: paper / live - going live needs updates["phrase"] and a saved API key (live_options.check_mode)."""
     s, z, exists = _load()
+    cur = dict(s)
+    if updates.get("mode") is not None:
+        s["mode"] = lv.clean_mode(updates["mode"])
     if updates.get("enabled") is not None:
         s["enabled"] = bool(updates["enabled"])
     if updates.get("risk_pct") is not None:
@@ -167,6 +185,7 @@ def save_settings(updates):
         if v is not None and float(v) < 10:
             raise ValueError("Max loss per night must be at least $10 (or empty for no limit).")
         s["max_loss_usd"] = None if v is None else float(v)
+    lv.check_mode(cur, s, updates.get("phrase"))
     _store(s, z, exists)
     rm.log_decision(U, "DAILY_PREMIUM_SETTINGS", f"Overnight ETH call spread settings: {s}", s, strategy="daily_premium")
     return s
@@ -180,9 +199,15 @@ def _record_z(entry, day, z):
 
 
 # ---------------------------------------------------------------- the plan
-def _capital():
+def _capital(mode="paper"):
+    """Daily premium's capital_pct of the account: paper equity, or the live account's available balance (None
+    when it can't be read)."""
     import daily_premium as dp
-    eq = dp.account_equity("paper")[0] or 0
+    eq = dp.account_equity(mode)[0]
+    if eq is None:
+        if mode == "live":
+            return None
+        eq = 0
     return eq * float(dp.get_settings().get("capital_pct", 50)) / 100
 
 
@@ -245,7 +270,7 @@ def plan(now=None):
     day = exp.strftime("%Y-%m-%d")
     s, hist, _ = _load()
     p = {"underlying": U, "entry_time": entry.isoformat(), "trade_day": day, "expiry": exp.isoformat(),
-         "z": None, "median_z": None, "problems": [], "legs": []}
+         "z": None, "median_z": None, "problems": [], "legs": [], "mode": s["mode"]}
     iso = next((e["expiry"] for e in om.expiries(U)
                 if datetime.fromisoformat(e["expiry"].replace("Z", "+00:00")) == exp), None)
     if iso is None:
@@ -295,7 +320,9 @@ def plan(now=None):
         return p
     fee1 = bt.fee(spot, bid, U) + bt.fee(spot, ask, U)
     loss1 = (width - credit + fee1) * cv
-    capital = p["capital"] = _capital()       # stored with the trade (capital_usd)
+    capital = p["capital"] = _capital(s["mode"])       # stored with the trade (capital_usd)
+    if capital is None:
+        raise NotReady("The live balance could not be read.")
     budget = capital * float(s["risk_pct"]) / 100
     if s["max_loss_usd"]:
         budget = min(budget, float(s["max_loss_usd"]))
@@ -313,17 +340,17 @@ def plan(now=None):
 
 
 # ---------------------------------------------------------------- entry
-def _insert(entry, day, status, p, note=None):
+def _insert(entry, day, status, p, note=None, mode="paper"):
     with db.begin() as conn:
         r = conn.execute(insert(dp_trades).values(
-            underlying=U, trade_day=day, entry_hour=entry.hour, entry_minute=entry.minute, mode="paper",
+            underlying=U, trade_day=day, entry_hour=entry.hour, entry_minute=entry.minute, mode=mode,
             status=status, strategy=STRATEGY,
             expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
             max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), capital_usd=p.get("capital"),
             note=note, opened_at=db.now_utc(),
-            closed_at=None if status == "open" else db.now_utc()))
+            closed_at=None if status in ("open", "opening") else db.now_utc()))
         return r.inserted_primary_key[0]
 
 
@@ -355,10 +382,25 @@ def _enter(now):
 
 
 def _open(start, day, p, note=None):
-    """Book the plan p (no problems) as the open paper trade of entry `start`; (trade id, log text)."""
-    tid = _insert(start, day, "open", p, note)
+    """Open the plan p (no problems) as the trade of entry `start`. Paper: booked at the plan's prices. Live: a
+    row "opening", then the real orders (live_options.open_trade): "open" with the legs as filled, or "skipped" /
+    "failed" with the reason in its note. (trade id, log text)."""
+    mode = p.get("mode") or "paper"
+    if mode == "live":
+        tid = _insert(start, day, "opening", p, note, mode="live")
+        legs, why = lv.open_trade(dp_trades, tid, U, p, SOURCE, f"Overnight ETH call spread #{tid}")
+        if why:
+            text = f"Overnight ETH call spread #{tid} (live) not opened: {why}"
+            rm.log_decision(U, "DAILY_PREMIUM_SKIP", text, {"trade_id": tid, "trade_now": bool(note)},
+                            strategy="daily_premium")
+            return tid, text
+        with db.begin() as conn:
+            t = conn.execute(select(dp_trades).where(dp_trades.c.id == tid)).first()
+        p = {**p, "legs": legs, "max_loss_usd": t.max_loss_usd}
+    else:
+        tid = _insert(start, day, "open", p, note)
     lo, sh = p["legs"]
-    text = (f"Overnight ETH call spread #{tid} (paper): sold {sh['strike']:g} @ {sh['price']}, bought "
+    text = (f"Overnight ETH call spread #{tid} ({mode}): sold {sh['strike']:g} @ {sh['price']}, bought "
             f"{lo['strike']:g} @ {lo['price']}, {p['lots']} contracts, max loss {p['max_loss_usd']:.2f} USD")
     rm.log_decision(U, "DAILY_PREMIUM_OPEN", text, {"trade_id": tid, "capital": p.get("capital"),
                                                     "trade_now": bool(note)}, strategy="daily_premium")
@@ -372,8 +414,12 @@ def _entry_now(r, now, age):
     entry's history (that is the entry time's figure). (status, message, trade ids)."""
     import entry_now as en
     slot = en._utc(r.entry)
-    if not get_settings()["enabled"]:
+    s = get_settings()
+    if not s["enabled"]:
         return "skipped", "DP Overnight is off: nothing was opened.", None
+    if (r.mode or "paper") != s["mode"]:
+        return "skipped", (f"DP Overnight is now {s['mode']}, the request was for {r.mode or 'paper'}: nothing was "
+                           f"opened."), None
     if r.underlying != U:
         return "skipped", f"DP Overnight trades {U} only: nothing was opened.", None
     start = next_entry(now)
@@ -400,7 +446,7 @@ def _entry_now(r, now, age):
     who = f"by {r.requested_by}, " if r.requested_by else ""
     note = f"Trade now ({who}{now:%d %b %H:%M} UTC): the {start:%d %b %H:%M} UTC entry taken early."
     tid, text = _open(start, day, p, note)
-    return "done", f"{note} {text}", [tid]
+    return lv.entry_status(dp_trades, [tid]), f"{note} {text}", [tid]
 
 
 # ---------------------------------------------------------------- exit
@@ -418,13 +464,16 @@ def _finish(t, status, spot, exits, note=None):
         pnl += (l["price"] - x if l["action"] == "sell" else x - l["price"]) * cv * lots
         fees += (bt.fee(t.spot, l["price"], U) + bt.fee(s, x, U)) * cv * lots
         legs.append({**l, "exit_price": x, "exit_spot": s})
+    result = pnl - fees
+    if t.mode == "live":                  # as filled: the live positions' P&L and fees (Delta's settlement included)
+        result, fees = lv.totals(legs)
     with db.begin() as conn:
         n = conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status == "open").values(
-            status=status, legs=legs, pnl_usd=pnl - fees, fees_usd=fees, note=note, closed_at=db.now_utc())).rowcount
+            status=status, legs=legs, pnl_usd=result, fees_usd=fees, note=note, closed_at=db.now_utc())).rowcount
     if n:
-        rm.log_decision(U, "DAILY_PREMIUM_DONE", f"Overnight ETH call spread #{t.id} {status}: P&L {pnl - fees:.2f} USD",
-                        {"trade_id": t.id, "pnl": pnl - fees}, strategy="daily_premium")
-    return pnl - fees
+        rm.log_decision(U, "DAILY_PREMIUM_DONE", f"Overnight ETH call spread #{t.id} {status}: P&L {result:.2f} USD",
+                        {"trade_id": t.id, "pnl": result}, strategy="daily_premium")
+    return result
 
 
 def settle_price(expiry):
@@ -441,20 +490,72 @@ def _utc(d):
     return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
 
 
+def _sync_live(t):
+    """A live trade: its legs whose positions are no longer open (Delta's settlement, via
+    options_trading.settle_expired, or closed on the Options page, by the kill switch or the liquidation guard)
+    are booked at those positions' exit prices; all of them = the trade is done."""
+    legs = [l for l in t.legs if l.get("exit_price") is None]
+    g = lv.gone(legs)
+    if not g:
+        return
+    spot = om.spot(U) or t.spot
+    prices = {n: x["price"] for n, x in g.items()}
+    if len(g) == len(legs):
+        expired = all(x["expired"] for x in g.values())
+        _finish(t, "expired" if expired else "closed", spot, prices, "ETH settled (Delta's settlement)" if expired
+                else "Closed outside the strategy (Options page, kill switch or liquidation guard).")
+        return
+    new = [{**l, "exit_price": prices[l["leg"]], "exit_spot": spot} if l["leg"] in prices and l.get("exit_price") is None
+           else l for l in t.legs]
+    note = ((t.note + " ") if t.note else "") + f"{', '.join(sorted(g))} closed outside the strategy."
+    with db.begin() as conn:
+        conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status == "open").values(
+            legs=new, fees_usd=lv.totals(new)[1], note=note))
+
+
 def _settle(now):
     with db.begin() as conn:
         rows = conn.execute(select(dp_trades).where(dp_trades.c.strategy == STRATEGY, dp_trades.c.status == "open")).all()
     for t in rows:
+        if t.mode == "live":          # Delta settles it; booked from its positions
+            _sync_live(t)
+            continue
         if now < _utc(t.expiry) + timedelta(minutes=SETTLE_DELAY_MIN):
             continue
         px = settle_price(_utc(t.expiry))
         _finish(t, "expired", px, {l["leg"]: max(px - l["strike"], 0.0) for l in t.legs}, f"ETH settled at {px:,.2f}")
 
 
+def _live_close(t, names, why):
+    """Live: real orders closing the legs `names` (live_options.close_legs, the sold leg first): {leg name: price}.
+    When one could not be closed in full, the legs that were are saved with the trade and ValueError says what
+    is still open."""
+    got, err = lv.close_legs(t.legs, {n: None for n in names}, SOURCE, f"Overnight ETH call spread #{t.id}: {why}")
+    done = {n: r["price"] for n, r in got.items() if r["full"]}
+    if err:
+        if done:
+            spot = om.spot(U) or t.spot
+            legs = [{**l, "exit_price": float(done[l["leg"]]), "exit_spot": spot}
+                    if l["leg"] in done and l.get("exit_price") is None else l for l in t.legs]
+            with db.begin() as conn:
+                conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status == "open").values(
+                    legs=legs, fees_usd=lv.totals(legs)[1]))
+        msg = f"Overnight ETH call spread #{t.id} (live) {why}: could not close every leg - {err}"
+        rm.log_decision(U, "DAILY_PREMIUM_ERROR", msg, {"trade_id": t.id}, strategy="daily_premium")
+        app_logger.log_error("daily_premium", msg)
+        raise ValueError(msg)
+    return done
+
+
 def close_trade(t, why="manual"):
-    """Close an open paper trade at the live bid/ask. t = its dp_trades row."""
+    """Close an open trade (paper: at the live bid/ask; live: real orders). t = its dp_trades row."""
     if datetime.now(timezone.utc) >= _utc(t.expiry):
         raise ValueError("The option has expired; the trade settles by itself within a few minutes.")
+    if t.mode == "live":
+        names = {l["leg"] for l in t.legs if l.get("exit_price") is None}
+        exits = _live_close(t, names, why) if names else {}
+        pnl = _finish(t, "closed", om.spot(U) or t.spot, exits, why)
+        return {"ok": True, "message": f"Overnight ETH call spread #{t.id} closed (live): P&L {pnl:.2f} USD"}
     q = om.tickers(U)
     ask_leg = lambda l: (q.get(l["symbol"]) or {})
     exits = {}
@@ -471,17 +572,20 @@ def close_trade(t, why="manual"):
 
 
 def close_legs(t, names, why="manual"):
-    """Close some legs of an open paper trade at the live bid/ask; the trade stays open with the rest.
-    The closed legs get exit_price / exit_spot; _finish books them when the trade ends."""
+    """Close some legs of an open trade (paper: at the live bid/ask; live: real orders); the trade stays open with
+    the rest. The closed legs get exit_price / exit_spot; _finish books them when the trade ends."""
     if datetime.now(timezone.utc) >= _utc(t.expiry):
         raise ValueError("The option has expired; the trade settles by itself within a few minutes.")
-    q = om.tickers(U)
+    todo = {l["leg"] for l in t.legs if l["leg"] in names and l.get("exit_price") is None}
+    live = _live_close(t, todo, why) if t.mode == "live" and todo else None
+    q = om.tickers(U) if live is None else {}
     spot = om.spot(U) or t.spot
     legs, done = [], []
     for l in t.legs:
-        if l["leg"] in names and l.get("exit_price") is None:
-            x = (q.get(l["symbol"]) or {}).get("ask" if l["action"] == "sell" else "bid")
-            if l["action"] == "sell" and not x:
+        if l["leg"] in todo:
+            x = live[l["leg"]] if live is not None else (q.get(l["symbol"]) or {}).get(
+                "ask" if l["action"] == "sell" else "bid")
+            if l["action"] == "sell" and not x and live is None:
                 raise ValueError("No seller for the sold option right now - try again in a minute.")
             l = {**l, "exit_price": float(x or 0.0), "exit_spot": spot}
             done.append(f"{l['action']} {l['strike']:g} @ {l['exit_price']:g}")
@@ -491,10 +595,10 @@ def close_legs(t, names, why="manual"):
     note = ((t.note + " ") if t.note else "") + f"{why}: closed {', '.join(done)} at ETH {spot:,.2f}."
     with db.begin() as conn:
         conn.execute(update(dp_trades).where(dp_trades.c.id == t.id, dp_trades.c.status == "open").values(
-            legs=legs, note=note))
+            legs=legs, note=note, **({"fees_usd": lv.totals(legs)[1]} if t.mode == "live" else {})))
     rm.log_decision(U, "DAILY_PREMIUM_CLOSE", f"Overnight ETH call spread #{t.id}: {note}", {"trade_id": t.id},
                     strategy="daily_premium")
-    return {"ok": True, "message": f"Overnight ETH call spread #{t.id}: closed {', '.join(done)} (paper)."}
+    return {"ok": True, "message": f"Overnight ETH call spread #{t.id}: closed {', '.join(done)} ({t.mode or 'paper'})."}
 
 
 def run_pass(now=None):
@@ -515,7 +619,7 @@ def info():
     opened = [{"id": r.id, "entry": r.opened_at and _utc(r.opened_at).isoformat(), "lots": r.lots, "spot": r.spot,
                "credit": r.credit, "legs": r.legs, "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd}
               for r in sorted(rows, key=lambda r: r.id) if r.status == "open"]
-    return {"settings": s, "mode": "paper", "next_entry": next_entry().isoformat(),
+    return {"settings": s, "mode": s["mode"], "next_entry": next_entry().isoformat(),
             "entries": [t.isoformat() for t in _entry_times(datetime.now(timezone.utc))],
             "open": len(opened), "open_trades": opened,
             "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),

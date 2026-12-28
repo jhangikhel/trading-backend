@@ -593,10 +593,10 @@ REVIEW_SCHEMA = _obj({
 SECTION_TEXT = {
     "dp": "Daily premium: an automated strategy that sells option premium on BTC / ETH (credit spreads and iron "
           "condors that expire the same day), with Overnight and Trend 21:30 variants.",
-    "ic": "Iron condor: an automated paper strategy that opens iron condors or iron butterflies on BTC / ETH options "
+    "ic": "Iron condor: an automated paper or live strategy that opens iron condors or iron butterflies on BTC / ETH options "
           "in the evening (IST) and holds them to the next expiry unless a stop, target or adjustment closes them.",
-    "gc": "Gold condor: the Iron condor strategy on Gold (XAUT) options, paper only.",
-    "ts": "Twin spreads: an automated paper strategy that sells two same-day credit spreads on BTC / ETH at 15:30 IST "
+    "gc": "Gold condor: the Iron condor strategy on Gold (XAUT) options, paper or live (Strategy control).",
+    "ts": "Twin spreads: an automated paper or live strategy that sells two same-day credit spreads on BTC / ETH at 15:30 IST "
           "(a Trend spread on the side the price moves away from and a Counter spread on the other side), held to "
           "the 17:30 IST expiry, skipped when options are cheap against the price's recent moves (IV/RV under 0.65).",
     "zones": "Zones: discretionary futures trades the trader takes by hand from supply / demand zones on the chart "

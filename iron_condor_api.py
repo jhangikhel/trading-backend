@@ -70,6 +70,12 @@ class SettingsIn(BaseModel):
     double_after_losses: Optional[bool] = None   # 2x after 3 losses (loss_double.py)
 
 
+class SaveIn(SettingsIn):
+    """The settings page's save: the settings, and paper / live (Strategy control)."""
+    mode: Optional[str] = None                 # paper / live (real Delta orders)
+    phrase: Optional[str] = None               # "SELL OPTIONS": needed to switch it on in live mode
+
+
 class CloseIn(BaseModel):
     confirm: bool = False
 
@@ -82,6 +88,7 @@ def backtest_settings(sec, body):
         settings = sec.clean_settings(over, sec.get_settings())
     except ValueError as e:
         raise HTTPException(400, str(e))
+    settings.pop("mode", None)                 # a backtest is the same in paper and live
     settings["lots_cap"] = sec.lots_cap(settings)
     return settings
 
@@ -150,10 +157,13 @@ def build_router(sec, prefix, tag, history_from, coin_example):
     def get_status():
         return sec.status()
 
-    @router.put("/settings", summary=f"Change the {name} settings (paper only)")
-    def put_settings(body: SettingsIn):
+    @router.put("/settings", summary=f"Change the {name} settings (mode live = real Delta orders; switching it on "
+                                     f"live needs phrase SELL OPTIONS)")
+    def put_settings(body: SaveIn):
         try:
             return sec.save_settings(body.model_dump(exclude_unset=True))
+        except PermissionError as e:
+            raise HTTPException(403, str(e))
         except ValueError as e:
             raise HTTPException(400, str(e))
 

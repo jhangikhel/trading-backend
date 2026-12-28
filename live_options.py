@@ -1,0 +1,269 @@
+"""
+Live orders for the options strategies that trade paper or live (Strategy control)
+==================================================================================
+DP Overnight (daily_premium_overnight), DP 21:30 trend (daily_premium_trend21), Iron condor and Gold condor
+(iron_condor_paper.CondorSection), Twin spreads (twin_spreads). Each keeps its trades in its own table, as in
+paper; in live mode every leg is also a real order on Delta Exchange (options_trading.place_order, mode
+"live", source = the strategy's name below), and the trade's P&L and fees are those of its live positions.
+
+  * Going live needs the phrase "SELL OPTIONS" (the strategies sell options) and a saved exchange API key
+    (check_mode), as Daily premium.
+  * Opening (open_legs): bought legs first, so a sold option is never held without its cover; every leg must
+    fill in full (immediate-or-cancel limit orders, 10% past the touch); otherwise every leg that filled is
+    closed again (20% past the touch) and the trade is "failed" - "COULD NOT UNDO" in its note when that
+    failed too (close those on the Options page). Before any order: no leg may be an option that already has
+    an open live position (any source: options_trading keeps one position per option and mode, so two
+    trades on one option would net) and no leg may exceed the Risk management 'max option contracts';
+    otherwise nothing is sent and the trade is "skipped".
+  * Closing (close_legs): sold legs first; a bought leg is not sold while a sold leg it covers could not be
+    bought back. Each leg is closed with up to three immediate-or-cancel orders (10%, 20%, 35% past the
+    touch). A leg whose position was already closed (by hand on the Options page, the kill switch, the
+    liquidation guard, Delta's settlement) counts as closed at that position's exit price.
+  * Settlement: Delta settles expired options itself; options_trading.settle_expired closes their positions
+    (status "expired", the settlement value) and the strategy books its trade from them (gone()).
+  * P&L (totals): realized P&L less every fee of the trade's positions - the real fills, fees and settlement.
+"""
+from sqlalchemy import select
+
+import app_logger
+import credential_store as cs
+import db
+import options_trading as ot
+import risk_manager as rm
+from db import option_positions
+
+LIVE_PHRASE = "SELL OPTIONS"
+SOURCES = {"overnight": "dp_overnight", "trend2130": "dp_trend2130", "iron_condor": "iron_condor",
+           "gold_condor": "gold_condor", "twin_spreads": "twin_spreads"}
+OPEN_SLIP, UNDO_SLIPS, CLOSE_SLIPS = 10, (20, 35), (10, 20, 35)
+MODES = ("paper", "live")
+
+
+class LiveSkip(Exception):
+    """Nothing was sent: the trade can't be opened live now (the message says why)."""
+
+
+class LiveError(Exception):
+    """Orders went wrong. legs = the legs still held (filled and not undone), for the trade's record."""
+
+    def __init__(self, msg, legs=None):
+        super().__init__(msg)
+        self.legs = legs or []
+
+
+# ---------------------------------------------------------------- settings
+def clean_mode(v):
+    v = str(v or "").strip().lower()
+    if v not in MODES:
+        raise ValueError("Mode must be paper or live.")
+    return v
+
+
+def check_mode(cur, new, phrase):
+    """Switching a strategy to live (mode live and on, when it was not both before) needs the phrase and a saved
+    exchange API key: PermissionError / ValueError (the API's 403 / 400), as Daily premium."""
+    going_live = new.get("mode") == "live" and new.get("enabled") and not (
+        cur.get("mode") == "live" and cur.get("enabled"))
+    if not going_live:
+        return
+    if (phrase or "").strip().upper() != LIVE_PHRASE:
+        raise PermissionError(f"Live trading sells real options. Type '{LIVE_PHRASE}' to confirm.")
+    if not cs.load_credentials():
+        raise ValueError("No exchange API key saved - add it on the Exchange settings page first.")
+
+
+def live_balance():
+    """(available USD balance of the live account, None) or (None, reason)."""
+    import daily_premium as dp
+    eq, src = dp.account_equity("live")
+    return (eq, None) if eq is not None else (None, f"the live balance could not be read ({src})")
+
+
+def lots_cap():
+    return int(rm.get_config().get("max_option_contracts", 10))
+
+
+# ---------------------------------------------------------------- positions
+def _open_row(conn, symbol):
+    return conn.execute(select(option_positions).where(
+        option_positions.c.mode == "live", option_positions.c.status == "open",
+        option_positions.c.product_symbol == symbol)).first()
+
+
+def _rows(ids):
+    ids = [i for i in ids if i]
+    if not ids:
+        return {}
+    with db.begin() as conn:
+        return {r.id: r for r in conn.execute(select(option_positions).where(option_positions.c.id.in_(ids))).all()}
+
+
+def conflict(legs, lots):
+    """Why these legs can't be opened live now (nothing is sent then), or None."""
+    limit = lots_cap()
+    if lots > limit:
+        return (f"{lots} contracts is more than the {limit} allowed per option position (Risk management "
+                f"'max option contracts').")
+    with db.begin() as conn:
+        for l in legs:
+            pos = _open_row(conn, l["symbol"])
+            if pos is not None:
+                return (f"{l['symbol']} already has an open live position (#{pos.id}, {pos.side} {pos.contracts}, "
+                        f"{pos.source or 'manual'}): two trades on one option would net into one position.")
+    return None
+
+
+def totals(legs):
+    """(P&L, fees) in USD of the live positions of these legs: realized P&L less every fee (entry, closes;
+    Delta's settlement is in the realized P&L). A position still open counts at its entry price."""
+    rows = _rows({l.get("position_id") for l in legs or []})
+    fees = sum(r.fees or 0 for r in rows.values())
+    return sum(r.realized_pnl or 0 for r in rows.values()) - fees, fees
+
+
+def gone(legs):
+    """{leg name: {"price", "expired"}} of these (open) legs whose live position is no longer open: closed
+    outside the strategy or settled by Delta (options_trading.settle_expired)."""
+    rows = _rows([l.get("position_id") for l in legs])
+    out = {}
+    for l in legs:
+        r = rows.get(l.get("position_id"))
+        if r is not None and r.status != "open":
+            out[l["leg"]] = {"price": float(r.exit_price or 0), "expired": r.status == "expired"}
+    return out
+
+
+# ---------------------------------------------------------------- orders
+def _order(l, action, n, source, note, slips):
+    """Up to len(slips) immediate-or-cancel orders until n contracts filled: (filled, average price, fees, error)."""
+    got, cash, fees, err = 0, 0.0, 0.0, None
+    for slip in slips:
+        try:
+            r = ot.place_order(l["symbol"], action, n - got, source=source, mode="live", note=note,
+                               skip_confirmation=True, slippage_pct=slip)
+        except Exception as e:
+            err = str(e)
+            break
+        f = r.get("fill")
+        if f and f.get("contracts"):
+            got += int(f["contracts"])
+            cash += float(f["price"]) * int(f["contracts"])
+            fees += float(f.get("fee") or 0)
+        if got >= n:
+            return got, cash / got, fees, None
+        err = r.get("message") or "nothing filled"
+    return got, (cash / got if got else None), fees, err
+
+
+def open_legs(legs, lots, source, note):
+    """Opens every leg (bought ones first) with `lots` contracts. Returns the legs as filled: price = the
+    average fill price, fee_usd, position_id, contracts. LiveSkip: nothing was sent; LiveError: a leg did not
+    fill in full - the ones that did were closed again (the error's legs: those that could not be)."""
+    why = conflict(legs, lots)
+    if why:
+        raise LiveSkip(why)
+    filled, failure = {}, None
+    for i in sorted(range(len(legs)), key=lambda i: legs[i]["action"] != "buy"):
+        l = legs[i]
+        try:
+            r = ot.place_order(l["symbol"], l["action"], lots, source=source, mode="live", note=note,
+                               skip_confirmation=True, slippage_pct=OPEN_SLIP)
+        except Exception as e:
+            failure = f"{l['leg']} {l['symbol']}: {e}"
+            break
+        f = r.get("fill") or {}
+        got = int(f.get("contracts") or 0)
+        if got:
+            filled[i] = {**l, "contracts": got, "price": float(f["price"]), "fee_usd": float(f.get("fee") or 0),
+                         "position_id": (r.get("position") or {}).get("id")}
+        if got < lots:
+            failure = f"{l['leg']} {l['symbol']}: {got} of {lots} filled"
+            break
+    if failure is None:
+        return [filled[i] for i in range(len(legs))]
+    left, bad = [], []
+    for l in sorted(filled.values(), key=lambda l: l["action"] != "sell"):     # sold ones first
+        n, _, _, err = _order(l, "buy" if l["action"] == "sell" else "sell", l["contracts"], source,
+                              f"{note} (undo)", UNDO_SLIPS)
+        if n < l["contracts"]:
+            bad.append(f"{l['symbol']} ({l['contracts'] - n} of {l['contracts']}): {err}")
+            left.append({**l, "contracts": l["contracts"] - n})
+    text = (f"Not opened - {failure}. Undid {len(filled) - len(left)} leg(s)."
+            + (f" COULD NOT UNDO: {'; '.join(bad)} - close these on the Options page." if bad else ""))
+    (app_logger.log_error if bad else app_logger.log_warning)(source, text)
+    raise LiveError(text, left)
+
+
+def close_legs(legs, want, source, note):
+    """Closes legs of a live trade. want = {leg name: contracts to close, None = all it holds}. Sold legs first;
+    once a sold leg can't be closed in full, no bought leg is sold. Returns (done, error): done = {leg name:
+    {"contracts", "price", "fee", "full", "gone"}} for every leg with something closed (gone: its position was
+    already closed elsewhere - price = that position's exit price); error = what went wrong, or None."""
+    rows = _rows([l.get("position_id") for l in legs if l["leg"] in want])
+    done = {}
+    for l in sorted((l for l in legs if l["leg"] in want), key=lambda l: l["action"] != "sell"):
+        r = rows.get(l.get("position_id"))
+        if r is None or r.status != "open" or r.contracts <= 0:
+            done[l["leg"]] = {"contracts": want[l["leg"]] or l.get("contracts"), "full": True, "gone": True,
+                              "price": float(r.exit_price or 0) if r is not None else 0.0, "fee": 0.0}
+            continue
+        n = min(int(want[l["leg"]] or r.contracts), int(r.contracts))
+        got, price, fees, err = _order(l, "buy" if l["action"] == "sell" else "sell", n, source, note, CLOSE_SLIPS)
+        if got:
+            done[l["leg"]] = {"contracts": got, "price": price, "fee": fees, "full": got >= n, "gone": False}
+        if got < n:
+            msg = f"{l['symbol']}: {got} of {n} closed ({err})"
+            if l["action"] == "sell":
+                return done, msg + " - the bought legs are kept until it is."
+            app_logger.log_error(source, f"Live close: {msg}")
+            return done, msg
+    return done, None
+
+
+# ---------------------------------------------------------------- a strategy's live entry
+def open_trade(T, tid, u, p, source, label):
+    """Places the orders of the plan p for trade `tid` of table T (inserted with status "opening" - so a crash
+    mid-way leaves a record, and the entry is not taken twice), then saves it: "open" with the legs as filled
+    (credit, fees and max loss / profit from the real fills), or "skipped" (nothing sent) / "failed" with the
+    reason in its note. (legs as filled, None) or (None, reason)."""
+    import daily_premium_bt as bt
+    now = db.now_utc()
+    with db.begin() as conn:
+        note = conn.execute(select(T.c.note).where(T.c.id == tid)).scalar()
+    lots = int(p["lots"])
+    try:
+        legs = open_legs(p["legs"], lots, source, label)
+    except LiveSkip as e:
+        why = f"Not opened (live) - {e}"
+        with db.begin() as conn:
+            conn.execute(T.update().where(T.c.id == tid).values(
+                status="skipped", note=" ".join(x for x in (note, why) if x), closed_at=now))
+        return None, why
+    except LiveError as e:
+        with db.begin() as conn:
+            conn.execute(T.update().where(T.c.id == tid).values(
+                status="failed", legs=e.legs or None, note=" ".join(x for x in (note, str(e)) if x), closed_at=now))
+        return None, str(e)
+    credit = sum(l["price"] if l["action"] == "sell" else -l["price"] for l in legs)
+    fees = sum(l["fee_usd"] for l in legs)
+    cv = bt.CONTRACT_VALUE[u]
+    worse = (float(p.get("credit") or credit) - credit) * cv * lots + fees - float(p.get("entry_fees") or 0)
+    values = {"status": "open", "legs": legs, "credit": credit, "fees_usd": fees}
+    if p.get("max_loss_usd") is not None:
+        values["max_loss_usd"] = float(p["max_loss_usd"]) + worse
+    if p.get("max_profit_usd") is not None:
+        values["max_profit_usd"] = float(p["max_profit_usd"]) - worse
+    with db.begin() as conn:
+        conn.execute(T.update().where(T.c.id == tid).values(**values))
+    return legs, None
+
+
+def entry_status(T, ids):
+    """Trade now's result (entry_now.py) from the trades' rows: "done" when one opened, else "failed" (orders
+    went wrong) or "skipped"."""
+    ids = [i for i in ids or [] if i]
+    if not ids:
+        return "skipped"
+    with db.begin() as conn:
+        got = {r.status for r in conn.execute(select(T.c.status).where(T.c.id.in_(ids))).all()}
+    return "done" if got - {"failed", "skipped"} else "failed" if "failed" in got else "skipped"

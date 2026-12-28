@@ -12,7 +12,8 @@ so it never races the scheduled entry:
     entry again at its time. Daily premium only: when the option sold now is not the entry's (between the day's
     last entry and 45 minutes before 12:00 UTC the preview prices today's option, the next entry tomorrow's), it
     is an extra trade of today and the next entry still runs;
-  * in the strategy's own mode: Daily premium can be live (real Delta orders), the others are paper only. The mode
+  * in the strategy's own mode: paper, or live (real Delta orders: Daily premium and the options strategies
+    switched to live on Strategy control - DP Overnight, DP Trend 21:30, Iron condor, Gold condor, Twin spreads). The mode
     confirmed when it was pressed must still be the strategy's, or nothing is opened.
 A request no loop took within TIMEOUT_S (the API down or the strategy's loop not running) is dropped as expired.
 Trades it opened are ordinary trades of the strategy (managed, stopped and settled as usual); their note starts

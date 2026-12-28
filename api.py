@@ -320,7 +320,7 @@ app.include_router(pa_levels_api.router)  # /trading/pa-levels (top bar: Price A
 app.include_router(upcoming_api.router)  # /trading/upcoming-trades (Open trades: next entries of DP, condors, Gold)
 app.include_router(ask_ai_api.router)  # /ask-ai (Ask AI page: the AI's read of BTC / ETH / Gold options, nearest expiry)
 app.include_router(closed_trades_api.router)  # /reports/closed-trades/pdf (Overview -> Closed option trades: PDF)
-app.include_router(twin_spreads_api.router)  # /twin-spreads (paper only: two same-day spreads at 10:00 UTC)
+app.include_router(twin_spreads_api.router)  # /twin-spreads (paper or live: two same-day spreads at 10:00 UTC)
 app.include_router(trading_router)
 
 
@@ -427,7 +427,7 @@ def _resume_trading_scheduler():
     # Capital used of Daily premium / condor trades from before it was recorded (delta_margin.py),
     # worked out in the background from Delta's margin rates.
     delta_margin.start_backfill()
-    # Twin spreads (paper only): its own background thread, apart from the price loop above.
+    # Twin spreads (paper or live): its own background thread, apart from the price loop above.
     try:
         twin_spreads.start()
     except Exception as e:

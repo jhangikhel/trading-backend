@@ -1,5 +1,5 @@
 """
-Twin spreads endpoints (twin_spreads.py / twin_spreads_bt.py) - a paper-only strategy with its own section
+Twin spreads endpoints (twin_spreads.py / twin_spreads_bt.py) - paper or live (the mode setting), with its own section
 
   GET  /twin-spreads/status                  settings, next entry, open trades, results so far
   PUT  /twin-spreads/settings                change settings
@@ -53,6 +53,8 @@ class SettingsIn(BaseModel):
     default_sl_atr: Optional[float] = None  # null or 0 = no default stop-loss
     roll_delta: Optional[float] = None      # null or 0 = no roll of the trend spread
     capital_usd: Optional[float] = None
+    mode: Optional[str] = None              # paper / live (real Delta orders)
+    phrase: Optional[str] = None            # "SELL OPTIONS": needed to switch it on in live mode
 
 
 class CloseIn(BaseModel):
@@ -87,7 +89,9 @@ def backtest_settings(rules: BacktestRulesIn):
     over = rules.model_dump(exclude_unset=True, exclude={"from_date", "to_date", "share_pct"})
     if over.get("min_iv_rv") == 0:
         over["min_iv_rv"] = None
-    return tb.clean_settings(over, ts.get_settings())
+    s = tb.clean_settings(over, ts.get_settings())
+    s.pop("mode", None)                     # a backtest is the same in paper and live
+    return s
 
 
 @router.get("/status", summary="Twin spreads settings, next entry, open trades and results so far")
@@ -95,10 +99,13 @@ def get_status():
     return ts.info()
 
 
-@router.put("/settings", summary="Change Twin spreads settings")
+@router.put("/settings", summary="Change Twin spreads settings (mode live = real Delta orders; switching it on "
+                                   "live needs phrase SELL OPTIONS)")
 def put_settings(body: SettingsIn):
     try:
         return ts.save_settings(body.model_dump(exclude_unset=True))
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
 

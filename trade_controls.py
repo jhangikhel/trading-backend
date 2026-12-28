@@ -42,6 +42,7 @@ import db
 import dp_stop
 import gold_condor_paper as gcp
 import iron_condor_paper as icp
+import live_options as lopt
 import options_market as om
 import options_trading as ot
 import risk_manager as rm
@@ -606,7 +607,7 @@ def _trade_brief(kind, t):
     exp = t.expiry
     left_h = round((_utc(exp) - _now()).total_seconds() / 3600, 1) if exp else None
     strategy = (f"{CONDORS[kind].title} section" if kind in CONDORS else
-                f"Twin spreads ({tsbt.RULE_NAMES.get(t.rule, t.rule)}, paper)" if kind == "ts" else
+                f"Twin spreads ({tsbt.RULE_NAMES.get(t.rule, t.rule)}, {t.mode or 'paper'})" if kind == "ts" else
                 f"Daily Premium ({t.strategy or 'same-day'})")
     return {"strategy": strategy,
             "coin": t.underlying, "structure": getattr(t, "structure", None) or _spread_type(t),
@@ -789,11 +790,14 @@ def _close_t21(t, which, label, why):
     keep = {l["leg"]: t21._left(l, t.lots) for l in t.legs if l["action"] != which}
     if not any(t21._left(l, t.lots) > 0 for l in t.legs if l["action"] == which):
         raise ControlError(f"The {label} leg is already closed.")
-    exits = t21._live_exits(t)
+    try:
+        exits = t21._exits_now(t, f"{why} ({label} leg)", keep)     # live: real orders
+    except ValueError as e:
+        raise ControlError(str(e))
     status = "stop_hedge" if any(keep.values()) else "closed"
     note = ((t.note + " ") if t.note else "") + f"{why}: {label} leg closed" + (", the other leg held." if keep else ".")
     pnl = t21._finish(t, status, om.spot(t.underlying) or t.spot, exits, note, keep=keep)
-    return {"ok": True, "message": f"21:30 {t.underlying} trend spread #{t.id}: {label} leg closed (paper)"
+    return {"ok": True, "message": f"21:30 {t.underlying} trend spread #{t.id}: {label} leg closed ({t.mode or 'paper'})"
                                    + ("" if status == "stop_hedge" else f", trade closed: P&L {pnl:.2f} USD")}
 
 
@@ -806,7 +810,13 @@ def _close_condor(kind, t, which, label, why, names=None):
     if names == {l["leg"] for l in open_legs}:
         return sec.close_trade(t.id, f"{why} ({label} legs).")
     spot = om.spot(t.underlying) or t.spot
-    legs, _, fees = icp._book(t, icp._exit_prices(t, names), spot)
+    try:
+        prices = sec.exits(t, names, spot, f"{why} ({label} legs)")     # live: real orders
+    except ValueError as e:
+        raise ControlError(str(e))
+    legs, _, fees = icp._book(t, prices, spot)
+    if t.mode == "live":
+        fees = lopt.totals(legs)[1]
     note = ((t.note + " ") if t.note else "") + f"{why}: {label} legs closed at {t.underlying} {spot:,.2f}."
     with db.begin() as conn:
         T = sec.trades_t
@@ -815,7 +825,7 @@ def _close_condor(kind, t, which, label, why, names=None):
     if n:
         rm.log_decision(t.underlying, f"{sec.act}_ADJUST", f"{sec.title} {t.underlying} #{t.id}: {note}",
                         {"trade_id": t.id, "which": which}, strategy=sec.key)
-    return {"ok": bool(n), "message": f"{sec.title} {t.underlying} #{t.id}: {label} legs closed (paper)"}
+    return {"ok": bool(n), "message": f"{sec.title} {t.underlying} #{t.id}: {label} legs closed ({t.mode or 'paper'})"}
 
 
 def _close_ts(t, which, label, why, names=None):
@@ -857,9 +867,11 @@ def _paper_pnl(t, marks, spot):
 
 
 def live_pnl(kind, t):
+    """Open P&L in USD. Live trades (Daily Premium same-day, and every strategy trade placed in live mode): from
+    their option positions - realized less fees, the open contracts at the mark. Paper: _paper_pnl."""
     q = om.tickers(t.underlying)
     marks = {s: (x or {}).get("mark") for s, x in q.items()}
-    if kind == "dp" and not t.strategy:
+    if (kind == "dp" and not t.strategy) or getattr(t, "mode", None) == "live":
         total = 0.0
         for p in dp._leg_positions(t):
             total += (p.realized_pnl or 0) - (p.fees or 0)

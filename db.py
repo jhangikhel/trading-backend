@@ -761,7 +761,7 @@ ai_trades = Table(
 )
 
 
-# Iron Condor section (iron_condor_paper.py): evening iron condors / butterflies on BTC/ETH, paper only.
+# Iron Condor section (iron_condor_paper.py): evening iron condors / butterflies on BTC/ETH, paper or live.
 ic_settings = Table(
     "ic_settings", metadata,
     Column("id", Integer, primary_key=True),                 # 1 = the paper strategy
@@ -776,7 +776,7 @@ ic_trades = Table(
     Column("trade_day", String(10), nullable=False),          # UTC date of the expiry
     Column("entry_hour", Integer, nullable=True),             # UTC entry hour
     Column("structure", String(8), nullable=True),            # ic (iron condor) / fly (iron butterfly)
-    Column("mode", String(10), nullable=False),               # paper
+    Column("mode", String(10), nullable=False),               # paper / live
     Column("status", String(12), nullable=False),             # open / take_profit / stop_loss / expired / closed / skipped
     Column("expiry", UtcDateTime, nullable=True),
     Column("lots", Integer, nullable=True),
@@ -809,7 +809,7 @@ ic_trades = Table(
 )
 
 
-# Gold Condor section (gold_condor_paper.py): the same engine on Gold (XAUT) only, paper only.
+# Gold Condor section (gold_condor_paper.py): the same engine on Gold (XAUT) only, paper or live.
 # Same columns as ic_settings / ic_trades.
 gc_settings = Table(
     "gc_settings", metadata,
@@ -825,7 +825,7 @@ gc_trades = Table(
     Column("trade_day", String(10), nullable=False),          # UTC date of the expiry
     Column("entry_hour", Integer, nullable=True),             # UTC entry hour
     Column("structure", String(8), nullable=True),            # ic (iron condor) / fly (iron butterfly)
-    Column("mode", String(10), nullable=False),               # paper
+    Column("mode", String(10), nullable=False),               # paper / live
     Column("status", String(12), nullable=False),             # open / take_profit / stop_loss / expired / closed / skipped
     Column("expiry", UtcDateTime, nullable=True),
     Column("lots", Integer, nullable=True),
@@ -859,9 +859,9 @@ gc_trades = Table(
 
 
 # Twin spreads section (twin_spreads.py): two same-day credit spreads on BTC and ETH at 10:00 UTC, held to the
-# 12:00 UTC expiry, paper only. Trend spread: sells the side the price is not going (puts above the 24 h
+# 12:00 UTC expiry, paper or live (mode). Trend spread: sells the side the price is not going (puts above the 24 h
 # average); Counter spread: sells the other side. Skipped when IV/RV is under the setting. Own tables, so the
-# trades never net with other strategies' legs and stay out of the paper balance.
+# trades never net with other strategies' legs and stay out of the paper balance (live: real Delta positions).
 ts_settings = Table(
     "ts_settings", metadata,
     Column("id", Integer, primary_key=True),                 # 1 = the paper strategy
@@ -876,7 +876,7 @@ ts_trades = Table(
     Column("trade_day", String(10), nullable=False),          # UTC date of the expiry
     Column("rule", String(8), nullable=False),                # trend / counter
     Column("side", String(4), nullable=True),                 # call / put (the side sold)
-    Column("mode", String(10), nullable=False),               # paper
+    Column("mode", String(10), nullable=False),               # paper / live
     Column("status", String(12), nullable=False),             # open / expired / closed / skipped
     Column("entry_hour", Integer, nullable=True),             # UTC entry hour (10)
     Column("expiry", UtcDateTime, nullable=True),

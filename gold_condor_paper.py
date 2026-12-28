@@ -1,6 +1,6 @@
 """
 Gold condor - the iron condor / iron butterfly section for Gold only (XAUT options on
-Delta Exchange), paper only: no real order is ever sent.
+Delta Exchange), paper or live (Strategy control; live = real orders, live_options.py).
 
 Same engine and rules as the BTC/ETH Iron condor (iron_condor_paper.CondorSection;
 backtest iron_condor_bt.run_backtest(..., section=SECTION)), with its own settings,
@@ -40,7 +40,8 @@ contract is 0.001 oz, so a butterfly risks only ~$0.04 per contract and a trade 
 hundreds of them: Gold's contracts are capped by its own max_lots (1000) only, not by
 the Risk management 'max option contracts' (10 by default, sized for BTC/ETH contracts),
 which would cut every Gold trade to ~$0.40 of risk (+0.5% instead of +85% in the test).
-Paper only - if Gold ever trades real orders, that cap must apply again.
+In live mode that cap applies again (real orders: CondorSection.lots_cap), so a live Gold trade is
+at most 'max option contracts' contracts - raise it on Risk management for a useful size.
 """
 import iron_condor_paper as icp
 from db import gc_settings, gc_trades

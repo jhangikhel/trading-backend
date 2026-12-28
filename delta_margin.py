@@ -2,7 +2,7 @@
 checks or blocks a trade).
 
 Live trades: Delta's own figure, the `margin` of each open position (GET /v2/positions/margined).
-Twin spreads trades (one row per spread) are paper only for now: always the estimate.
+Strategy trades placed in live mode (DP Overnight, DP Trend 21:30, Iron condor, Gold condor, Twin spreads) too.
 The liquidation guard's live pass reads the positions every 15 s; refresh_live() stores their margin
 at most once a minute on the futures position, the option position and the Daily premium / condor /
 Ask AI trade that holds them. The last read stays on the trade after it closes.

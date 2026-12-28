@@ -1,6 +1,6 @@
 """
-Iron Condor section - evening iron condor / iron butterfly (PAPER ONLY)
-=======================================================================
+Iron Condor section - evening iron condor / iron butterfly (paper or live)
+==========================================================================
 One trade per coin (BTC, ETH) a day, on Delta's daily option:
   * Entry at entry_hour_utc (default 16:00 UTC = 21:30 IST). An evening entry
     (13-17 UTC) takes the option that expires the next day at 12:00 UTC (17:30
@@ -85,8 +85,15 @@ The engine is CondorSection: one per section, with its coins, option expiry,
 tested defaults, tables and running state. SECTION below is the BTC/ETH Iron
 Condor section; gold_condor_paper.py makes the Gold one with the same rules.
 
-Trades are kept in ic_trades. Fills are the live bid/ask; no order is ever sent
-to the exchange and the result is not part of the account P&L.
+Trades are kept in ic_trades. Paper or live (setting "mode", Strategy control; going live
+needs the phrase SELL OPTIONS and a saved API key). Paper: fills are the live bid/ask, no
+order is sent and the result is not part of the account P&L. Live (live_options.py): every
+leg is a real order on Delta (source = the section's key), bought legs first, a leg that
+does not fill undoes the others; exits are real orders (sold legs first); Delta settles the
+expiry itself and the trade is booked from its positions (P&L and fees as filled). Live
+sizing: the capital comes from account_usd capped by the live balance (the live balance
+when empty), and the Risk management 'max option contracts' caps every section, Gold too.
+Each trade keeps the mode it opened in until it is done.
 """
 import json
 import math
@@ -101,6 +108,7 @@ from sqlalchemy import insert, select, update
 import app_logger
 import daily_premium_bt as bt
 import db
+import live_options as lv
 import loss_double as ld
 import options_market as om
 import risk_manager as rm
@@ -444,12 +452,18 @@ def settle_legs(t, now):
     return px, {l["leg"]: _intrinsic(l, px) for l in legs}, "index"
 
 
-def strategy_capital(s):
+def strategy_capital(s, live=False):
     """What a trade's size comes from: capital_pct of account_usd (a fixed amount, $1,000 by default, as the
     backtest sizes from its start capital and not from results), or of the paper account's balance now when
-    account_usd is empty. Shared with the backtest page (iron_condor_api)."""
+    account_usd is empty. Shared with the backtest page (iron_condor_api). live: of the live account's available
+    balance instead, and account_usd never more than that balance; None when the balance can't be read."""
     base = float(s.get("account_usd") or 0)
-    if not base:
+    if live:
+        eq, _ = lv.live_balance()
+        if eq is None:
+            return None
+        base = min(base, eq) if base else eq
+    elif not base:
         import daily_premium as dp
         base = dp.account_equity("paper")[0] or 0
     return base * float(s["capital_pct"]) / 100
@@ -497,7 +511,7 @@ def entry_start(s, now):
 
 
 class CondorSection:
-    """One paper condor section: its coins (one daily option expiry hour for all of them), tested defaults,
+    """One condor section (paper or live): its coins (one daily option expiry hour for all of them), tested defaults,
     tables and running state. The rules are the functions above, shared by every section."""
 
     def __init__(self, key, title, coins, expiry_hour, entry_hours, defaults, limits, keep_on_upgrade,
@@ -526,8 +540,9 @@ class CondorSection:
     def lots_cap(self, s):
         """Max contracts per leg, live and in the backtest: max_lots and the Risk management
         max_option_contracts - or only max_lots when the section has its own cap (Gold: one contract
-        is 0.001 oz, so a cap sized for BTC/ETH contracts would cut every trade to ~$0.40 of risk)."""
-        return int(s["max_lots"]) if self.own_lots_cap else _lots_cap(s)
+        is 0.001 oz, so a cap sized for BTC/ETH contracts would cut every trade to ~$0.40 of risk) and
+        trades paper. Real orders (mode live) always have the Risk management cap."""
+        return int(s["max_lots"]) if self.own_lots_cap and s.get("mode") != "live" else _lots_cap(s)
 
     def _log(self, symbol, what, msg, details=None):
         rm.log_decision(symbol, f"{self.act}_{what}", msg, details, strategy=self.key)
@@ -538,6 +553,7 @@ class CondorSection:
         with db.begin() as conn:
             row = conn.execute(select(st.c.settings).where(st.c.id == 1)).first()
         d = row.settings if row and isinstance(row.settings, dict) else {}
+        mode = d.get("mode") if d.get("mode") in lv.MODES else "paper"     # never reset by a rules upgrade
         old = int(d.get("rules_version") or 1)
         if row is not None and old < self.rules_version:
             changes = [self.rule_changes.get(v) for v in range(old + 1, self.rules_version + 1)]
@@ -545,7 +561,7 @@ class CondorSection:
                 d = {k: x for k, x in d.items() if k != "rules_version" and not any(k in c for c in changes)}
             else:               # older rules: the new tested defaults apply
                 d = {k: d[k] for k in self.keep_on_upgrade if k in d}
-        return {k: d.get(k, v) for k, v in self.defaults.items()}, row is not None
+        return {**{k: d.get(k, v) for k, v in self.defaults.items()}, "mode": mode}, row is not None
 
     def get_settings(self):
         return self._load()[0]
@@ -554,6 +570,9 @@ class CondorSection:
         """base + the valid updates; ValueError on a bad value. Shared with the backtest."""
         s = dict(base)
         for k, v in (updates or {}).items():
+            if k == "mode" and v is not None:
+                s[k] = lv.clean_mode(v)
+                continue
             if k not in self.defaults or k == "rules_version":
                 continue
             if k in OPTIONAL and v in (None, "", 0):
@@ -600,8 +619,13 @@ class CondorSection:
         return s
 
     def save_settings(self, updates):
+        """updates may carry "phrase": switching to live (mode live and on) needs SELL OPTIONS and a saved
+        API key (live_options.check_mode: PermissionError / ValueError)."""
+        updates = dict(updates or {})
+        phrase = updates.pop("phrase", None)
         cur, exists = self._load()
         s = self.clean_settings(updates, cur)
+        lv.check_mode(cur, s, phrase)
         st = self.settings_t
         with db.begin() as conn:
             if exists:
@@ -614,8 +638,9 @@ class CondorSection:
         return s
 
     def reset_settings(self):
-        """Back to the tested defaults; On/Off is kept."""
-        return self.save_settings({**self.defaults, "enabled": self.get_settings()["enabled"]})
+        """Back to the tested defaults; On/Off and Paper/Live are kept (a reset never starts or stops real trading)."""
+        cur = self.get_settings()
+        return self.save_settings({**self.defaults, "enabled": cur["enabled"], "mode": cur["mode"]})
 
     # ------------------------------------------------------------ the plan
     def expiry_for(self, entry):
@@ -694,7 +719,10 @@ class CondorSection:
             p["problems"].append("No usable credit at live prices.")
             return p
         loss1 = (width - credit + fee1) * cv
-        capital = strategy_capital(s)
+        capital = strategy_capital(s, live=s.get("mode") == "live")
+        if capital is None:
+            p["problems"].append(f"Live: {lv.live_balance()[1]}.")
+            return p
         by_risk = int(capital * float(s["risk_pct"]) / 100 / loss1)
 
         def capped(n):      # the $ cap (max loss per trade), the contracts cap, then IV sizing after every cap
@@ -734,17 +762,18 @@ class CondorSection:
 
     # ------------------------------------------------------------ entry
     def _insert(self, u, day, status, p, s, note=None):
+        live = status in ("open", "opening")
         with db.begin() as conn:
             r = conn.execute(insert(self.trades_t).values(
                 underlying=u, trade_day=day, entry_hour=int(s["entry_hour_utc"]), structure=s["structure"],
-                mode="paper", status=status, expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
+                mode=s.get("mode") or "paper", status=status, expiry=datetime.fromisoformat(p["expiry"]) if p.get("expiry") else None,
                 lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
                 legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
                 max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), adjustments=0, note=note,
                 capital_usd=p.get("capital"),
-                plock=trail_rules.enabled(self.key) if status == "open" else None,
-                loss_double=True if status == "open" and p.get("loss_double") else None,
-                opened_at=db.now_utc(), closed_at=None if status == "open" else db.now_utc()))
+                plock=trail_rules.enabled(self.key) if live else None,
+                loss_double=True if live and p.get("loss_double") else None,
+                opened_at=db.now_utc(), closed_at=None if live else db.now_utc()))
             return r.inserted_primary_key[0]
 
     def _skip(self, u, day, p, s, note):
@@ -791,13 +820,24 @@ class CondorSection:
         self._open(u, day, p, s, now)
 
     def _open(self, u, day, p, s, now, note=None):
-        """Book the plan p (no problems) as the paper trade of `day`; note (Trade now) goes before its size note."""
-        tid = self._insert(u, day, "open", p, s,
-                           " ".join(x for x in (note, p.get("double_note"), p.get("size_note")) if x) or None)
+        """Book the plan p (no problems) as the trade of `day` in the section's mode (live: real orders first -
+        live_options.open_trade); note (Trade now) goes before its 2x and size notes. (trade id, log text)."""
+        mode = s.get("mode") or "paper"
+        note = " ".join(x for x in (note, p.get("double_note"), p.get("size_note")) if x) or None
+        if mode == "live":
+            tid = self._insert(u, day, "opening", p, s, note)
+            legs, err = lv.open_trade(self.trades_t, tid, u, p, self.key, f"{self.title} {u} #{tid}")
+            if legs is None:
+                text = f"{self.title} {u} #{tid} (live): {err}"
+                self._log(u, "FAILED" if "Undid" in err else "SKIP", text, {"trade_id": tid})
+                return tid, text
+            p = {**p, "legs": legs}
+        else:
+            tid = self._insert(u, day, "open", p, s, note)
         self._checked[tid] = int(now.timestamp()) // bt.BAR      # first check on the next candle
         legs = ", ".join(f"{l['action']} {l['strike']:g}{'C' if l['leg'].endswith('call') else 'P'} @ {l['price']:,.2f}"
                          for l in p["legs"])
-        text = (f"{STRUCTURES[s['structure']]} {u} #{tid} (paper): {legs}; {p['lots']} contracts, "
+        text = (f"{STRUCTURES[s['structure']]} {u} #{tid} ({mode}): {legs}; {p['lots']} contracts, "
                 f"max loss {p['max_loss_usd']:.2f} USD"
                 + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else "")
                 + (f"; {p['double_note']}" if p.get("double_note") else "")
@@ -821,6 +861,9 @@ class CondorSection:
         u, slot = r.underlying, en._utc(r.entry)
         if not s["enabled"]:
             return "skipped", f"The {self.title} section is off: nothing was opened.", None
+        if (r.mode or "paper") != s["mode"]:
+            return "skipped", (f"The {self.title} section trades {s['mode']} now, not {r.mode} as confirmed: "
+                               f"nothing was opened."), None
         key = self.trade_now_key(s)
         if r.strategy != key:
             return "skipped", (f"The {self.title} section trades {STRUCTURES.get(s.get('structure'), key)} now: "
@@ -872,12 +915,38 @@ class CondorSection:
         who = f"by {r.requested_by}, " if r.requested_by else ""
         note = f"Trade now ({who}{now:%d %b %H:%M} UTC): the {start:%d %b %H:%M} UTC entry taken early."
         tid, text = self._open(u, day, p, s, now, note)
-        return "done", f"{note} {text}", [tid]
+        T = self.trades_t
+        with db.begin() as conn:
+            st = conn.execute(select(T.c.status).where(T.c.id == tid)).scalar()
+        return ("done" if st == "open" else "failed" if st == "failed" else "skipped"), f"{note} {text}", [tid]
 
     # ------------------------------------------------------------ exit
+    def exits(self, t, names, spot, why):
+        """{leg name: price} to book the legs `names` at. Paper: the live bid/ask. Live: real orders
+        (live_options.close_legs); when a leg could not be closed, the legs that were are saved with the trade
+        and ValueError says what is still open."""
+        if t.mode != "live":
+            return _exit_prices(t, names)
+        got, err = lv.close_legs(t.legs, {n: None for n in names}, self.key, f"{self.title} #{t.id}: {why}")
+        done = {n: r["price"] for n, r in got.items() if r["full"]}
+        if err:
+            if done:
+                legs, _, _ = _book(t, done, spot)
+                T = self.trades_t
+                with db.begin() as conn:
+                    conn.execute(update(T).where(T.c.id == t.id, T.c.status == "open").values(
+                        legs=legs, fees_usd=lv.totals(legs)[1]))
+            msg = f"{self.title} {t.underlying} #{t.id} (live) {why}: could not close every leg - {err}"
+            self._log(t.underlying, "ERROR", msg, {"trade_id": t.id})
+            app_logger.log_error(self.key, msg)
+            raise ValueError(msg)
+        return done
+
     def _adjust(self, t, side, spot):
         names = {f"short_{side}", f"long_{side}"}
-        legs, pnl, fees = _book(t, _exit_prices(t, names), spot)
+        legs, pnl, fees = _book(t, self.exits(t, names, spot, f"{side} side bought back"), spot)
+        if t.mode == "live":
+            fees = lv.totals(legs)[1]
         sh = next(l for l in t.legs if l["leg"] == f"short_{side}")
         note = ((t.note + " ") if t.note else "") + (
             f"{side.capitalize()} side bought back at {t.underlying} {spot:,.2f} (short strike {sh['strike']:g}).")
@@ -891,6 +960,8 @@ class CondorSection:
 
     def _finish(self, t, status, spot, prices, why):
         legs, pnl, fees = _book(t, prices, spot)
+        if t.mode == "live":                  # as filled: the live positions' P&L and fees
+            pnl, fees = lv.totals(legs)
         note = ((t.note + " ") if t.note else "") + why
         T = self.trades_t
         with db.begin() as conn:
@@ -905,6 +976,10 @@ class CondorSection:
     def _manage(self, t, now, s):
         """Settle an expired trade, or check take profit, stop and adjustment of a running one."""
         u, exp = t.underlying, _utc(t.expiry)
+        if t.mode == "live":
+            t = self._sync_live(t, now)
+            if t is None:
+                return
         if now >= exp:
             if now < exp + timedelta(minutes=SETTLE_DELAY_MIN):
                 return
@@ -929,10 +1004,11 @@ class CondorSection:
         tp, sl = float(s["tp"] or 0), float(s["sl"] or 0)
         open_names = {l["leg"] for l in _open_legs(t)}
         if tp and pnl >= tp * t.credit:
-            self._finish(t, "take_profit", spot, _exit_prices(t, open_names),
+            self._finish(t, "take_profit", spot, self.exits(t, open_names, spot, "take profit"),
                          f"Take profit: the profit reached {tp:.0%} of the credit.")
         elif sl and pnl <= -sl * t.credit:
-            self._finish(t, "stop_loss", spot, _exit_prices(t, open_names), f"Stop-loss: the loss reached {sl:g} x the credit.")
+            self._finish(t, "stop_loss", spot, self.exits(t, open_names, spot, "stop-loss"),
+                         f"Stop-loss: the loss reached {sl:g} x the credit.")
         elif tp and sl and t.plock and self._profit_lock(t, pnl):
             pass                          # closed by the profit lock
         elif s["adjust"] == "close" and (exp - now).total_seconds() > LAST_HOUR:
@@ -952,12 +1028,42 @@ class CondorSection:
         if not close:
             return False
         open_names = {l["leg"] for l in _open_legs(t)}
-        self._finish(t, "take_profit", om.spot(t.underlying), _exit_prices(t, open_names),
+        spot = om.spot(t.underlying)
+        self._finish(t, "take_profit", spot, self.exits(t, open_names, spot, "profit lock"),
                      trail_rules.lock_text(best, pnl / t.credit if t.credit else 0.0) + ".")
         return True
 
+    def _sync_live(self, t, now):
+        """A live trade's legs whose positions are no longer open (Delta's settlement, or closed on the Options
+        page, by the kill switch or the liquidation guard) are booked at those positions' exit prices; all of
+        them = the trade is done. The trade as it is now, or None when it is done or still waiting for Delta's
+        settlement after expiry."""
+        legs = _open_legs(t)
+        g = lv.gone(legs)
+        exp = _utc(t.expiry)
+        spot = om.spot(t.underlying) or t.spot
+        if g and len(g) == len(legs):
+            expired = all(x["expired"] for x in g.values())
+            self._finish(t, "expired" if expired else "closed", spot, {n: x["price"] for n, x in g.items()},
+                         f"{t.underlying} settled (Delta's settlement)." if expired else
+                         "Closed outside the strategy (Options page, kill switch or liquidation guard).")
+            return None
+        if g:
+            new, _, _ = _book(t, {n: x["price"] for n, x in g.items()}, spot)
+            note = ((t.note + " ") if t.note else "") + f"{', '.join(sorted(g))} closed outside the strategy."
+            T = self.trades_t
+            with db.begin() as conn:
+                conn.execute(update(T).where(T.c.id == t.id, T.c.status == "open").values(
+                    legs=new, fees_usd=lv.totals(new)[1], note=note))
+                t = conn.execute(select(T).where(T.c.id == t.id)).first()
+            if t is None or t.status != "open":
+                return None
+        if now >= exp:
+            return None                   # Delta settles the options (options_trading.settle_expired), then booked here
+        return t
+
     def close_trade(self, tid, why="Closed by hand."):
-        """Close an open paper trade at the live bid/ask."""
+        """Close an open trade: paper at the live bid/ask, live with real orders."""
         T = self.trades_t
         with db.begin() as conn:
             t = conn.execute(select(T).where(T.c.id == tid)).first()
@@ -967,9 +1073,9 @@ class CondorSection:
             raise ValueError(f"Trade #{tid} is {t.status}")
         if datetime.now(timezone.utc) >= _utc(t.expiry):
             raise ValueError("The options have expired; the trade settles by itself within a few minutes.")
-        pnl = self._finish(t, "closed", om.spot(t.underlying) or t.spot,
-                           _exit_prices(t, {l["leg"] for l in _open_legs(t)}), why)
-        return {"ok": True, "message": f"{self.title} {t.underlying} #{tid} closed (paper): P&L {pnl:.2f} USD"}
+        spot = om.spot(t.underlying) or t.spot
+        pnl = self._finish(t, "closed", spot, self.exits(t, {l["leg"] for l in _open_legs(t)}, spot, why), why)
+        return {"ok": True, "message": f"{self.title} {t.underlying} #{tid} closed ({t.mode}): P&L {pnl:.2f} USD"}
 
     # ------------------------------------------------------------ losing-streak pause
     def _pause_key(self, s, day):
@@ -1159,7 +1265,7 @@ class CondorSection:
         import delta_margin   # Capital used of trades opened before it was recorded
         delta_margin.fill_trades(T, opens)
         nxt = self.next_entry(s)
-        return {"settings": s, "defaults": self.defaults, "mode": "paper", "coins": list(self.coins),
+        return {"settings": s, "defaults": self.defaults, "mode": s["mode"], "coins": list(self.coins),
                 "expiry_hour_utc": self.expiry_hour, "entry_hours_utc": list(self.entry_hours),
                 "next_entry": nxt.isoformat(), "next_expiry": self.expiry_for(nxt).isoformat(),
                 "last_check": self._last.get("checked_at"),
