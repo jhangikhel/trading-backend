@@ -3,7 +3,6 @@ closed), the slot's next 2 trades take 2x the contracts (then the usual caps: ma
 the daily limit), whatever they end on; after those 2 it is 1x again, and the count starts over from the trade
 after them (the 2x trades' own losses don't count). Never more than 2x. A slot is one strategy's coin at one
 entry time (BTC and ETH apart). The strategy's double_after_losses setting: on by default for Daily premium,
-entry time (BTC and ETH apart). The strategy's double_after_losses setting: on by default for Daily premium,
 DP Overnight (each entry time its own slot) and DP 21:30 trend, off for Iron condor / butterfly and Gold
 condor; Twin spreads has none (its size is its max-loss cap).
 
