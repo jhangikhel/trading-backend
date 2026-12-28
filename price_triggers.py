@@ -387,6 +387,9 @@ def _execute(t, price, size=None, paper=False):
                                             symbol=symbol)
         if not ok:
             return "failed", f"Not executed: {why}"
+        ok, why = liq_guard.opposite_check(broker, symbol, side)
+        if not ok:
+            return "failed", f"Not executed: {why}"
         broker.set_leverage(product["id"], leverage)   # fails -> no entry with an unknown margin
         order_resp = broker.place_multi_target_entry(
             product_id=product["id"], size=lots, side=side, entry_type="market_order",

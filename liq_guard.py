@@ -237,6 +237,19 @@ def margin_check(mode, notional, leverage, cfg=None, equity=None, broker=None, s
     return ok, reason, info
 
 
+def opposite_check(broker, symbol, side):
+    """(ok, reason) for a new live futures position. Delta keeps one net position per coin: an order against a
+    position that is already open there closes that one instead of opening a new trade, and the new stop would then
+    protect nothing. Raises DeltaBrokerError if the positions can't be read (no entry then)."""
+    p = _open_on_delta(broker.get_positions()).get(symbol)
+    size = _num(p.get("size"), 0) if p else 0
+    if size == 0 or (size > 0) == (side == "buy"):
+        return True, ""
+    held, want = ("long", "short") if size > 0 else ("short", "long")
+    return False, (f"a {held} of {abs(size):g} contracts in {symbol} is already open on Delta. This {want} would close "
+                   f"or shrink it instead of opening a new trade - close the {held} first.")
+
+
 # ---------------------------------------------------------------- helpers
 def _event(kind, symbol, text, **extra):
     e = {"ts": datetime.now(timezone.utc).isoformat(), "kind": kind, "symbol": symbol, "text": text, **extra}

@@ -322,6 +322,9 @@ def _open_from_setup(symbol, strategy, setup, mode, equity, equity_source, cfg, 
                                         symbol=symbol)
     if not ok:
         return "skip", f"{strategy.label}: signal, but {why}"
+    ok, why = liq_guard.opposite_check(broker, symbol, side)
+    if not ok:
+        return "skip", f"{strategy.label}: signal, but {why}"
     broker.set_leverage(product["id"], leverage)   # raises -> no entry with an unknown margin
     order_resp = broker.place_multi_target_entry(
         product_id=product["id"], size=lots, side=side, entry_type="market_order", stop_loss_price=sl,

@@ -23,6 +23,7 @@ which are the only callers that should ever invoke place_bracket_entry().
 import hashlib
 import hmac
 import time
+import uuid
 import json
 import requests
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
@@ -76,6 +77,9 @@ def explain_error(code, status_code, error):
     if status_code == 400:
         return "Delta rejected the request as invalid - see the error code and the request body."
     return None
+
+
+STOP_RETRY_WAIT = 0.5   # seconds after a failed stop-loss, before Delta is asked whether it has it
 
 
 class DeltaBrokerError(Exception):
@@ -293,13 +297,14 @@ class DeltaBroker:
 
     def place_stop_order(self, product_id, size, side, stop_price, order_type="market_order",
                           limit_price=None, reduce_only=True, stop_order_type="stop_loss_order",
-                          stop_trigger_method="mark_price"):
+                          stop_trigger_method="mark_price", client_order_id=None):
         """Places a stop order (the mandatory stop-loss attached to every live
         entry, and the option-leg SL / target orders - reduce_only defaults to
         True so it can never accidentally open/flip a position).
         stop_order_type: "stop_loss_order" / "take_profit_order". Always sent: in Delta's API an order without
         it is not a stop order, so a market "stop" would close the position at once.
         stop_trigger_method: "mark_price" (what the app watches) / "last_traded_price" / "spot_price".
+        client_order_id: our own id for the order (max 32 characters, unique among the open orders).
         The stop price goes on Delta's price step, away from the market (at most one step)."""
         body = {
             "product_id": product_id,
@@ -311,6 +316,8 @@ class DeltaBroker:
             "stop_trigger_method": stop_trigger_method,
             "reduce_only": reduce_only,
         }
+        if client_order_id:
+            body["client_order_id"] = client_order_id
         if order_type == "limit_order":
             if limit_price is None:
                 raise ValueError("limit_price is required for a stop-limit order")
@@ -323,6 +330,33 @@ class DeltaBroker:
         below = (side == "sell") == (stop_order_type != "take_profit_order")
         return ROUND_FLOOR if below else ROUND_CEILING
 
+    def _accepted_order(self, client_order_id):
+        """The order Delta holds under our id, or None: not there, cancelled, or it couldn't be read. A closed stop
+        counts as accepted: it has already triggered."""
+        try:
+            order = self._request("GET", f"/v2/orders/client_order_id/{client_order_id}")
+        except DeltaBrokerError:
+            return None
+        return order if isinstance(order, dict) and order.get("state") in ("open", "pending", "closed") else None
+
+    def _stop_after_entry(self, product_id, size, side, stop_price):
+        """The stop-loss right after an entry. An error doesn't always mean Delta has no stop (a timeout can hit after
+        it was accepted), so on an error Delta is asked first and the stop is sent once more only if it isn't there.
+        Both tries carry the same id: Delta refuses a second open order with it, so there are never two stops.
+        Raises the last error if there is still no stop."""
+        oid = f"sl-{uuid.uuid4().hex[:24]}"
+        for attempt in (1, 2):
+            try:
+                return self.place_stop_order(product_id=product_id, size=size, side=side, stop_price=stop_price,
+                                             order_type="market_order", reduce_only=True, client_order_id=oid)
+            except Exception as e:
+                error = e
+            time.sleep(STOP_RETRY_WAIT)
+            order = self._accepted_order(oid)
+            if order is not None:
+                return order
+        raise error
+
     def cancel_order(self, product_id, order_id):
         body = {"product_id": product_id, "id": order_id}
         return self._request("DELETE", "/v2/orders", json_body=body)
@@ -332,7 +366,7 @@ class DeltaBroker:
         """Places the entry order, then the two REQUIRED child orders (stop-
         loss and take-profit), both reduce_only so they can only close the
         position, never open/flip it. Returns a dict with all 3 order
-        responses. If the stop-loss placement fails, the entry is
+        responses. If the stop-loss can't be placed (_stop_after_entry: one retry), the entry is
         immediately closed out (best-effort) rather than left unprotected -
         a position without a stop-loss is never an acceptable end state
         for this system.
@@ -346,10 +380,7 @@ class DeltaBroker:
         )
 
         try:
-            sl_resp = self.place_stop_order(
-                product_id=product_id, size=size, side=opposite_side,
-                stop_price=stop_loss_price, order_type="market_order", reduce_only=True,
-            )
+            sl_resp = self._stop_after_entry(product_id, size, opposite_side, stop_loss_price)
         except Exception as e:
             # Safety-critical: never leave a live position without its stop-loss.
             # Best-effort emergency close, then re-raise so the caller marks
@@ -360,7 +391,7 @@ class DeltaBroker:
             except Exception:
                 pass
             raise DeltaBrokerError(
-                f"Stop-loss placement FAILED after entry filled - emergency close attempted. "
+                f"Stop-loss placement FAILED twice after entry filled - emergency close attempted. "
                 f"Original error: {e}"
             ) from e
 
@@ -383,23 +414,22 @@ class DeltaBroker:
         """Entry + a full-size reduce-only stop-loss + one reduce-only limit
         take-profit per target. `targets` = [(price, contracts), ...] (parts
         with 0 contracts are skipped). Same safety rule as
-        place_bracket_entry: if the stop-loss can't be placed the position is
-        closed immediately. Returns {"entry", "stop_loss", "targets":
+        place_bracket_entry: if the stop-loss can't be placed, also not on a
+        second try, the position is closed immediately. Returns {"entry", "stop_loss", "targets":
         [{"price", "size", "order"}], "multi_target": True}."""
         opposite = "sell" if side == "buy" else "buy"
         self._need_tick(product_id)   # before the entry, so the stop follows it without a wait
         entry_resp = self.place_order(product_id=product_id, size=size, side=side,
                                       order_type=entry_type, limit_price=limit_price)
         try:
-            sl_resp = self.place_stop_order(product_id=product_id, size=size, side=opposite,
-                                            stop_price=stop_loss_price, order_type="market_order", reduce_only=True)
+            sl_resp = self._stop_after_entry(product_id, size, opposite, stop_loss_price)
         except Exception as e:
             try:
                 self.place_order(product_id=product_id, size=size, side=opposite,
                                  order_type="market_order", reduce_only=True)
             except Exception:
                 pass
-            raise DeltaBrokerError(f"Stop-loss placement FAILED after entry filled - emergency close attempted. "
+            raise DeltaBrokerError(f"Stop-loss placement FAILED twice after entry filled - emergency close attempted. "
                                    f"Original error: {e}") from e
         target_orders = []
         for price, lots in targets:
