@@ -83,7 +83,11 @@ switched it off again: in the 12 months to 2026-12-28 it added next to nothing (
 of 184; from $200, without the contracts cap, +$360 / 37% max drawdown with it, +$349 / 31%
 without). Older settings keep the rest. Version 7 sizes by % only: risk 3% of the capital
 (was 7.5%), no $400 cap, and the capital follows the account's balance (was a fixed $1,000;
-a saved amount other than that is kept). Version 1 was
+a saved amount other than that is kept). Version 8 only gives each structure its own 2x after
+3 losses (double_by_structure; double_after_losses is the chosen structure's): on for the iron
+condor, off for the butterfly (a 2x switched on in older settings stays on for their structure). In the 12 months to 2026-12-28 from $1,000 with the version 7
+sizing it added $38 to the iron condor (+$608 against +$570, max drawdown 5.9% -> 5.3%, 4 of 153
+trades doubled) and $16 to the butterfly at a deeper drawdown (17.8% -> 21.9%). Version 1 was
 "study version B" of research/dp_condor_fly.py (iron condor, k 0.8, w 1.0, close
 the tested side at 0.25 x EM, take profit 70%), which lost money in 2025.
 
@@ -134,16 +138,18 @@ SETTLE_WAIT_MIN = 30     # Delta's settlement still not published this long afte
 INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD", "XAUT": ".DEXAUTUSD"}   # Delta's settlement index of each coin's options
 LAST_HOUR = 3600         # no adjustment this close to expiry
 CHECK_SECONDS = 15
-RULES_VERSION = 7        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
+RULES_VERSION = 8        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
 RULE_CHANGES = {3: ("risk_pct",), 4: ("k",), 5: ("double_after_losses",),
-                6: ("double_after_losses",), 7: ("risk_pct", "max_loss_usd")}   # a version that changed only these defaults: older settings keep the rest
+                6: ("double_after_losses",), 7: ("risk_pct", "max_loss_usd"),
+                8: ("double_by_structure",)}   # a version that changed only these defaults: older settings keep the rest
 DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entry_hour_utc": 16,
             "k": 0.25, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
             "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
             "min_quiet_range": None, "quiet_hours": 12,
             "iv_rank_below": 0.2, "iv_rv24_above": 1.4, "iv_size": 0.5,
             "risk_pct": 3.0, "max_loss_usd": None, "capital_pct": 20.0, "account_usd": None, "max_lots": 1000,
-            "double_after_losses": False,   # 2x after 3 losses (loss_double.py): off by default (rules version 6)
+            "double_by_structure": {"ic": True, "fly": False},   # 2x after 3 losses (loss_double.py), each
+            "double_after_losses": False,   # structure its own (rules version 8); this one is the chosen structure's
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "account_usd", "max_lots")
 LIMITS = {"k": (0.2, 3.0), "w": (0.25, 4.0), "trigger": (0.0, 3.0), "tp": (0.1, 0.95), "sl": (0.25, 10.0),
@@ -564,7 +570,21 @@ class CondorSection:
                 d = {k: d[k] for k in self.keep_on_upgrade if k in d}
             if self.balance_version and old < self.balance_version and d.get("account_usd") == 1000.0:
                 d.pop("account_usd")    # the old default amount: follow the account's balance now
-        return {**{k: d.get(k, v) for k, v in self.defaults.items()}, "mode": mode}, row is not None
+        s = {**{k: d.get(k, v) for k, v in self.defaults.items()}, "mode": mode}
+        if "double_by_structure" in self.defaults and not isinstance(d.get("double_by_structure"), dict) \
+                and d.get("double_after_losses") is True:   # saved before each structure had its own 2x (rules
+            s["double_by_structure"] = {**self.defaults["double_by_structure"], s["structure"]: True}  # v8): it stays on
+        return self._sync_double(s), row is not None
+
+    def _sync_double(self, s):
+        """A section with double_by_structure (Iron condor): each structure has its own 2x after 3 losses, and
+        double_after_losses is the chosen structure's. Other sections (Gold condor) keep the one setting."""
+        if "double_by_structure" in self.defaults:
+            got = s.get("double_by_structure")
+            by = {**self.defaults["double_by_structure"], **(got if isinstance(got, dict) else {})}
+            s["double_by_structure"] = {k: bool(by.get(k)) for k in STRUCTURES}
+            s["double_after_losses"] = s["double_by_structure"].get(s.get("structure"), False)
+        return s
 
     def get_settings(self):
         return self._load()[0]
@@ -576,7 +596,7 @@ class CondorSection:
             if k == "mode" and v is not None:
                 s[k] = lv.clean_mode(v)
                 continue
-            if k not in self.defaults or k == "rules_version":
+            if k not in self.defaults or k in ("rules_version", "double_by_structure"):
                 continue
             if k in OPTIONAL and v in (None, "", 0):
                 s[k] = None
@@ -619,6 +639,15 @@ class CondorSection:
             s[k] = v
         if s.get("min_iv_rv") and s.get("max_iv_rv") and float(s["min_iv_rv"]) >= float(s["max_iv_rv"]):
             raise ValueError("The 'options cheap' level must be below the 'options expensive' level.")
+        if "double_by_structure" in self.defaults:   # each structure its own 2x: the update's map, and its
+            by = dict(self._sync_double(dict(base))["double_by_structure"])   # double_after_losses for the
+            got = (updates or {}).get("double_by_structure")                    # structure the settings end with
+            if isinstance(got, dict):
+                by.update({k: bool(got[k]) for k in STRUCTURES if got.get(k) is not None})
+            if (updates or {}).get("double_after_losses") is not None:
+                by[s["structure"]] = bool(updates["double_after_losses"])
+            s["double_by_structure"] = by
+            s["double_after_losses"] = by[s["structure"]]
         return s
 
     def save_settings(self, updates):
@@ -1087,7 +1116,7 @@ class CondorSection:
     def _pause_key(self, s, day):
         rules = {k: s.get(k) for k in self.defaults
                  if k not in ("enabled", "pause_days", "capital_pct", "account_usd", "max_lots",
-                              "double_after_losses") + IV_KEYS}
+                              "double_after_losses", "double_by_structure") + IV_KEYS}
         return (day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
                 + str(bt.liq_close_at())    # the backtest's paper liquidation estimate
                 + str(trail_rules.enabled(self.key)))   # the optional profit lock

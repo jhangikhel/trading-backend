@@ -22,7 +22,7 @@ import threading
 import traceback
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -67,7 +67,8 @@ class SettingsIn(BaseModel):
     capital_pct: Optional[float] = None
     account_usd: Optional[float] = None        # the amount capital_pct is taken of (null / 0 = the paper account now)
     max_lots: Optional[int] = None
-    double_after_losses: Optional[bool] = None   # 2x after 3 losses (loss_double.py)
+    double_after_losses: Optional[bool] = None   # 2x after 3 losses (loss_double.py): the chosen structure's
+    double_by_structure: Optional[Dict[str, bool]] = None   # Iron condor: each structure's own ({"ic": .., "fly": ..})
 
 
 class SaveIn(SettingsIn):
