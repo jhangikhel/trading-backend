@@ -20,6 +20,10 @@ Up to four extra trades a night next to the same-day strategy (daily_premium.py)
   * Held to expiry, no take profit, unless the default stop-loss is reached
     (dp_stop, 4 x ATR past the sold strike or the option chain's stop, the
     farther: a safety net). The maximum loss is fixed by the bought strike.
+  * 2x after 3 losses (loss_double, setting double_after_losses, on by
+    default): when an entry time's last 3 trades in this mode all lost, its
+    next 2 trades take 2x the contracts (each entry time is its own slot), then
+    1x again; the caps (max loss per night, max contracts) are kept.
 
 Paper or live (the "mode" setting, Strategy control; going live needs the
 phrase SELL OPTIONS and a saved exchange API key). The trade is kept in
@@ -43,6 +47,7 @@ import app_logger
 import daily_premium_bt as bt
 import db
 import live_options as lv
+import loss_double as ld
 import options_market as om
 import risk_manager as rm
 from db import dp_settings, dp_trades
@@ -60,7 +65,9 @@ BUY_AT = 1.25            # the call actually bought: nearest spot + 1.25 x the e
 Z_WINDOW, Z_MIN = 60, 11
 SETTINGS_ID = 2          # dp_settings row (1 = the same-day strategy)
 DEFAULTS = {"enabled": False, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 500,   # per night
-            "mode": "paper"}     # paper / live (Strategy control)
+            "mode": "paper",     # paper / live (Strategy control)
+            "double_after_losses": True}   # 2x after 3 losses (loss_double), per entry time
+SETTLED = ("expired", "closed")    # dp_trades statuses of a trade that has ended
 SOURCE = lv.SOURCES["overnight"]   # the live orders' source
 
 # credit / expected move of the last qualifying evenings in the backtest, per entry time (UTC)
@@ -186,6 +193,8 @@ def save_settings(updates):
         if v is not None and float(v) < 10:
             raise ValueError("Max loss per night must be at least $10 (or empty for no limit).")
         s["max_loss_usd"] = None if v is None else float(v)
+    if updates.get("double_after_losses") is not None:
+        s["double_after_losses"] = bool(updates["double_after_losses"])
     lv.check_mode(cur, s, updates.get("phrase"))
     _store(s, z, exists)
     rm.log_decision(U, "DAILY_PREMIUM_SETTINGS", f"Overnight ETH call spread settings: {s}", s, strategy="daily_premium")
@@ -263,8 +272,24 @@ def premium_z(marks, k1, k2, em):
     return None if op <= 0.03 * w or op >= 0.8 * w else op / em
 
 
+def double_now(entry, s):
+    """2x after 3 losses (loss_double): True when the trade of entry time `entry` takes 2x the contracts, from
+    that entry time's earlier trades in the settings' mode."""
+    if not s.get("double_after_losses"):
+        return False
+    T = dp_trades
+    with db.begin() as conn:
+        rows = conn.execute(select(T.c.lots, T.c.status, T.c.pnl_usd, T.c.loss_double).where(
+            T.c.strategy == STRATEGY, T.c.underlying == U, T.c.mode == (s.get("mode") or "paper"),
+            T.c.entry_hour == entry.hour, func.coalesce(T.c.entry_minute, 0) == entry.minute,
+            T.c.lots >= 1, T.c.status.in_(SETTLED + ("open", "opening")))
+            .order_by(T.c.opened_at.desc(), T.c.id.desc()).limit(20)).all()
+    return ld.next_doubled(ld.live_history(rows[::-1], SETTLED))
+
+
 def plan(now=None):
-    """The next (or current) evening's trade at live prices. Places nothing."""
+    """The next (or current) evening's trade at live prices. Places nothing. 2x after 3 losses (double_now): 2x
+    the risk-based contracts before the caps (loss_double, lots_1x and double_note in the plan)."""
     now = now or datetime.now(timezone.utc)
     entry = next_entry(now)
     exp = (entry + timedelta(days=1)).replace(hour=EXPIRY_HOUR, minute=0)
@@ -324,13 +349,18 @@ def plan(now=None):
     capital = p["capital"] = _capital(s["mode"])       # stored with the trade (capital_usd)
     if capital is None:
         raise NotReady("The live balance could not be read.")
-    budget = capital * float(s["risk_pct"]) / 100
+    budget = capital * float(s["risk_pct"]) / 100 / len(ENTRIES)   # the settings are for the whole night
+    lots_1x = int(budget / loss1)
+    double = double_now(entry, s)
+    lots = lots_1x * ld.FACTOR if double else lots_1x
+    cap = _lots_cap(s)
     if s["max_loss_usd"]:
-        budget = min(budget, float(s["max_loss_usd"]))
-    budget /= len(ENTRIES)               # the settings are for the whole night
-    lots = max(0, min(_lots_cap(s), int(budget / loss1)))
+        cap = min(cap, int(float(s["max_loss_usd"]) / len(ENTRIES) / loss1))
+    lots, lots_1x = max(0, min(lots, cap)), max(0, min(lots_1x, cap))
     if lots < 1:
         p["problems"].append("The capital is too small for one contract.")
+    elif double:
+        p.update(loss_double=True, lots_1x=lots_1x, double_note=ld.lots_note(lots, lots_1x))
     p.update(lots=lots, credit=credit, width=width, entry_fees=fee1 * cv * lots,
              max_loss_usd=loss1 * lots, max_profit_usd=(credit - fee1) * cv * lots,
              legs=[{"leg": "long_call", "symbol": calls[k2]["symbol"], "strike": k2, "action": "buy",
@@ -350,8 +380,9 @@ def _insert(entry, day, status, p, note=None, mode="paper"):
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
             max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), capital_usd=p.get("capital"),
-            note=note, opened_at=db.now_utc(),
-            closed_at=None if status in ("open", "opening") else db.now_utc()))
+            note=" ".join(x for x in (note, p.get("double_note")) if x) or None, opened_at=db.now_utc(),
+            closed_at=None if status in ("open", "opening") else db.now_utc(),
+            loss_double=True if p.get("loss_double") else None))
         return r.inserted_primary_key[0]
 
 
@@ -618,7 +649,8 @@ def info():
     pnls = [r.pnl_usd or 0 for r in rows if r.status in ("expired", "closed")]
     wins = sum(1 for x in pnls if x > 0)
     opened = [{"id": r.id, "entry": r.opened_at and _utc(r.opened_at).isoformat(), "lots": r.lots, "spot": r.spot,
-               "credit": r.credit, "legs": r.legs, "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd}
+               "credit": r.credit, "legs": r.legs, "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd,
+               "loss_double": bool(r.loss_double)}
               for r in sorted(rows, key=lambda r: r.id) if r.status == "open"]
     return {"settings": s, "mode": s["mode"], "next_entry": next_entry().isoformat(),
             "entries": [t.isoformat() for t in _entry_times(datetime.now(timezone.utc))],

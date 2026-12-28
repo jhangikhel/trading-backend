@@ -81,6 +81,7 @@ class PaperTradeIn(BaseModel):
     max_loss_usd: Optional[float] = None   # null = no $ limit
     mode: Optional[str] = None             # paper / live (real Delta orders)
     phrase: Optional[str] = None           # "SELL OPTIONS": needed to switch it on in live mode
+    double_after_losses: Optional[bool] = None   # 2x after 3 losses (loss_double)
 
 
 class CloseIn(BaseModel):

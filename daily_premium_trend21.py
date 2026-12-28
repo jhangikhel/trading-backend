@@ -17,6 +17,10 @@ One trade per coin (BTC, ETH) each evening, next to the same-day strategy
     (status "stop_hedge" until then, "stop_loss" once settled). Both are checked
     once per 5-minute candle, as in the test. Otherwise held to expiry.
   * Risk 30% of the strategy capital per trade (no $400 cap).
+  * 2x after 3 losses (loss_double, setting double_after_losses, on by
+    default): when a coin's last 3 trades in this mode all lost, its next 2
+    trades take 2x the contracts (BTC and ETH apart), then 1x again; the caps
+    (max loss per trade, max contracts) are kept.
 
 Rules = the variant ("tr", 1.0, 1.5, None, None, 0.5, 2.0) at hour -8 of
 research/dp_condor_fly.py. In the test at 30% risk, compounding from $1,000 with no
@@ -45,6 +49,7 @@ import app_logger
 import daily_premium_bt as bt
 import db
 import live_options as lv
+import loss_double as ld
 import options_market as om
 import risk_manager as rm
 from daily_premium_overnight import NotReady, _capital
@@ -61,7 +66,8 @@ K, W, STOP_X, TP_X = 1.0, 1.5, 2.0, 0.5   # short strike, width (x expected move
 KEEP = 0.5               # share of the bought option held to expiry after the stop
 SETTINGS_ID = 3          # dp_settings row (1 = same-day strategy, 2 = overnight ETH trade)
 DEFAULTS = {"enabled": True, "risk_pct": 30.0, "max_loss_usd": 100000.0, "max_lots": 1000,
-            "mode": "paper"}     # paper / live (Strategy control)
+            "mode": "paper",     # paper / live (Strategy control)
+            "double_after_losses": True}   # 2x after 3 losses (loss_double), per coin
 SOURCE = lv.SOURCES["trend2130"]   # the live orders' source
 DONE = ("expired", "take_profit", "stop_loss", "closed")
 LIVE = ("open", "stop_hedge")   # stop_hedge = stopped, part of the bought option still held to expiry
@@ -102,6 +108,8 @@ def save_settings(updates):
         if v is not None and float(v) < 10:
             raise ValueError("Max loss per trade must be at least $10 (or empty for no limit).")
         s["max_loss_usd"] = None if v is None else float(v)
+    if updates.get("double_after_losses") is not None:
+        s["double_after_losses"] = bool(updates["double_after_losses"])
     lv.check_mode(cur, s, updates.get("phrase"))
     with db.begin() as conn:
         if exists:
@@ -163,8 +171,23 @@ def _lots_cap(s):
     return min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
 
 
+def double_now(u, s):
+    """2x after 3 losses (loss_double): True when coin u's next trade takes 2x the contracts, from the coin's
+    earlier trades in the settings' mode (a trade still held after its stop, stop_hedge, is not settled yet)."""
+    if not s.get("double_after_losses"):
+        return False
+    T = dp_trades
+    with db.begin() as conn:
+        rows = conn.execute(select(T.c.lots, T.c.status, T.c.pnl_usd, T.c.loss_double).where(
+            T.c.strategy == STRATEGY, T.c.underlying == u, T.c.mode == (s.get("mode") or "paper"),
+            T.c.entry_hour == ENTRY_HOUR, T.c.lots >= 1, T.c.status.in_(DONE + LIVE + ("opening",)))
+            .order_by(T.c.opened_at.desc(), T.c.id.desc()).limit(20)).all()
+    return ld.next_doubled(ld.live_history(rows[::-1], DONE))
+
+
 def plan(u, now=None):
-    """The next (or current) evening's trade at live prices. Places nothing."""
+    """The next (or current) evening's trade at live prices. Places nothing. 2x after 3 losses (double_now): 2x
+    the risk-based contracts before the caps (loss_double, lots_1x and double_note in the plan)."""
     if u not in COINS:
         raise ValueError(f"Coin must be one of {', '.join(COINS)}.")
     now = now or datetime.now(timezone.utc)
@@ -202,12 +225,17 @@ def plan(u, now=None):
     capital = p["capital"] = _capital(s["mode"])       # stored with the trade (capital_usd)
     if capital is None:
         raise NotReady("The live balance could not be read.")
-    budget = capital * float(s["risk_pct"]) / 100
+    lots_1x = int(capital * float(s["risk_pct"]) / 100 / loss1)
+    double = double_now(u, s)
+    lots = lots_1x * ld.FACTOR if double else lots_1x
+    cap = _lots_cap(s)
     if s["max_loss_usd"]:
-        budget = min(budget, float(s["max_loss_usd"]))
-    lots = max(0, min(_lots_cap(s), int(budget / loss1)))
+        cap = min(cap, int(float(s["max_loss_usd"]) / loss1))
+    lots, lots_1x = max(0, min(lots, cap)), max(0, min(lots_1x, cap))
     if lots < 1:
         p["problems"].append("The capital is too small for one contract.")
+    elif double:
+        p.update(loss_double=True, lots_1x=lots_1x, double_note=ld.lots_note(lots, lots_1x))
     p.update(lots=lots, credit=credit, width=width, entry_fees=fee1 * cv * lots, max_loss_usd=loss1 * lots,
              max_profit_usd=(credit - fee1) * cv * lots, stop_loss_usd=STOP_X * credit * cv * lots,
              take_profit_usd=TP_X * credit * cv * lots,
@@ -227,8 +255,9 @@ def _insert(u, day, status, p, note=None, mode="paper"):
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
             max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), capital_usd=p.get("capital"),
-            note=note, opened_at=db.now_utc(),
-            closed_at=None if status in ("open", "opening") else db.now_utc()))
+            note=" ".join(x for x in (note, p.get("double_note")) if x) or None, opened_at=db.now_utc(),
+            closed_at=None if status in ("open", "opening") else db.now_utc(),
+            loss_double=True if p.get("loss_double") else None))
         return r.inserted_primary_key[0]
 
 
@@ -532,7 +561,7 @@ def info():
             "take_profit_pct_of_credit": TP_X * 100, "stop_loss_x_credit": STOP_X, "kept_after_stop": KEEP}, "coins": list(COINS), "next_entry": next_entry().isoformat(),
             "open_trades": [{"id": r.id, "underlying": r.underlying, "status": r.status, "note": r.note,
                              "held": {l["leg"]: _left(l, r.lots) for l in r.legs} if r.status == "stop_hedge" else None,
-                             "lots": r.lots, "spot": r.spot, "credit": r.credit,
+                             "lots": r.lots, "spot": r.spot, "credit": r.credit, "loss_double": bool(r.loss_double),
                              "legs": r.legs, "max_loss_usd": r.max_loss_usd, "max_profit_usd": r.max_profit_usd,
                              "stop_loss_usd": STOP_X * r.credit * bt.CONTRACT_VALUE[r.underlying] * r.lots,
                              "take_profit_usd": TP_X * r.credit * bt.CONTRACT_VALUE[r.underlying] * r.lots}
