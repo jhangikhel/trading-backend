@@ -25,12 +25,15 @@ import hmac
 import time
 import json
 import requests
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
 
 BASE_URLS = {
     "production": "https://api.india.delta.exchange",
     "testnet": "https://cdn-ind.testnet.deltaex.org",
 }
 
+
+_TICKS = {}   # {(environment, product id): price step}, learned from Delta's product data
 
 SAFE_RESPONSE_HEADERS = {"content-type", "date", "retry-after", "cf-ray", "x-request-id"}
 
@@ -200,7 +203,40 @@ class DeltaBroker:
         return self._request("GET", f"/v2/orders/{order_id}")
 
     def get_product(self, symbol):
-        return self._request("GET", f"/v2/products/{symbol}")
+        p = self._request("GET", f"/v2/products/{symbol}")
+        if isinstance(p, dict):
+            self._learn_tick(p)
+        return p
+
+    # ---- Price steps ----
+    def _learn_tick(self, product):
+        """Remembers a product's price step (tick_size); it doesn't change."""
+        try:
+            tick = Decimal(str(product["tick_size"]))
+            if tick.is_finite() and tick > 0:
+                _TICKS[(self.environment, int(product["id"]))] = tick
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            pass
+
+    def _need_tick(self, product_id):
+        """Reads the perpetuals' price steps (one public call) if this product's isn't known yet, e.g. a stop moved
+        after a restart. Never raises: an unknown step leaves the price as given."""
+        if (self.environment, product_id) in _TICKS:
+            return
+        try:
+            r = requests.get(f"{self.base_url}/v2/products",
+                             params={"contract_types": "perpetual_futures", "page_size": 500}, timeout=(3, 5))
+            for p in r.json().get("result") or []:
+                self._learn_tick(p)
+        except Exception:
+            pass
+
+    def _on_tick(self, product_id, price, rounding=ROUND_HALF_EVEN):
+        """`price` as Delta's order text, on the product's price step (as given if the step isn't known)."""
+        tick = _TICKS.get((self.environment, product_id))
+        if tick is None:
+            return str(price)
+        return format((Decimal(str(price)) / tick).to_integral_value(rounding=rounding) * tick, "f")
 
     def get_wallet_transactions(self, start, end, transaction_types=None, max_pages=20):
         """Wallet entries between two datetimes (GET /v2/wallet/transactions, newest first, every
@@ -245,7 +281,7 @@ class DeltaBroker:
         if order_type == "limit_order":
             if limit_price is None:
                 raise ValueError("limit_price is required for limit_order")
-            body["limit_price"] = str(limit_price)
+            body["limit_price"] = self._on_tick(product_id, limit_price)
             body["time_in_force"] = time_in_force
         return self._request("POST", "/v2/orders", json_body=body)
 
@@ -256,29 +292,36 @@ class DeltaBroker:
         return self._request("POST", f"/v2/products/{product_id}/orders/leverage", json_body={"leverage": str(lev)})
 
     def place_stop_order(self, product_id, size, side, stop_price, order_type="market_order",
-                          limit_price=None, reduce_only=True, stop_order_type=None, stop_trigger_method=None):
+                          limit_price=None, reduce_only=True, stop_order_type="stop_loss_order",
+                          stop_trigger_method="mark_price"):
         """Places a stop order (the mandatory stop-loss attached to every live
         entry, and the option-leg SL / target orders - reduce_only defaults to
         True so it can never accidentally open/flip a position).
-        stop_order_type: "stop_loss_order" / "take_profit_order" (None = Delta's default);
-        stop_trigger_method: "mark_price" / "last_traded_price" / "spot_price"."""
+        stop_order_type: "stop_loss_order" / "take_profit_order". Always sent: in Delta's API an order without
+        it is not a stop order, so a market "stop" would close the position at once.
+        stop_trigger_method: "mark_price" (what the app watches) / "last_traded_price" / "spot_price".
+        The stop price goes on Delta's price step, away from the market (at most one step)."""
         body = {
             "product_id": product_id,
             "size": size,
             "side": side,
             "order_type": order_type,
-            "stop_price": str(stop_price),
+            "stop_order_type": stop_order_type,
+            "stop_price": self._on_tick(product_id, stop_price, self._stop_rounding(side, stop_order_type)),
+            "stop_trigger_method": stop_trigger_method,
             "reduce_only": reduce_only,
         }
-        if stop_order_type:
-            body["stop_order_type"] = stop_order_type
-        if stop_trigger_method:
-            body["stop_trigger_method"] = stop_trigger_method
         if order_type == "limit_order":
             if limit_price is None:
                 raise ValueError("limit_price is required for a stop-limit order")
-            body["limit_price"] = str(limit_price)
+            body["limit_price"] = self._on_tick(product_id, limit_price)
         return self._request("POST", "/v2/orders", json_body=body)
+
+    @staticmethod
+    def _stop_rounding(side, stop_order_type):
+        """Away from the market: a sell stop-loss is below it and a buy one above it; a target the other way."""
+        below = (side == "sell") == (stop_order_type != "take_profit_order")
+        return ROUND_FLOOR if below else ROUND_CEILING
 
     def cancel_order(self, product_id, order_id):
         body = {"product_id": product_id, "id": order_id}
@@ -296,6 +339,7 @@ class DeltaBroker:
         """
         opposite_side = "sell" if side == "buy" else "buy"
 
+        self._need_tick(product_id)
         entry_resp = self.place_order(
             product_id=product_id, size=size, side=side,
             order_type=entry_type, limit_price=limit_price,
@@ -343,6 +387,7 @@ class DeltaBroker:
         closed immediately. Returns {"entry", "stop_loss", "targets":
         [{"price", "size", "order"}], "multi_target": True}."""
         opposite = "sell" if side == "buy" else "buy"
+        self._need_tick(product_id)   # before the entry, so the stop follows it without a wait
         entry_resp = self.place_order(product_id=product_id, size=size, side=side,
                                       order_type=entry_type, limit_price=limit_price)
         try:
@@ -378,6 +423,7 @@ class DeltaBroker:
         position is never left without a stop. Returns the new order (or
         raises DeltaBrokerError after the emergency close)."""
         opposite = "sell" if side_of_position == "buy" else "buy"
+        self._need_tick(product_id)
         if old_order_id:
             try:
                 self.cancel_order(product_id, old_order_id)
