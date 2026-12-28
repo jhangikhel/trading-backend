@@ -751,14 +751,17 @@ class CondorSection:
 
     def double_now(self, u, s):
         """2x after 3 losses (loss_double, setting double_after_losses): True when this section's next trade on
-        coin u takes 2x the contracts, from the earlier trades of its slot (coin, entry hour, structure)."""
+        coin u takes 2x the contracts, from the earlier trades of its slot (coin, entry hour, structure) in the
+        section's mode (paper and live apart, as Daily premium: paper losses never double a real order). A live
+        entry still being placed (opening) counts as not settled yet; a failed one is left out."""
         if not s.get("double_after_losses"):
             return False
         T = self.trades_t
         with db.begin() as conn:
             rows = conn.execute(select(T.c.lots, T.c.status, T.c.pnl_usd, T.c.loss_double).where(
-                T.c.underlying == u, T.c.entry_hour == int(s["entry_hour_utc"]), T.c.structure == s["structure"],
-                T.c.lots >= 1, T.c.status.in_(DONE + ("open",)))
+                T.c.underlying == u, T.c.mode == (s.get("mode") or "paper"),
+                T.c.entry_hour == int(s["entry_hour_utc"]), T.c.structure == s["structure"],
+                T.c.lots >= 1, T.c.status.in_(DONE + ("open", "opening")))
                 .order_by(T.c.opened_at.desc(), T.c.id.desc()).limit(20)).all()
         return ld.next_doubled(ld.live_history(rows[::-1], DONE))
 
