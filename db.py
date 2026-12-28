@@ -711,6 +711,8 @@ dp_trades = Table(
     # credit, closed when it falls 25% of the credit below its best (plock_best: the best as a share of the credit).
     Column("plock", Boolean, nullable=True),
     Column("plock_best", Float, nullable=True),
+    # 2x after 3 losses (loss_double.py, optional per strategy): the trade was sized 2x at its entry
+    Column("loss_double", Boolean, nullable=True),
     Index("ix_dp_trades_day", "underlying", "trade_day", "mode"),
     Index("ix_dp_trades_status", "status"),
 )
@@ -800,6 +802,8 @@ ic_trades = Table(
     # credit, closed when it falls 25% of the credit below its best (plock_best: the best as a share of the credit).
     Column("plock", Boolean, nullable=True),
     Column("plock_best", Float, nullable=True),
+    # 2x after 3 losses (loss_double.py, optional per strategy): the trade was sized 2x at its entry
+    Column("loss_double", Boolean, nullable=True),
     Index("ix_ic_trades_day", "underlying", "trade_day"),
     Index("ix_ic_trades_status", "status"),
 )
@@ -847,6 +851,8 @@ gc_trades = Table(
     # credit, closed when it falls 25% of the credit below its best (plock_best: the best as a share of the credit).
     Column("plock", Boolean, nullable=True),
     Column("plock_best", Float, nullable=True),
+    # 2x after 3 losses (loss_double.py, optional per strategy): the trade was sized 2x at its entry
+    Column("loss_double", Boolean, nullable=True),
     Index("ix_gc_trades_day", "underlying", "trade_day"),
     Index("ix_gc_trades_status", "status"),
 )

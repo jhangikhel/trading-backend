@@ -70,6 +70,7 @@ class SettingsIn(BaseModel):
     max_risk_usd: Optional[float] = None
     max_trades_per_day: Optional[int] = None
     default_sl_atr: Optional[float] = None   # default stop-loss: x ATR past the sold strike (0.5-5); null or 0 = off
+    double_after_losses: Optional[bool] = None   # 2x after 3 losses (loss_double.py)
     phrase: Optional[str] = None
 
 
@@ -108,6 +109,7 @@ class BacktestRulesIn(BaseModel):
     max_risk_usd: Optional[float] = Field(None, gt=0)
     max_trades_per_day: Optional[int] = Field(None, ge=1, le=20)
     default_sl_atr: Optional[float] = Field(None, ge=0, le=5)   # null or 0 = no default stop-loss
+    double_after_losses: Optional[bool] = None   # 2x after 3 losses (loss_double.py)
 
 
 class BacktestIn(BacktestRulesIn):

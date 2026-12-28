@@ -66,6 +66,7 @@ import requests
 
 import delta_costs
 import dp_stop
+import loss_double
 import trail_rules
 
 BASE = "https://api.india.delta.exchange/v2"
@@ -188,6 +189,9 @@ DEFAULTS = {
     "default_sl_atr": dp_stop.ATR_X,  # default stop-loss on the coin price (dp_stop): the farther of the option
                                       # chain's stop and the sold strike +/- this x ATR(14) of 1-hour candles,
                                       # worked out every 5 minutes (None / 0 = off). Live: every DP strategy
+    "double_after_losses": False,  # 2x after 3 losses (loss_double): after 3 losing trades in a row at the same
+                                   # coin and entry time, that slot's next 2 trades take 2x the contracts (then
+                                   # the caps), then 1x again and the count starts over
 }
 
 _sess = requests.Session()
@@ -1190,13 +1194,16 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date, asof=No
     contract is a skipped day, not a 0-lot trade (as the iron condor paper trade).
     Open trades (a backtest up to now, is_open) are sized as the others but listed apart in "open_trades", with
     no effect on the balance, the curve, the months or the summary's figures (summary: open_trades, open_pnl,
-    data_to = the time prices were read to)."""
+    data_to = the time prices were read to).
+    s["double_after_losses"]: 2x after 3 losses (loss_double) - each day's trades are marked from the slot's
+    earlier trades before they are sized; the summary gets the loss_double counts."""
     equity = float(start_capital)
     peak, max_dd = equity, 0.0
     trades = drop_calm(trades, s, skips)
     curve = [{"time": from_date + "T00:00:00+00:00", "equity": round(equity, 2)}]
     month = {}
     out, open_rows = [], []
+    streaks = loss_double.Streaks() if s.get("double_after_losses") else None
     # both underlyings trade at the same time: size each from the same capital
     by_day = {}
     for t in trades:
@@ -1204,7 +1211,12 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date, asof=No
     for day in sorted(by_day):
         start_eq, day_pnl = equity, 0.0
         base = float(start_capital) if s.get("size_from_start") else start_eq
-        sized, day_trades = size_day(by_day[day], s, start_eq, base, skips)
+        todays = by_day[day] if streaks is None else streaks.mark(by_day[day])
+        sized, day_trades = size_day(todays, s, start_eq, base, skips)
+        if streaks is not None:     # a trade taken (1+ contracts) counts for its slot: its loss, its place in a 2x run
+            for t, _, lots, _ in sized:
+                if lots >= 1 and not is_open(t):
+                    streaks.take(t, loss_double.bt_lost(t))
         if any(is_open(x[0]) for x in sized):
             open_rows += [open_row(t, cv, lots, pll, start_eq) for t, cv, lots, pll in sized if is_open(t)]
             # day_trades lines up with sized (size_day)
@@ -1227,6 +1239,8 @@ def _report(trades, skips, s, unders, start_capital, from_date, to_date, asof=No
         m["end"] = equity
     months = month_rows(month, out)
     summary = summarize(out, months, len(skips), start_capital, equity, max_dd, from_date, to_date)
+    if streaks is not None:
+        summary.update(loss_double.summary(out))
     if asof is not None:
         open_summary(summary, open_rows, asof)
     return {"summary": summary, "settings": s, "by_underlying": by_underlying(out, unders), "months": months,
@@ -1250,7 +1264,8 @@ def size_day(day_trades, s, start_eq, base=None, skips=None):
     the start of the day; _report passes the start capital with s["size_from_start"]), the $ cap
     (max_risk_usd), the contracts cap (lots_cap), the calm-market / the trade's own size share, the daily
     limit (counted on start_eq) and the $ stop. s["skip_zero_lots"]: a trade too small for one contract is
-    left out and goes to skips. Returns ([(trade, contract value, lots, max loss per lot in USD)], the day's
+    left out and goes to skips. A trade marked loss_double (2x after 3 losses) takes 2x the risk-based contracts
+    before the caps (lots_1x: what it would have taken without). Returns ([(trade, contract value, lots, max loss per lot in USD)], the day's
     trades as the month rows count them)."""
     base = start_eq if base is None else base
     risk = float(s["risk_pct"]) / 100.0
@@ -1262,12 +1277,9 @@ def size_day(day_trades, s, start_eq, base=None, skips=None):
         cv = CONTRACT_VALUE[t["underlying"]]
         per_lot_loss = t.get("size_loss", t["max_loss"]) * cv
         risk_t = float(t["risk_pct"]) / 100.0 if t.get("risk_pct") is not None else risk
-        lots = int((base * risk_t) // per_lot_loss) if per_lot_loss > 0 else 0
-        if s.get("max_risk_usd") and per_lot_loss > 0:
-            lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
-        if s.get("lots_cap"):        # live limit (max option contracts / max lots)
-            lots = min(lots, int(s["lots_cap"]))
-        lots = int(lots * iv_size(s, t.get("atm_iv")) * float(t.get("size_mult", 1.0)))   # calm market / the trade's own size share
+        lots = _capped_lots(t, s, base * risk_t, per_lot_loss)
+        if t.get("loss_double"):     # 2x after 3 losses: 2x before the caps
+            t, lots = {**t, "lots_1x": lots}, _capped_lots(t, s, base * risk_t, per_lot_loss, loss_double.FACTOR)
         if limit is not None and s.get("daily_limit_mode", "budget") == "budget" and per_lot_loss > 0:
             lots = max(0, min(lots, int(max(limit - used, 0) // per_lot_loss)))
             used += per_lot_loss * lots
@@ -1283,6 +1295,17 @@ def size_day(day_trades, s, start_eq, base=None, skips=None):
     if limit is not None and s.get("daily_limit_mode") == "stop":
         sized = _apply_daily_stop(sized, limit)
     return sized, counted
+
+
+def _capped_lots(t, s, risk_usd, per_lot_loss, mult=1):
+    """Contracts of one trade before the daily limit: mult x the contracts risk_usd covers, then the $ cap
+    (max_risk_usd), the contracts cap (lots_cap) and the calm-market / the trade's own size share."""
+    lots = int(risk_usd // per_lot_loss) * mult if per_lot_loss > 0 else 0
+    if s.get("max_risk_usd") and per_lot_loss > 0:
+        lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
+    if s.get("lots_cap"):        # live limit (max option contracts / max lots)
+        lots = min(lots, int(s["lots_cap"]))
+    return int(lots * iv_size(s, t.get("atm_iv")) * float(t.get("size_mult", 1.0)))   # calm market / the trade's own size share
 
 
 def sized_row(t, cv, lots, per_lot_loss, equity_before, balance_after):

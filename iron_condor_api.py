@@ -67,6 +67,7 @@ class SettingsIn(BaseModel):
     capital_pct: Optional[float] = None
     account_usd: Optional[float] = None        # the amount capital_pct is taken of (null / 0 = the paper account now)
     max_lots: Optional[int] = None
+    double_after_losses: Optional[bool] = None   # 2x after 3 losses (loss_double.py)
 
 
 class CloseIn(BaseModel):

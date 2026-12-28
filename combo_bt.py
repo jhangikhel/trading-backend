@@ -44,6 +44,7 @@ import daily_premium_bt as bt
 import iron_condor_bt as icbt
 import iron_condor_paper as icp
 import gold_condor_paper as gcp
+import loss_double
 import twin_spreads_bt as tsbt
 
 ORDER = ("ic", "fly", "dp", "gc", "ts")
@@ -115,6 +116,8 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
         for t in p["trades"]:
             by_day.setdefault(t["day"], {}).setdefault(k, []).append(t)
     out, month, days, open_rows = [], {}, [], []
+    # 2x after 3 losses, as each strategy's own backtest (daily_premium_bt._report); not Twin spreads (no setting)
+    streaks = {k: loss_double.Streaks() for k, p in sel.items() if k != "ts" and p["sizing"].get("double_after_losses")}
     for day in sorted(by_day):
         start_eq = equity
         rows, day_k, fees_k, counted = [], {}, {}, {}
@@ -130,7 +133,12 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
                           t["max_loss"] * bt.CONTRACT_VALUE[t["underlying"]]) for t in by_day[day][k]]
                 counted[k] = list(by_day[day][k])
             else:
-                sized, counted[k] = bt.size_day(by_day[day][k], p["sizing"], day_eq, base, p["skips"])
+                todays = streaks[k].mark(by_day[day][k]) if k in streaks else by_day[day][k]
+                sized, counted[k] = bt.size_day(todays, p["sizing"], day_eq, base, p["skips"])
+                if k in streaks:
+                    for t, _, lots, _ in sized:
+                        if lots >= 1 and not bt.is_open(t):
+                            streaks[k].take(t, loss_double.bt_lost(t))
             if not sized:                                 # all too small for one contract
                 continue
             if any(bt.is_open(x[0]) for x in sized):      # still running (up to now): listed apart, not counted
@@ -263,7 +271,8 @@ def _strategy(k, p, out, days, start_capital):
             "best_trade_usd": round(max(t["pnl_usd"] for t in rows), 2) if rows else None,
             "worst_trade_usd": round(min(t["pnl_usd"] for t in rows), 2) if rows else None,
             "max_drawdown_usd": round(dd, 2),
-            "by_underlying": bt.by_underlying(rows, p["coins"])}
+            "by_underlying": bt.by_underlying(rows, p["coins"]),
+            **(loss_double.summary(rows) if p["sizing"].get("double_after_losses") else {})}
 
 
 def _together(days, keys):

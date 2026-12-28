@@ -56,6 +56,7 @@ DEFAULTS = {"enabled": False, "coins": ["XAUT"], "structure": "fly", "entry_hour
             "iv_rank_below": None, "iv_rv24_above": None, "iv_size": 0.5,
             "skip_weekdays": [], "iv_off_weekdays": [5],
             "risk_pct": 5.0, "max_loss_usd": 400.0, "capital_pct": 20.0, "account_usd": 1000.0, "max_lots": 1000,
+            "double_after_losses": False,   # 2x after 3 losses (loss_double.py): off until switched on
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = icp.KEEP_ON_UPGRADE
 

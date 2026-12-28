@@ -101,6 +101,7 @@ from sqlalchemy import insert, select, update
 import app_logger
 import daily_premium_bt as bt
 import db
+import loss_double as ld
 import options_market as om
 import risk_manager as rm
 import trail_rules
@@ -126,6 +127,7 @@ DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entr
             "min_quiet_range": None, "quiet_hours": 12,
             "iv_rank_below": 0.2, "iv_rv24_above": 1.4, "iv_size": 0.5,
             "risk_pct": 7.5, "max_loss_usd": 400.0, "capital_pct": 20.0, "account_usd": 1000.0, "max_lots": 1000,
+            "double_after_losses": False,   # 2x after 3 losses (loss_double.py): off until switched on
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "account_usd", "max_lots")
 LIMITS = {"k": (0.2, 3.0), "w": (0.25, 4.0), "trigger": (0.0, 3.0), "tp": (0.1, 0.95), "sl": (0.25, 10.0),
@@ -590,7 +592,7 @@ class CondorSection:
                     raise ValueError(f"{WEEKDAY_LISTS[k]} must be a list of weekdays, 0 = Monday ... 6 = Sunday.")
                 if any(not 0 <= x <= 6 for x in v):
                     raise ValueError(f"{WEEKDAY_LISTS[k]} must be weekdays 0 (Monday) to 6 (Sunday).")
-            elif k == "enabled":
+            elif k in ("enabled", "double_after_losses"):
                 v = bool(v)
             s[k] = v
         if s.get("min_iv_rv") and s.get("max_iv_rv") and float(s["min_iv_rv"]) >= float(s["max_iv_rv"]):
@@ -693,10 +695,17 @@ class CondorSection:
             return p
         loss1 = (width - credit + fee1) * cv
         capital = strategy_capital(s)
-        budget = capital * float(s["risk_pct"]) / 100
-        if s["max_loss_usd"]:
-            budget = min(budget, float(s["max_loss_usd"]))
-        lots = int(max(0, min(self.lots_cap(s), int(budget / loss1))) * size)   # IV sizing after every cap
+        by_risk = int(capital * float(s["risk_pct"]) / 100 / loss1)
+
+        def capped(n):      # the $ cap (max loss per trade), the contracts cap, then IV sizing after every cap
+            if s["max_loss_usd"]:
+                n = min(n, int(float(s["max_loss_usd"]) / loss1))
+            return int(max(0, min(self.lots_cap(s), n)) * size)
+        lots_1x = capped(by_risk)
+        double = self.double_now(u, s)
+        lots = capped(by_risk * ld.FACTOR) if double else lots_1x   # 2x after 3 losses: 2x before the caps
+        if double and lots >= 1:
+            p.update(loss_double=True, lots_1x=lots_1x, double_note=ld.lots_note(lots, lots_1x))
         if lots < 1:
             p["problems"].append("The capital is too small for one contract"
                                  + (f" at {size:g}x size." if size < 1 else "."))
@@ -710,6 +719,19 @@ class CondorSection:
                  adjust_at=_adjust_levels(s, legs, got["em"]), legs=legs)
         return p
 
+    def double_now(self, u, s):
+        """2x after 3 losses (loss_double, setting double_after_losses): True when this section's next trade on
+        coin u takes 2x the contracts, from the earlier trades of its slot (coin, entry hour, structure)."""
+        if not s.get("double_after_losses"):
+            return False
+        T = self.trades_t
+        with db.begin() as conn:
+            rows = conn.execute(select(T.c.lots, T.c.status, T.c.pnl_usd, T.c.loss_double).where(
+                T.c.underlying == u, T.c.entry_hour == int(s["entry_hour_utc"]), T.c.structure == s["structure"],
+                T.c.lots >= 1, T.c.status.in_(DONE + ("open",)))
+                .order_by(T.c.opened_at.desc(), T.c.id.desc()).limit(20)).all()
+        return ld.next_doubled(ld.live_history(rows[::-1], DONE))
+
     # ------------------------------------------------------------ entry
     def _insert(self, u, day, status, p, s, note=None):
         with db.begin() as conn:
@@ -721,6 +743,7 @@ class CondorSection:
                 max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), adjustments=0, note=note,
                 capital_usd=p.get("capital"),
                 plock=trail_rules.enabled(self.key) if status == "open" else None,
+                loss_double=True if status == "open" and p.get("loss_double") else None,
                 opened_at=db.now_utc(), closed_at=None if status == "open" else db.now_utc()))
             return r.inserted_primary_key[0]
 
@@ -769,13 +792,15 @@ class CondorSection:
 
     def _open(self, u, day, p, s, now, note=None):
         """Book the plan p (no problems) as the paper trade of `day`; note (Trade now) goes before its size note."""
-        tid = self._insert(u, day, "open", p, s, " ".join(x for x in (note, p.get("size_note")) if x) or None)
+        tid = self._insert(u, day, "open", p, s,
+                           " ".join(x for x in (note, p.get("double_note"), p.get("size_note")) if x) or None)
         self._checked[tid] = int(now.timestamp()) // bt.BAR      # first check on the next candle
         legs = ", ".join(f"{l['action']} {l['strike']:g}{'C' if l['leg'].endswith('call') else 'P'} @ {l['price']:,.2f}"
                          for l in p["legs"])
         text = (f"{STRUCTURES[s['structure']]} {u} #{tid} (paper): {legs}; {p['lots']} contracts, "
                 f"max loss {p['max_loss_usd']:.2f} USD"
                 + (f"; options {p['iv_rv']:.2f}x the recent move" if p.get("iv_rv") is not None else "")
+                + (f"; {p['double_note']}" if p.get("double_note") else "")
                 + (f"; {p['size_note']}" if p.get("size_note") else ""))
         self._log(u, "OPEN", text,
                   {"trade_id": tid, "iv_rv": p.get("iv_rv"), "iv_atm": p.get("iv_atm"), "iv_rank": p.get("iv_rank"),
@@ -949,7 +974,8 @@ class CondorSection:
     # ------------------------------------------------------------ losing-streak pause
     def _pause_key(self, s, day):
         rules = {k: s.get(k) for k in self.defaults
-                 if k not in ("enabled", "pause_days", "capital_pct", "account_usd", "max_lots") + IV_KEYS}
+                 if k not in ("enabled", "pause_days", "capital_pct", "account_usd", "max_lots",
+                              "double_after_losses") + IV_KEYS}
         return (day + json.dumps(rules, sort_keys=True, default=str) + str(s.get("pause_days"))
                 + str(bt.liq_close_at())    # the backtest's paper liquidation estimate
                 + str(trail_rules.enabled(self.key)))   # the optional profit lock

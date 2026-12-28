@@ -55,6 +55,7 @@ import app_logger
 import credential_store as cs
 import daily_premium_bt as bt
 import db
+import loss_double as ld
 import options_market as om
 import options_trading as ot
 import risk_manager as rm
@@ -66,6 +67,7 @@ CHECK_SECONDS = 15
 ENTRY_WINDOW_MIN = 30
 SOURCE = "daily_premium"
 LIVE_PHRASE = "SELL OPTIONS"
+SETTLED = ("take_profit", "stop_loss", "expired", "closed")   # dp_trades statuses of a trade that has ended
 
 SETTING_DEFAULTS = {**bt.DEFAULTS, "enabled": False, "mode": "paper", "max_lots": 1000,
                     "capital_usd": None,     # the strategy's own capital (USD) on capital_since; sizes from it + its own P&L
@@ -147,7 +149,7 @@ def save_settings(updates, phrase=None):
         elif k == "strike_rule":
             if v not in ("em", "premium"):
                 raise ValueError("strike_rule must be em or premium")
-        elif k in ("enabled", "size_from_em_strikes"):
+        elif k in ("enabled", "size_from_em_strikes", "double_after_losses"):
             v = bool(v)
         new[k] = v
     going_live = new["mode"] == "live" and new["enabled"] and not (cur["mode"] == "live" and cur["enabled"])
@@ -259,11 +261,26 @@ def _quoted(legs):
     return all(q.get("bid" if a == "sell" else "ask") for _, q, a, _ in legs)
 
 
-def plan(u, s=None, mode=None, hour=None):
+def double_now(u, s, mode, hour):
+    """2x after 3 losses (loss_double, setting double_after_losses): True when the same-day strategy's trade on
+    coin u at entry hour `hour` (UTC) takes 2x the contracts, from that slot's earlier trades in this mode."""
+    if not s.get("double_after_losses") or hour is None:
+        return False
+    T = dp_trades
+    with db.begin() as conn:
+        rows = conn.execute(select(T.c.lots, T.c.status, T.c.pnl_usd, T.c.loss_double).where(
+            T.c.underlying == u, T.c.mode == mode, T.c.strategy.is_(None), T.c.entry_hour == int(hour),
+            T.c.lots >= 1, T.c.status.in_(SETTLED + ("open", "opening")))
+            .order_by(T.c.opened_at.desc(), T.c.id.desc()).limit(20)).all()
+    return ld.next_doubled(ld.live_history(rows[::-1], SETTLED))
+
+
+def plan(u, s=None, mode=None, hour=None, double=False):
     """Today's condor at live prices (no orders). Returns a dict with
     `ok`, legs, credit, lots and the reasons when it can't trade. hour: the entry hour (UTC) of an entry - the
     price history then ends at that hour's start, as in the backtest; without it (a preview), at the last
-    finished 5-minute candle."""
+    finished 5-minute candle. double (double_now): 2x the risk-based contracts before the caps (loss_double,
+    lots_1x and double_note in the plan)."""
     s = s or get_settings()
     mode = mode or s["mode"]
     out = {"underlying": u, "ok": False, "problems": [], "mode": mode}
@@ -395,12 +412,13 @@ def plan(u, s=None, mode=None, hour=None):
         return out
     per_lot = (width - credit) * cv + fees * cv
     sz = size_per_lot if size_per_lot and size_per_lot > 0 else per_lot
-    lots = int(capital * float(s["risk_pct"]) / 100 // sz) if sz > 0 else 0
+    lots_1x = int(capital * float(s["risk_pct"]) / 100 // sz) if sz > 0 else 0
+    lots = lots_1x * (ld.FACTOR if double else 1)    # 2x after 3 losses: 2x before the caps
     cap = min(int(s["max_lots"]), int(rm.get_config().get("max_option_contracts", 10)))
     if s.get("max_risk_usd") and sz > 0:   # $ cap: the trade's max loss never above max_risk_usd
         cap = min(cap, int(float(s["max_risk_usd"]) // sz))
     out.update(capital=capital, max_loss_per_lot=per_lot, size_loss_per_lot=sz, lots_by_risk=lots, lots_cap=cap)
-    lots = min(lots, cap)
+    lots, lots_1x = min(lots, cap), min(lots_1x, cap)
     out["atm_iv"] = bt.annual_iv(em_mkt, spot, hours)
     size = bt.iv_size(s, out["atm_iv"])
     if size <= 0:   # calm market, no trade: followed with 0 lots (holds the coin's slot, as in the backtest)
@@ -410,7 +428,7 @@ def plan(u, s=None, mode=None, hour=None):
         return out
     if size < 1:   # calm market: most of the big losses came there
         out["lots_full"] = lots
-        lots = int(lots * size)
+        lots, lots_1x = int(lots * size), int(lots_1x * size)
         out["size_note"] = (f"Calm market (annual IV {out['atm_iv'] * 100:.0f}% <= {float(s['low_iv']) * 100:g}%): "
                             f"{size:g}x size, {lots} of {out['lots_full']} lots.")
     out["lots"] = lots
@@ -418,6 +436,8 @@ def plan(u, s=None, mode=None, hour=None):
         out["problems"].append(f"One lot risks {per_lot:.2f} USD - more than {s['risk_pct']}% of the strategy capital "
                                f"({capital:.2f} USD)" + (f" or the {float(s['max_risk_usd']):g} USD cap" if s.get("max_risk_usd") else "") + ".")
         return out
+    if double:
+        out.update(loss_double=True, lots_1x=lots_1x, double_note=ld.lots_note(lots, lots_1x))
     out.update(max_profit_usd=credit * cv * lots, max_loss_usd=per_lot * lots, ok=True)
     return out
 
@@ -430,8 +450,9 @@ def _insert_trade(u, day, mode, status, p, note=None, hour=None):
             expiry=datetime.fromisoformat(p["expiry"].replace("Z", "+00:00")) if p.get("expiry") else None,
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs"), credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
-            max_profit_usd=p.get("max_profit_usd"), capital_usd=p.get("capital"), note=note, opened_at=db.now_utc(),
-            plock=trail_rules.enabled("daily_premium")))
+            max_profit_usd=p.get("max_profit_usd"), capital_usd=p.get("capital"),
+            note=" ".join(x for x in (note, p.get("double_note")) if x) or None, opened_at=db.now_utc(),
+            plock=trail_rules.enabled("daily_premium"), loss_double=True if p.get("loss_double") else None))
         return r.inserted_primary_key[0]
 
 
@@ -443,7 +464,7 @@ def _update_trade(tid, **values):
 def open_today(u, s=None, hour=None):
     s = s or get_settings()
     mode, day = s["mode"], datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    p = plan(u, s, mode, hour)
+    p = plan(u, s, mode, hour, double=double_now(u, s, mode, hour))
     if not p["ok"]:
         text = f"Daily Premium {u} {day}: no trade - " + "; ".join(p["problems"])
         _insert_trade(u, day, mode, "skipped", p, note="; ".join(p["problems"]), hour=hour)
@@ -622,7 +643,7 @@ _pause = {"key": None, "state": None, "running": False, "error_at": 0.0}
 
 
 def _pause_key(s, day):
-    keep = {k: s.get(k) for k in bt.DEFAULTS if k != "pause_below_avg_days"}
+    keep = {k: s.get(k) for k in bt.DEFAULTS if k not in ("pause_below_avg_days", "double_after_losses")}   # size only
     return (day + json.dumps(keep, sort_keys=True, default=str) + str(s.get("pause_below_avg_days"))
             + str(bt.liq_close_at())    # the backtest's paper liquidation estimate
             + str(trail_rules.enabled("daily_premium")))   # and the optional profit lock
@@ -846,7 +867,7 @@ def _entry_now(r, s, now, age):
     try:
         # No hour, as the preview behind "Would trade now": priced on the latest prices.
         # The hour form ends the history at today's hh:00, wrong for an entry not reached yet.
-        p = plan(u, s, mode)
+        p = plan(u, s, mode, double=double_now(u, s, mode, hour))
     except Exception as e:     # network, a price not out: tried again on the next pass
         raise en.Retry(f"no usable prices ({e}).")
     if not p["ok"]:
