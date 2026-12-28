@@ -20,7 +20,7 @@ Up to four extra trades a night next to the same-day strategy (daily_premium.py)
   * Held to expiry, no take profit, unless the default stop-loss is reached
     (dp_stop, 4 x ATR past the sold strike or the option chain's stop, the
     farther: a safety net). The maximum loss is fixed by the bought strike.
-  * 2x after 3 losses (loss_double, setting double_after_losses, on by
+  * 2x after 3 losses (loss_double, setting double_after_losses, off by
     default): when an entry time's last 3 trades in this mode all lost, its
     next 2 trades take 2x the contracts (each entry time is its own slot), then
     1x again; the caps (max loss per night, max contracts) are kept.
@@ -66,7 +66,8 @@ Z_WINDOW, Z_MIN = 60, 11
 SETTINGS_ID = 2          # dp_settings row (1 = the same-day strategy)
 DEFAULTS = {"enabled": False, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 500,   # per night
             "mode": "paper",     # paper / live (Strategy control)
-            "double_after_losses": True}   # 2x after 3 losses (loss_double), per entry time
+            "double_after_losses": False}   # 2x after 3 losses (loss_double), per entry time: off by default
+DOUBLE_V = 2             # stored with the settings; older ones (2x on by default, 2026-12-28) take 2x off once
 SETTLED = ("expired", "closed")    # dp_trades statuses of a trade that has ended
 SOURCE = lv.SOURCES["overnight"]   # the live orders' source
 
@@ -153,6 +154,8 @@ def _load():
         row = conn.execute(select(dp_settings.c.settings).where(dp_settings.c.id == SETTINGS_ID)).first()
     d = row.settings if row and isinstance(row.settings, dict) else {}
     s = {k: d.get(k, v) for k, v in DEFAULTS.items()}
+    if d.get("double_v") != DOUBLE_V:   # saved while 2x was on by default: switched off once
+        s["double_after_losses"] = DEFAULTS["double_after_losses"]
     if s["mode"] not in lv.MODES:
         s["mode"] = "paper"
     z = d.get("z") or {}
@@ -162,7 +165,7 @@ def _load():
 
 
 def _store(s, z, exists):
-    data = {**s, "z": {k: [list(x) for x in v[-200:]] for k, v in z.items()}}
+    data = {**s, "double_v": DOUBLE_V, "z": {k: [list(x) for x in v[-200:]] for k, v in z.items()}}
     with db.begin() as conn:
         if exists:
             conn.execute(update(dp_settings).where(dp_settings.c.id == SETTINGS_ID).values(

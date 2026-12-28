@@ -17,7 +17,7 @@ One trade per coin (BTC, ETH) each evening, next to the same-day strategy
     (status "stop_hedge" until then, "stop_loss" once settled). Both are checked
     once per 5-minute candle, as in the test. Otherwise held to expiry.
   * Risk 30% of the strategy capital per trade (no $400 cap).
-  * 2x after 3 losses (loss_double, setting double_after_losses, on by
+  * 2x after 3 losses (loss_double, setting double_after_losses, off by
     default): when a coin's last 3 trades in this mode all lost, its next 2
     trades take 2x the contracts (BTC and ETH apart), then 1x again; the caps
     (max loss per trade, max contracts) are kept.
@@ -67,7 +67,8 @@ KEEP = 0.5               # share of the bought option held to expiry after the s
 SETTINGS_ID = 3          # dp_settings row (1 = same-day strategy, 2 = overnight ETH trade)
 DEFAULTS = {"enabled": True, "risk_pct": 30.0, "max_loss_usd": 100000.0, "max_lots": 1000,
             "mode": "paper",     # paper / live (Strategy control)
-            "double_after_losses": True}   # 2x after 3 losses (loss_double), per coin
+            "double_after_losses": False}   # 2x after 3 losses (loss_double), per coin: off by default
+DOUBLE_V = 2             # stored with the settings; older ones (2x on by default, 2026-12-28) take 2x off once
 SOURCE = lv.SOURCES["trend2130"]   # the live orders' source
 DONE = ("expired", "take_profit", "stop_loss", "closed")
 LIVE = ("open", "stop_hedge")   # stop_hedge = stopped, part of the bought option still held to expiry
@@ -81,6 +82,8 @@ def _load():
         row = conn.execute(select(dp_settings.c.settings).where(dp_settings.c.id == SETTINGS_ID)).first()
     d = row.settings if row and isinstance(row.settings, dict) else {}
     s = {k: d.get(k, v) for k, v in DEFAULTS.items()}
+    if d.get("double_v") != DOUBLE_V:   # saved while 2x was on by default: switched off once
+        s["double_after_losses"] = DEFAULTS["double_after_losses"]
     if s["mode"] not in lv.MODES:
         s["mode"] = "paper"
     return s, row is not None
@@ -114,9 +117,9 @@ def save_settings(updates):
     with db.begin() as conn:
         if exists:
             conn.execute(update(dp_settings).where(dp_settings.c.id == SETTINGS_ID).values(
-                settings=s, updated_at=db.now_utc()))
+                settings={**s, "double_v": DOUBLE_V}, updated_at=db.now_utc()))
         else:
-            conn.execute(insert(dp_settings).values(id=SETTINGS_ID, settings=s, updated_at=db.now_utc()))
+            conn.execute(insert(dp_settings).values(id=SETTINGS_ID, settings={**s, "double_v": DOUBLE_V}, updated_at=db.now_utc()))
     rm.log_decision("BTC/ETH", "DAILY_PREMIUM_SETTINGS", f"21:30 trend spread settings: {s}", s, strategy="daily_premium")
     return s
 
