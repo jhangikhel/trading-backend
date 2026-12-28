@@ -66,6 +66,11 @@ RULES_SECONDS = 5                 # stop / expiry checks at most this often
 OPEN_STATUSES = ("opening", "open", "closing")
 STOP_SIDES = {"call_spread": ("above",), "put_spread": ("below",),
               "iron_condor": ("above", "below"), "iron_butterfly": ("above", "below")}
+# The option rule's ATR multiple where it is not dp_stop.ATR_X (1). An iron butterfly sells both options at the price,
+# so 1 x ATR past the strike is hit on ordinary moves. Backtest to 28 Dec 2026, 75 USD risk a trade, 1 x -> 3 x ATR (each
+# the farther of it and the chain's stop): BTC + ETH 12 months 174 -> 1,157 USD, 6 months 400 -> 1,188, 15 days
+# -55 -> -25; gold since 24 Jul -192 -> 332.
+STOP_ATR_X = {"iron_butterfly": 3.0}
 
 _open_lock = threading.Lock()
 _pass_lock = threading.Lock()
@@ -218,14 +223,14 @@ def _if_hit(legs, level, spot, years, cv, lots, open_fees, max_profit, max_loss,
             "how": "greeks" if how == {"greeks"} else "iv" if "greeks" not in how else "greeks+iv"}
 
 
-def _rule_stop(coin, legs, q, sold, credit, spot):
+def _rule_stop(coin, legs, q, sold, credit, spot, x=dp_stop.ATR_X):
     """The option rule's stop on one losing side (q +1 above / -1 below), as Daily premium's default stop
-    (dp_stop): the farther of the sold strike +/- ATR_X x ATR(14, 1-hour candles) and the option chain's stop.
+    (dp_stop): the farther of the sold strike +/- x ATR(14, 1-hour candles) and the option chain's stop.
     What can't be read is left out; with neither, the break-even. None when the price is already past it."""
     bar = int(time.time()) // 300 * 300
     levels = []
     try:
-        levels.append(dp_stop.atr_level(q, sold, tc._atr_at(coin, bar)))
+        levels.append(dp_stop.atr_level(q, sold, tc._atr_at(coin, bar), x))
     except Exception as e:
         app_logger.log_warning("ask_ai", f"{coin}: ATR for the default stop not read ({e})")
     try:
@@ -254,7 +259,7 @@ def _default_stops(structure, levels, spot, coin, legs, credit):
         if ai_side == side and q * (sl - sold) >= 0:
             out[side], src[side] = sl, "ai"
             continue
-        out[side] = _rule_stop(coin, legs, q, sold, credit, spot)
+        out[side] = _rule_stop(coin, legs, q, sold, credit, spot, STOP_ATR_X.get(structure, dp_stop.ATR_X))
         if out[side] is None:
             notes.append(f"NO STOP {side} the price: it is already past the level the option rule gives. Set one, or "
                          f"the trade is held to expiry on that side.")
