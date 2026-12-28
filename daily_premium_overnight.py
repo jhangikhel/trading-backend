@@ -48,6 +48,7 @@ import daily_premium_bt as bt
 import db
 import live_options as lv
 import loss_double as ld
+import option_capital
 import options_market as om
 import risk_manager as rm
 from db import dp_settings, dp_trades
@@ -215,16 +216,12 @@ def _record_z(entry, day, z):
 
 
 # ---------------------------------------------------------------- the plan
-def _capital(mode="paper"):
-    """Daily premium's capital_pct of the account: paper equity, or the live account's available balance (None
-    when it can't be read)."""
+def _capital(mode, day, strategy=STRATEGY):
+    """What a trade expiring on `day` is sized from: Daily premium's capital_pct of the starting account plus this
+    strategy's own results before that day, as the backtests compound (option_capital). strategy: dp_trades.strategy
+    (the 21:30 trend uses it too). None when the live balance can't be read."""
     import daily_premium as dp
-    eq = dp.account_equity(mode)[0]
-    if eq is None:
-        if mode == "live":
-            return None
-        eq = 0
-    return eq * float(dp.get_settings().get("capital_pct", 50)) / 100
+    return option_capital.capital(dp.get_settings().get("capital_pct", 50), mode, dp_trades, day, strategy)[0]
 
 
 def _lots_cap(s):
@@ -352,7 +349,7 @@ def plan(now=None):
         return p
     fee1 = bt.fee(spot, bid, U) + bt.fee(spot, ask, U)
     loss1 = (width - credit + fee1) * cv
-    capital = p["capital"] = _capital(s["mode"])       # stored with the trade (capital_usd)
+    capital = p["capital"] = _capital(s["mode"], p["trade_day"])       # stored with the trade (capital_usd)
     if capital is None:
         raise NotReady("The live balance could not be read.")
     budget = capital * float(s["risk_pct"]) / 100 / len(ENTRIES)   # the settings are for the whole night

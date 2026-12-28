@@ -30,6 +30,7 @@ import liq_guard
 import risk_manager as rm
 import trading_scheduler as ts
 import price_triggers as pt
+import option_capital
 import options_trading
 import app_logger
 from delta_broker import DeltaBroker, DeltaBrokerError
@@ -715,12 +716,29 @@ def liquidation_guard():
     return liq_guard.status()
 
 
+@router.get("/option-capital", summary="What the option strategies size from: the starting balances (paper, live)")
+def get_option_capital():
+    return option_capital.info()
+
+
+@router.post("/option-capital/restart", summary="Record the live balance as the option strategies' starting balance again")
+def restart_option_capital():
+    """After a deposit or a withdrawal: each live option strategy sizes from its share of the balance now plus its
+    results from now on. Admins only (auth.py); no order is placed or changed."""
+    try:
+        option_capital.restart_live()
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return option_capital.info()
+
+
 @router.get("/balance/paper", summary="Paper balance: starting equity + realized paper P&L + Iron condor, Gold condor, DP Overnight, DP Trend 21:30 and Twin spreads results")
 def paper_balance():
     """equity = paper_starting_equity + every realized paper trade (futures, and options after fees)
     + the settled P&L of Iron condor, Gold condor, Daily Premium Overnight, DP Trend 21:30, Twin spreads and the
     paper Ask AI option trades (simulated on their own, listed under included).
-    The option strategies size their paper trades from a % of this equity. account_equity = without them (futures).
+    The option strategies size from their share of the starting equity plus their own results (option_capital).
+    account_equity = without them (futures).
     Only trades placed in paper mode: a strategy's live trades are real Delta positions (the live account).
     separate is kept (empty) for older clients."""
     cfg = rm.get_config()

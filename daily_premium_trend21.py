@@ -229,7 +229,7 @@ def plan(u, now=None):
         p["problems"].append("No usable credit at live prices.")
         return p
     loss1 = (width - credit + fee1) * cv
-    capital = p["capital"] = _capital(s["mode"])       # stored with the trade (capital_usd)
+    capital = p["capital"] = _capital(s["mode"], p["trade_day"], STRATEGY)       # stored with the trade (capital_usd)
     if capital is None:
         raise NotReady("The live balance could not be read.")
     lots_1x = int(capital * float(s["risk_pct"]) / 100 / loss1)

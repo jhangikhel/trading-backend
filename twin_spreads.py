@@ -55,6 +55,7 @@ import daily_premium_bt as bt
 import db
 import iron_condor_paper as icp
 import live_options as lv
+import option_capital
 import options_market as om
 import risk_manager as rm
 import twin_spreads_bt as tb
@@ -167,9 +168,9 @@ def plan(u, now=None):
         raise ValueError(f"Coin must be one of {', '.join(tb.COINS)}.")
     now = now or datetime.now(timezone.utc)
     s = get_settings()
-    capital = _capital(s, s["mode"])
     entry = next_entry(now)
     exp = entry.replace(hour=EXPIRY_HOUR)
+    capital = _capital(s, s["mode"], exp.strftime("%Y-%m-%d"))
     at_entry = now >= entry
     te = int(entry.timestamp()) if at_entry else (int(now.timestamp()) - ENTRY_DELAY_S) // BAR * BAR
     texp = int(exp.timestamp())
@@ -250,14 +251,14 @@ def plan(u, now=None):
     return p
 
 
-def _capital(s, mode):
-    """What the risk % is taken of: capital_pct of the account's balance now (paper: the paper balance, live: the
-    available balance), as the other option strategies. NotReady when the live balance can't be read."""
-    import daily_premium as dp
-    eq, src = dp.account_equity(mode)
-    if eq is None:
-        raise NotReady(f"The live balance could not be read ({src}).")
-    return float(eq) * float(s["capital_pct"]) / 100
+def _capital(s, mode, day):
+    """What the risk % of a spread expiring on `day` is taken of: capital_pct of the starting account plus this
+    strategy's own results before that day, as its backtest and the other option strategies (option_capital).
+    NotReady when the live balance can't be read."""
+    cap, info = option_capital.capital(s["capital_pct"], mode, ts_trades, day)
+    if cap is None:
+        raise NotReady(f"The live balance could not be read ({info['source']}).")
+    return cap
 
 
 def _short_of_balance(n):
@@ -698,7 +699,7 @@ def _roll_open(t, s, typ, hit):
 
     if t.mode == "live" and s.get("mode") != "live":
         return "none", "Twin spreads was switched to paper: no new live spread is opened."
-    capital = _capital(s, t.mode)
+    capital = _capital(s, t.mode, t.trade_day)
     old_short = next(l for l in t.legs if l["action"] == "sell")
     pk, why = tb.pick_roll(u, t.rule, typ, float(old_short["strike"]), S, (int(exp.timestamp()) - tc) / tb.YEAR,
                            price, s)

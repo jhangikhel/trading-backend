@@ -1,6 +1,7 @@
 """
-Combined backtest - Iron condor + Iron butterfly + Daily premium + Gold condor + Twin spreads from ONE pot
-==========================================================================================================
+Combined backtest - Iron condor + Iron butterfly + Daily premium + DP Overnight + DP 21:30 trend + Gold condor +
+Twin spreads from ONE pot
+================================================================================================================
 Each strategy picks its trades with its own rules, exactly as its own backtest does
 (iron_condor_bt.select_trades / daily_premium_bt.select_trades: every filter there works
 in R, so no capital is needed yet). Then one pot holds all of them:
@@ -23,11 +24,15 @@ cap), compounding on its own results: its trades here are its own backtest's tra
 starting pot (twin_spreads_bt.select_trades). A day's spreads are all sized before the day's
 results are known, so one strategy's results never change another's trades.
 
+DP Overnight (ov) and DP 21:30 trend (t21) come from dp_evening_bt with the rules they trade with now; each sizes from
+its own part like Daily premium (live: Daily premium's capital_pct of the starting account plus its own results).
+
 Iron condor and Iron butterfly are both the BTC/ETH Iron condor section's engine (iron_condor_bt),
 each with its structure fixed: "ic" (shorts k x the move out) and "fly" (both shorts at the money).
 
 Timing: Daily premium enters 02-07 UTC and settles 12:00 UTC the same day; Iron condor and Iron
-butterfly enter 16:05 UTC the day before and settle 12:00 UTC; Gold condor enters 17:05 UTC the
+butterfly enter 16:05 UTC the day before and settle 12:00 UTC; DP Overnight enters 17:00-20:30 UTC and DP 21:30
+trend 16:00 UTC the day before and both settle 12:00 UTC; Gold condor enters 17:05 UTC the
 day before and settles 16:00 UTC; Twin spreads enters 10:00 UTC and settles 12:00 UTC the same day
 (its backtest lists a day once its expiry has settled). So everything that settles on a day was opened after the day before's
 results were known - the start-of-day balance Daily premium sizes from is already final.
@@ -41,15 +46,16 @@ pot, the curve, the months and every figure until they settle (daily_premium_bt.
 import numpy as np
 
 import daily_premium_bt as bt
+import dp_evening_bt as evening
 import iron_condor_bt as icbt
 import iron_condor_paper as icp
 import gold_condor_paper as gcp
 import loss_double
 import twin_spreads_bt as tsbt
 
-ORDER = ("ic", "fly", "dp", "gc", "ts")
-TITLES = {"ic": "Iron condor", "fly": "Iron butterfly", "dp": "Daily premium", "gc": "Gold condor",
-          "ts": "Twin spreads"}
+ORDER = ("ic", "fly", "dp", "ov", "t21", "gc", "ts")
+TITLES = {"ic": "Iron condor", "fly": "Iron butterfly", "dp": "Daily premium", "ov": "DP Overnight",
+          "t21": "DP 21:30 trend", "gc": "Gold condor", "ts": "Twin spreads"}
 CONDOR_STRUCTURE = {"ic": "ic", "fly": "fly"}   # parts on the Iron condor section, each with its structure fixed
 GOLD_FROM = "2026-07-24"      # Delta's Gold options began 24 Jul 2026
 
@@ -60,6 +66,9 @@ def _select(key, from_date, to_date, settings, progress, asof=None, capital=None
     if key == "dp":
         trades, skips, s, unders, to_day = bt.select_trades(from_date, to_date, settings, progress, asof=asof)
         return trades, skips, s, s, unders, to_day
+    if key in evening.KEYS:
+        trades, skips, s, coins, to_day = evening.select_trades(key, from_date, to_date, settings, progress, asof)
+        return trades, skips, s, evening.sizing(key, s), coins, to_day
     if key == "ts":           # already sized (% of its part, compounding); only settled days
         with tsbt.RUN_LOCK:
             trades, skips, s, to_day = tsbt.select_trades(from_date, to_date, settings, progress, capital=capital)
@@ -84,7 +93,7 @@ def strategy_from(key, from_date):
 
 def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None, upto_now=False):
     """from/to: 'YYYY-MM-DD' (inclusive). parts: {key: {"settings": {...}, "share_pct": 1-100}} for the
-    strategies to run (keys ic / fly / dp / gc / ts; settings as each strategy's own backtest takes them, with lots_cap).
+    strategies to run (keys ORDER; settings as each strategy's own backtest takes them, with lots_cap).
     progress(key, done, total). Returns the report (daily_premium_bt._report format plus the per-strategy
     parts: strategies, together, months[].by (trades, wins, pnl after fees, fees), equity_curve[].cum / .day_pnl,
     trades[].strategy). upto_now: a to_date of today runs up to now (see the module's notes)."""

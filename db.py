@@ -673,7 +673,7 @@ app_settings = Table(
 # Daily Premium (daily_premium.py): same-day option iron condors on BTC/ETH.
 dp_settings = Table(
     "dp_settings", metadata,
-    Column("id", Integer, primary_key=True),                 # 1 = same-day strategy, 2 = overnight trade, 3 = 21:30 trend spread
+    Column("id", Integer, primary_key=True),                 # 1 = same-day strategy, 2 = overnight trade, 3 = 21:30 trend spread, 4 = the option strategies' live starting balance (option_capital)
     Column("settings", JSONText, nullable=False),
     Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
 )

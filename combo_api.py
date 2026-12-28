@@ -1,6 +1,6 @@
 """
-Combined backtest endpoints (combo_bt.py): Iron condor + Iron butterfly + Daily premium + Gold condor
-+ Twin spreads from one pot.
+Combined backtest endpoints (combo_bt.py): Iron condor + Iron butterfly + Daily premium + DP Overnight
++ DP 21:30 trend + Gold condor + Twin spreads from one pot.
 
 POST /combo/backtest       start it in the background -> {job_id}
 GET  /combo/backtest/{id}  progress (per strategy too), then the report
@@ -27,6 +27,7 @@ import app_logger
 import combo_bt
 import daily_premium_bt as dpbt
 import daily_premium_api as dpapi
+import dp_evening_bt as evening
 import gold_condor_paper as gcp
 import iron_condor_api as icapi
 import iron_condor_paper as icp
@@ -49,6 +50,15 @@ class DpPartIn(dpapi.BacktestRulesIn):
     share_pct: float = Field(100.0, gt=0, le=100)
 
 
+class EveningPartIn(BaseModel):
+    """DP Overnight / DP 21:30 trend: their rules are fixed; the sizes (default: the saved ones, for the whole
+    evening) and the share of the pot."""
+    risk_pct: Optional[float] = Field(None, ge=0.5, le=50)
+    max_loss_usd: Optional[float] = Field(None, ge=10)      # sent as null = no $ limit
+    double_after_losses: Optional[bool] = None
+    share_pct: float = Field(100.0, gt=0, le=100)
+
+
 class TsPartIn(tsapi.BacktestRulesIn):
     """Twin spreads rules (as its own backtest takes them); sized as a % of its part of the pot."""
     share_pct: float = Field(100.0, gt=0, le=100)
@@ -61,12 +71,20 @@ class ComboIn(BaseModel):
     ic: Optional[CondorPartIn] = None    # left out = not in the test
     fly: Optional[CondorPartIn] = None
     dp: Optional[DpPartIn] = None
+    ov: Optional[EveningPartIn] = None
+    t21: Optional[EveningPartIn] = None
     gc: Optional[CondorPartIn] = None
     ts: Optional[TsPartIn] = None
 
 
 def _rules(part, model, **fixed):
     return model(**{**part.model_dump(exclude_unset=True, exclude={"share_pct"}), **fixed})
+
+
+def _evening_settings(key, part):
+    """The strategy's settings now with the part's sizes over them."""
+    over = part.model_dump(exclude_unset=True, exclude={"share_pct"})
+    return {**evening.live_settings(key), **{k: v for k, v in over.items() if v is not None or k == "max_loss_usd"}}
 
 
 def _run_job(job_id, from_date, to_date, parts, capital):
@@ -87,8 +105,7 @@ def _run_job(job_id, from_date, to_date, parts, capital):
             _jobs[job_id].update(status="error", error=str(e), running=None)
 
 
-@router.post("/backtest", summary="Start a combined Iron condor + Iron butterfly + Daily premium + Gold condor "
-                                  "+ Twin spreads backtest from one pot")
+@router.post("/backtest", summary="Start a combined backtest of the option strategies from one pot")
 def start_backtest(body: ComboIn):
     if body.to_date < body.from_date:
         raise HTTPException(400, "to_date must not be before from_date.")
@@ -98,10 +115,11 @@ def start_backtest(body: ComboIn):
         raise HTTPException(400, f"Max {MAX_BACKTEST_DAYS} days per backtest.")
     if body.from_date < HISTORY_FROM:
         raise HTTPException(400, f"Option history starts on {HISTORY_FROM:%d %b %Y}.")
-    if not (body.ic or body.fly or body.dp or body.gc or body.ts):
+    picked = [k for k in combo_bt.ORDER if getattr(body, k)]
+    if not picked:
         raise HTTPException(400, "Pick at least one strategy.")
     gold_from = date.fromisoformat(combo_bt.GOLD_FROM)
-    if body.gc and not (body.ic or body.fly or body.dp or body.ts) and body.to_date < gold_from:
+    if picked == ["gc"] and body.to_date < gold_from:
         raise HTTPException(400, f"Gold condor options start on {gold_from:%d %b %Y}.")
     parts = {}
     for k, part in (("ic", body.ic), ("fly", body.fly)):
@@ -111,6 +129,9 @@ def start_backtest(body: ComboIn):
     if body.dp:
         parts["dp"] = {"settings": dpapi.backtest_settings(_rules(body.dp, dpapi.BacktestRulesIn)),
                        "share_pct": body.dp.share_pct}
+    for k in evening.KEYS:
+        if getattr(body, k):
+            parts[k] = {"settings": _evening_settings(k, getattr(body, k)), "share_pct": getattr(body, k).share_pct}
     if body.gc:
         parts["gc"] = {"settings": icapi.backtest_settings(gcp.SECTION, _rules(body.gc, icapi.SettingsIn)),
                        "share_pct": body.gc.share_pct}

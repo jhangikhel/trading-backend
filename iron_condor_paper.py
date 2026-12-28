@@ -121,6 +121,7 @@ import daily_premium_bt as bt
 import db
 import live_options as lv
 import loss_double as ld
+import option_capital
 import options_market as om
 import risk_manager as rm
 import trail_rules
@@ -466,20 +467,22 @@ def settle_legs(t, now):
     return px, {l["leg"]: _intrinsic(l, px) for l in legs}, "index"
 
 
-def strategy_capital(s, live=False):
-    """What a trade's size comes from: capital_pct of the paper account's balance now, or of account_usd (a
-    fixed amount) when it is set. Shared with the backtest page (iron_condor_api). live: of the live account's available
-    balance instead, and account_usd never more than that balance; None when the balance can't be read."""
+def strategy_capital(s, table, live=False, day=None):
+    """What the size of a trade expiring on `day` ('YYYY-MM-DD', default today) comes from: capital_pct of the
+    starting account plus the section's own results before that day, as its backtest compounds (option_capital;
+    table: the section's trades) - or capital_pct of account_usd (a fixed amount) when it is set. Shared with the
+    backtest page (iron_condor_api). live: the live account, and never more than its available balance; None when
+    the balance can't be read."""
     base = float(s.get("account_usd") or 0)
-    if live:
-        eq, _ = lv.live_balance()
-        if eq is None:
-            return None
-        base = min(base, eq) if base else eq
-    elif not base:
-        import daily_premium as dp
-        base = dp.account_equity("paper")[0] or 0
-    return base * float(s["capital_pct"]) / 100
+    if base:
+        if live:
+            eq, _ = lv.live_balance()
+            if eq is None:
+                return None
+            base = min(base, eq)
+        return base * float(s["capital_pct"]) / 100
+    return option_capital.capital(s["capital_pct"], "live" if live else "paper", table,
+                                  day or datetime.now(timezone.utc).strftime("%Y-%m-%d"))[0]
 
 
 _data_lock = threading.Lock()      # the pause and the IV history read the same cached days: one at a time
@@ -751,7 +754,7 @@ class CondorSection:
             p["problems"].append("No usable credit at live prices.")
             return p
         loss1 = (width - credit + fee1) * cv
-        capital = strategy_capital(s, live=s.get("mode") == "live")
+        capital = strategy_capital(s, self.trades_t, s.get("mode") == "live", p["trade_day"])
         if capital is None:
             p["problems"].append(f"Live: {lv.live_balance()[1]}.")
             return p

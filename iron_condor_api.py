@@ -250,7 +250,7 @@ def build_router(sec, prefix, tag, history_from, coin_example):
         if body.start_capital:
             capital = body.start_capital
         else:   # the strategy capital paper trading sizes from
-            capital = ic.strategy_capital(settings) or 1000.0 * float(settings["capital_pct"]) / 100
+            capital = ic.strategy_capital(settings, sec.trades_t) or 1000.0 * float(settings["capital_pct"]) / 100
         job_id = uuid.uuid4().hex[:12]
         with jobs_lock:
             for k in [k for k, j in jobs.items() if j["started"] < datetime.now(timezone.utc) - timedelta(hours=6)]:

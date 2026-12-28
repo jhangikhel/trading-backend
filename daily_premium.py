@@ -57,6 +57,7 @@ import daily_premium_bt as bt
 import dp_stop
 import db
 import loss_double as ld
+import option_capital
 import options_market as om
 import options_trading as ot
 import risk_manager as rm
@@ -200,12 +201,18 @@ def reset_to_defaults():
 
 # ---------------------------------------------------------------- equity
 def account_equity(mode):
-    """(balance, source) every option strategy's capital_pct is taken of. Paper: the paper balance with all the
-    strategies' settled results, as live, where every strategy trades from the one real balance."""
+    """(balance, source) of the account now. Paper: the paper balance with all the strategies' settled results;
+    live: the USD available. The strategies' own capital: option_capital.capital."""
     cfg = rm.get_config()
     if mode == "paper":
         own = sum(x["pnl"] for x in rm.paper_strategy_results())
         return float(cfg["paper_starting_equity"]) + rm.total_paper_pnl() + own, "paper"
+    w, why = live_wallet()
+    return (None, why) if w is None else (w["available"], "live")
+
+
+def live_wallet():
+    """({available, total, environment} of the live account's USD, None) or (None, reason)."""
     creds = cs.load_credentials()
     if not creds:
         return None, "no API key"
@@ -213,23 +220,23 @@ def account_equity(mode):
         broker = DeltaBroker(creds["api_key"], creds["api_secret"], creds["environment"])
         for b in broker.get_balances():
             if b.get("asset_symbol") in ("USD", "USDT"):
-                return float(b.get("available_balance") or b.get("balance") or 0), "live"
+                free = float(b.get("available_balance") or b.get("balance") or 0)
+                return {"available": free, "total": float(b.get("balance") or free),
+                        "environment": creds["environment"]}, None
         return None, "no USD balance"
     except Exception as e:
         return None, f"balance error: {e}"
 
 
-def strategy_capital(s, mode):
+def strategy_capital(s, mode, day=None):
     """The capital trades are sized from, as the backtest compounds it: capital_usd (set on
-    capital_since) + the P&L of this strategy's trades of the UTC days before today (the backtest
-    sizes all of a day's trades from the balance at the start of that day). Real money: never more
-    than the account's available balance. capital_usd not set: capital_pct of the account equity.
-    Returns (capital or None, info)."""
+    capital_since) + the P&L of this strategy's trades that expired before `day` (the trade's expiry
+    day, default today: the backtest sizes all of a day's trades from the balance at the start of that
+    day). Real money: never more than the account's available balance. capital_usd not set: capital_pct
+    of the starting account + its own results (option_capital). Returns (capital or None, info)."""
+    today = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if not s.get("capital_usd"):
-        eq, src = account_equity(mode)
-        info = {"source": f"{float(s['capital_pct']):g}% of the {src} account", "equity": eq}
-        return (None if eq is None else eq * float(s["capital_pct"]) / 100), info
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return option_capital.capital(s["capital_pct"], mode, dp_trades, today, None)
     since = s.get("capital_since") or today
     with db.begin() as conn:
         pnl = conn.execute(select(func.coalesce(func.sum(dp_trades.c.pnl_usd), 0.0)).where(
@@ -419,7 +426,7 @@ def plan(u, s=None, mode=None, hour=None, double=False):
     if s.get("max_credit_ratio") and credit / width > float(s["max_credit_ratio"]):
         out["problems"].append("Credit too rich: the market expects a big move today - skipped.")
         return out
-    capital, cinfo = strategy_capital(s, mode)
+    capital, cinfo = strategy_capital(s, mode, exp_t.strftime("%Y-%m-%d"))
     out.update(equity=cinfo.get("equity"), equity_source=cinfo.get("source"), capital_info=cinfo)
     if capital is None:
         out["problems"].append(f"Capital unavailable ({cinfo.get('source')}).")
