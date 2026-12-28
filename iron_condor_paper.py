@@ -78,8 +78,10 @@ days that passed the filters and earned little on the rest; 2024-01-01 to
 2026-12-22 from $1,000, condor shape: +$97 / 28.0% max drawdown (237 trades) at
 0.8, +$2,001 / 12.7% (410 trades) at 0.25, every year positive (2024 was not used
 to pick it). Older settings keep everything but k (and risk_pct). Version 5 only
-switched 2x after 3 losses on (double_after_losses, loss_double.py); older settings
-keep the rest. Version 1 was
+switched 2x after 3 losses on (double_after_losses, loss_double.py), version 6 only
+switched it off again: in the 12 months to 2026-12-28 it added next to nothing (15 trades
+of 184; from $200, without the contracts cap, +$360 / 37% max drawdown with it, +$349 / 31%
+without). Older settings keep the rest. Version 1 was
 "study version B" of research/dp_condor_fly.py (iron condor, k 0.8, w 1.0, close
 the tested side at 0.25 x EM, take profit 70%), which lost money in 2025.
 
@@ -130,15 +132,16 @@ SETTLE_WAIT_MIN = 30     # Delta's settlement still not published this long afte
 INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD", "XAUT": ".DEXAUTUSD"}   # Delta's settlement index of each coin's options
 LAST_HOUR = 3600         # no adjustment this close to expiry
 CHECK_SECONDS = 15
-RULES_VERSION = 5        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
-RULE_CHANGES = {3: ("risk_pct",), 4: ("k",), 5: ("double_after_losses",)}   # a version that changed only these defaults: older settings keep the rest
+RULES_VERSION = 6        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
+RULE_CHANGES = {3: ("risk_pct",), 4: ("k",), 5: ("double_after_losses",),
+                6: ("double_after_losses",)}   # a version that changed only these defaults: older settings keep the rest
 DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entry_hour_utc": 16,
             "k": 0.25, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
             "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
             "min_quiet_range": None, "quiet_hours": 12,
             "iv_rank_below": 0.2, "iv_rv24_above": 1.4, "iv_size": 0.5,
             "risk_pct": 7.5, "max_loss_usd": 400.0, "capital_pct": 20.0, "account_usd": 1000.0, "max_lots": 1000,
-            "double_after_losses": True,    # 2x after 3 losses (loss_double.py): on by default (rules version 5)
+            "double_after_losses": False,   # 2x after 3 losses (loss_double.py): off by default (rules version 6)
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "account_usd", "max_lots")
 LIMITS = {"k": (0.2, 3.0), "w": (0.25, 4.0), "trigger": (0.0, 3.0), "tp": (0.1, 0.95), "sl": (0.25, 10.0),
