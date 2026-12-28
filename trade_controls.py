@@ -7,8 +7,8 @@ Trade controls for Daily Premium (dp_trades), Iron Condor (ic_trades), Gold cond
   - Levels on the coin price (perp mark): stop-loss / target above or below, and a trailing stop that follows
     the price by a $ distance. Checked every few seconds; the whole trade is closed when one is hit.
   - Daily Premium default stop-loss (every DP strategy, setting default_sl_atr): the farther of the option chain's
-    stop and the sold strike +/- 2 x ATR(14) of 1-hour candles (dp_stop, as the backtest), worked out at every
-    5-minute bar and kept as rules["default_sl"]; the trade's own stop-loss on that side replaces it. Twin spreads
+    stop and the sold strike +/- 1 x ATR(14) of 1-hour candles (Overnight 4 x, 21:30 trend 2 x; dp_stop), worked
+    out at every 5-minute bar and kept as rules["default_sl"]; the trade's own stop-loss on that side replaces it. Twin spreads
     trades have the same stop, with their own default_sl_atr setting.
   - AI suggestion of those levels from the candles of a timeframe (Claude, OpenAI or a custom OpenAI-compatible
     API set up from a pasted curl command, picked on the AI page).
@@ -1052,7 +1052,8 @@ def _fire(kind, t, why):
 # ---------------------------------------------------------------- Daily Premium default stop-loss (dp_stop)
 # Every Daily Premium trade (same-day, also the 0-lot tracking ones, Overnight, 21:30 trend) whose sold leg is still
 # open has a stop-loss on the coin price: the farther of the option chain's stop (option_chain_levels' rule) and the
-# sold strike +/- default_sl_atr x ATR(14) of the perp's 1-hour candles - the backtest's rule (dp_stop). It is worked
+# sold strike +/- default_sl_atr (Overnight 4, 21:30 trend 2) x ATR(14) of the perp's 1-hour candles - the backtest's
+# rule (dp_stop). It is worked
 # out again at the start of every 5-minute bar (ATR of the candles complete by then, the chain and the price then)
 # and kept in the trade's controls as rules["default_sl"]; _check_rules checks it with the other levels (the perp
 # mark at / past it closes the whole trade). The trade's own stop-loss on that side (sl_above for a call spread,
@@ -1148,9 +1149,10 @@ def default_stop_pass():
 
 
 def _default_stop_dp(bar):
-    """The default stop-loss of every open Daily Premium trade (Daily premium's default_sl_atr setting)."""
+    """The default stop-loss of every open Daily Premium trade (Daily premium's default_sl_atr setting; Overnight and
+    21:30 trend their own multiple, dp_stop.x_for)."""
     try:
-        x = float(dp.get_settings().get("default_sl_atr") or 0)
+        base = float(dp.get_settings().get("default_sl_atr") or 0)
         with db.begin() as conn:
             rows = conn.execute(select(dp_trades).where(dp_trades.c.status.in_(("open", "tracking", "stop_hedge")))).all()
     except Exception as e:
@@ -1159,6 +1161,7 @@ def _default_stop_dp(bar):
     spots, tracking = {}, set()
     for t in rows:
         try:
+            x = dp_stop.x_for(t.strategy, base)
             if t.status == "tracking":
                 tracking.add(t.id)
                 _default_tracking(t, x, bar, spots)

@@ -15,7 +15,7 @@ same day at 12:00 UTC (17:30 IST); an evening entry (13:00-17:00 UTC = 18:30-
   Exit: buy it back once it costs <= (1 - TP) x the credit (TP 0.7 = 70% of the
   credit kept), else it settles at expiry. Default stop-loss on the coin price
   (dp_stop, default_sl_atr): the farther of the option chain's stop (just past
-  the OI wall or the break-even, the nearer) and the sold strike +/- 2 x ATR(14)
+  the OI wall or the break-even, the nearer) and the sold strike +/- 1 x ATR(14)
   of 1-hour candles, worked out every 5 minutes and hit when the perp mark's
   5-minute high / low reaches it; the legs are bought back / sold at the stop
   level (Black-Scholes at each leg's own implied vol). A safety net for runaway
@@ -188,7 +188,8 @@ DEFAULTS = {
                               # reach this % of the strategy capital (None = off)
     "default_sl_atr": dp_stop.ATR_X,  # default stop-loss on the coin price (dp_stop): the farther of the option
                                       # chain's stop and the sold strike +/- this x ATR(14) of 1-hour candles,
-                                      # worked out every 5 minutes (None / 0 = off). Live: every DP strategy
+                                      # worked out every 5 minutes (None / 0 = off). Live: Overnight and
+                                      # 21:30 trend have their own multiple (dp_stop.X_BY_STRATEGY)
     "double_after_losses": True,   # 2x after 3 losses (loss_double): after 3 losing trades in a row at the same
                                    # coin and entry time, that slot's next 2 trades take 2x the contracts (then
                                    # the caps), then 1x again and the count starts over. On by default (the

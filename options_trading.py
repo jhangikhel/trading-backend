@@ -33,6 +33,8 @@ Safety
     at T3; the stop (all remaining contracts) moves to the entry after T1 and
     to T1 after T2 - the same rules as futures (trade_rules). T1 is at least
     1.5x the stop distance.
+  - set_exits: the same exits set or changed by hand on any open position that is not a
+    strategy's leg, bought or sold (a short is bought back).
   - Expired positions are settled at intrinsic value (approximate
     settlement price: the perp's 1-minute close at expiry; on live
     accounts Delta settles the real cash itself).
@@ -51,10 +53,11 @@ import delta_margin
 import options_market as om
 import risk_manager as rm
 import trade_rules
-from db import option_exit_plans, option_fills, option_positions, option_triggers
+from db import option_condors, option_exit_plans, option_fills, option_positions, option_triggers
 from delta_broker import DeltaBroker, DeltaBrokerError
 
 SELL_PHRASE = "SELL OPTIONS"
+EXIT_SOURCES = ("manual", "option_trigger", "option_exit")   # positions with their own stop / targets (not a trade's legs)
 DEFAULT_SLIPPAGE_PCT = 5.0
 MIN_MINUTES_TO_EXPIRY = 10
 _lock = threading.Lock()  # one order at a time: netting reads then writes the position
@@ -553,6 +556,87 @@ def _exit_levels(p, trigger_price, exits):
     return {"direction": direction, "stop_loss": float(sl), "t1": t1n, "t2": t2n, "t3": t3n, "note": note}
 
 
+def set_exits(position_id, stop_loss=None, t1=None, t2=None, t3=None, user=None):
+    """Sets or changes an open option position's stop-loss and targets, all on the UNDERLYING's price
+    (option_exit_plans; manage_exits closes 65% at T1, 25% at T2, the rest at T3 and everything at the stop). A call
+    bought or a put sold gains as the coin rises, the others as it falls. None = kept (T2 / T3 of a new plan:
+    worked out from T1). A target already hit can't be changed."""
+    with db.begin() as conn:
+        pos = conn.execute(select(option_positions).where(option_positions.c.id == position_id)).first()
+        e = conn.execute(select(option_exit_plans).where(option_exit_plans.c.position_id == position_id,
+                                                         option_exit_plans.c.status == "active")).first()
+    if pos is None:
+        raise LookupError(f"Option position #{position_id} not found")
+    if pos.status != "open" or pos.contracts <= 0:
+        raise OptionsError(f"Position #{position_id} is already {pos.status}.")
+    with db.begin() as conn:
+        legs = {i for ids in conn.execute(select(option_condors.c.position_ids).where(
+            option_condors.c.status == "open")).scalars() for i in ids or []}
+    if pos.source not in EXIT_SOURCES or pos.id in legs:
+        raise OptionsError(f"Position #{position_id} is a leg of a strategy's trade: change the levels of that trade.")
+    if pos.mode != rm.get_mode():
+        raise OptionsError(f"Position #{position_id} is a {pos.mode}-mode position; switch to {pos.mode} mode to change "
+                           f"its stop and targets.")
+    sent = {"stop_loss": stop_loss, "t1": t1, "t2": t2, "t3": t3}
+    if all(v is None for v in sent.values()):
+        raise OptionsError("Send a stop-loss or a target to change.")
+    for k, v in sent.items():
+        if v is not None and not (math.isfinite(float(v)) and float(v) > 0):
+            raise OptionsError(f"{k} must be a positive price.")
+    spot = om.spot(pos.underlying)
+    if not spot:
+        raise OptionsError(f"No {pos.underlying} price right now - try again in a moment.")
+    up = (pos.option_type == "call") == (pos.side == "long")
+    direction, hit = ("buy" if up else "sell"), (e.targets_hit if e is not None else 0)
+    for k in (1, 2, 3):
+        if k <= hit and sent[f"t{k}"] is not None:
+            raise OptionsError(f"T{k} has already been hit.")
+    old = {"stop_loss": e.current_stop, "t1": e.t1, "t2": e.t2, "t3": e.t3} if e is not None else {}
+    new = {k: float(v) if v is not None else old.get(k) for k, v in sent.items()}
+    if new["stop_loss"] is None or new["t1"] is None:
+        raise OptionsError("A stop-loss and T1 are both needed.")
+    d2, d3 = trade_rules.default_targets(direction, spot, new["t1"])
+    new["t2"], new["t3"] = new["t2"] or d2, new["t3"] or d3
+    beyond = (lambda a, b: a > b) if up else (lambda a, b: a < b)
+    side = "above" if up else "below"
+    if not beyond(spot, new["stop_loss"]):
+        raise OptionsError(f"The stop-loss must be {'below' if up else 'above'} {pos.underlying} now ({spot:g}), or it "
+                           f"would close the position at once.")
+    ts_ = [new["t1"], new["t2"], new["t3"]]
+    last = spot
+    for k, v in enumerate(ts_, 1):
+        if k <= hit:
+            continue
+        if v <= 0:
+            raise OptionsError(f"T{k} worked out from T1 is not a price: send T{k} too.")
+        if not beyond(v, last):
+            raise OptionsError(f"T{k} must be {side} " + (f"{pos.underlying} now ({spot:g})." if last == spot else
+                                                          f"T{k - 1} ({last:g})."))
+        last = v
+    # the stop moves to entry_level after T1: a plan set now (or a T1 moved inside the old entry) counts from here
+    entry = e.entry_level if e is not None and (hit or beyond(new["t1"], e.entry_level)) else spot
+    values = dict(stop_loss=new["stop_loss"] if not hit else e.stop_loss, current_stop=new["stop_loss"], t1=new["t1"],
+                  t2=new["t2"], t3=new["t3"], entry_level=entry, note=f"Set by {user or 'hand'}")
+    with db.begin() as conn:
+        if e is not None:
+            n = conn.execute(option_exit_plans.update().where(
+                option_exit_plans.c.id == e.id, option_exit_plans.c.status == "active",
+                option_exit_plans.c.targets_hit == hit).values(**values)).rowcount
+            if not n:
+                raise OptionsError("A target or the stop was just hit: look at the position again.")
+        else:
+            conn.execute(option_exit_plans.insert().values(
+                position_id=pos.id, mode=pos.mode, underlying=pos.underlying, watch_symbol=om.UNDERLYINGS[pos.underlying],
+                direction=direction, targets_hit=0, initial_contracts=pos.contracts, status="active", **values))
+        row = conn.execute(select(option_exit_plans).where(option_exit_plans.c.position_id == pos.id,
+                                                           option_exit_plans.c.status == "active")).first()
+    text = (f"{pos.mode.upper()} option position #{pos.id} {pos.product_symbol}: exits on {pos.underlying} set by hand - "
+            f"stop {new['stop_loss']:g}, T1 {new['t1']:g}, T2 {new['t2']:g}, T3 {new['t3']:g}")
+    rm.log_decision(pos.underlying, "OPTION_EXITS_SET", text, {"position_id": pos.id, "plan_id": row.id})
+    app_logger.log_info("options", text)
+    return _plan_view(row)
+
+
 def create_trigger(symbol, condition, trigger_price, action, contracts, slippage_pct=DEFAULT_SLIPPAGE_PCT,
                    confirm=False, phrase=None, note=None, created_by=None, exits=None):
     """exits: optional {"stop_loss","t1","t2","t3"} on the UNDERLYING's price
@@ -712,9 +796,9 @@ def _plan_note(plan_id, text, status=None, **values):
 
 
 def _sell(pos, contracts, why, e):
-    """Sells `contracts` of a long option position for an exit. Returns the
-    number actually sold (live orders are IOC and can fill partly/not at all)."""
-    res = place_order(pos.product_symbol, "sell", contracts, "market", slippage_pct=20, confirm=True,
+    """Closes `contracts` of an option position for an exit: a long is sold, a short bought back. Returns the
+    number actually closed (live orders are IOC and can fill partly/not at all)."""
+    res = place_order(pos.product_symbol, "sell" if pos.side == "long" else "buy", contracts, "market", slippage_pct=20, confirm=True,
                       source="option_exit", note=f"exit plan #{e.id}: {why}", mode=pos.mode,
                       skip_confirmation=True)
     return (res.get("fill") or {}).get("contracts", 0), res["message"]
@@ -769,7 +853,7 @@ def manage_exits(prices_for):
                 contracts_left -= sold
                 hit = k
                 stop = trade_rules.trailing_stop(e.direction, hit, e.entry_level, e.t1, stop)
-                text = (f"T{k}: {e.underlying} {price:g} reached {level:g} - sold {sold} of {pos.contracts}; "
+                text = (f"T{k}: {e.underlying} {price:g} reached {level:g} - closed {sold} of {pos.contracts}; "
                         f"stop now {stop:g}. {msg}")
                 done = k == 3 or contracts_left <= 0
                 _plan_note(e.id, text, "done" if done else None, targets_hit=hit, current_stop=stop)

@@ -306,10 +306,10 @@ def _claim(trigger_id):
 
 
 # ---------------- Execution ----------------
-def _execute(t, price, size=None):
+def _execute(t, price, size=None, paper=False):
     """Opens the position for a fired trigger. Returns (status, result_text).
     size: the position size in coin units chosen by hand (Ask AI's Take trade); None = sized from the risk
-    per trade (equity x risk % / stop distance)."""
+    per trade (equity x risk % / stop distance). paper: a paper trade chosen by hand, whatever the site's mode."""
     symbol, side = t["symbol"], t["side"]
     sl, tp = t["stop_loss"], t["take_profit"]
     tp2, tp3 = t.get("take_profit_2"), t.get("take_profit_3")
@@ -317,7 +317,7 @@ def _execute(t, price, size=None):
         tp2, tp3 = default_targets(side, t["trigger_price"], tp)
     targets_text = f"T1={tp:g} T2={tp2:g} T3={tp3:g}"
 
-    mode = rm.get_mode()
+    mode = "paper" if paper else rm.get_mode()
     if mode != t["mode"]:
         return "failed", (f"Not executed: trigger was created in {t['mode']} mode but the system is now in "
                           f"{mode} mode. Create a new trigger if you still want this trade.")
@@ -415,11 +415,12 @@ def _execute(t, price, size=None):
 
 
 def trade_now(symbol, side, stop_loss, take_profit, note=None, created_by=None,
-              take_profit_2=None, take_profit_3=None, source=None, size=None):
+              take_profit_2=None, take_profit_3=None, source=None, size=None, mode=None):
     """Market order NOW with the given stop and targets (the Zones chart's
     'Trade now'). Same gates, sizing and exchange orders as a fired trigger;
     kept as a trigger row (fired at once) so it shows in the trigger history.
     size: coin units chosen by hand (None: sized from the risk per trade).
+    mode: 'paper' opens a paper trade while the site is live (Ask AI); 'live' needs the site in live mode.
     Returns the finished row; its status is 'triggered' or 'failed'."""
     symbol = (symbol or "").upper()
     if symbol not in SYMBOLS:
@@ -445,7 +446,10 @@ def trade_now(symbol, side, stop_loss, take_profit, note=None, created_by=None,
     if err:
         raise TriggerError(err)
 
-    mode = rm.get_mode()
+    site = rm.get_mode()
+    mode = mode or site
+    if mode not in ("paper", "live") or (mode == "live" and site != "live"):
+        raise TriggerError("A live trade needs Manual trades set to Live (Strategies page).")
     with _exec_lock:
         with db.begin() as conn:
             trigger_id = conn.execute(pt_table.insert().values(
@@ -457,7 +461,7 @@ def trade_now(symbol, side, stop_loss, take_profit, note=None, created_by=None,
             )).inserted_primary_key[0]
         t = get_trigger(trigger_id)
         try:
-            status, text = _execute(t, price, size=size)
+            status, text = _execute(t, price, size=size, paper=mode == "paper")
         except Exception as e:
             status, text = "failed", f"Error while executing: {e}"
             app_logger.log_error("price_triggers", f"Trade now #{trigger_id} crashed: {e}",

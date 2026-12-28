@@ -10,6 +10,7 @@ Options endpoints (Price Triggers page -> Options tab).
   GET    /options/positions/{id}/fills
   POST   /options/orders                      buy/sell now          (admin)
   POST   /options/positions/{id}/close        close at market/limit (admin)
+  POST   /options/positions/{id}/exits        set / change its stop and T1-T3 on the coin price (admin)
   GET    /options/triggers
   POST   /options/triggers                    buy/sell when price crosses (admin)
   DELETE /options/triggers/{id}               (admin)
@@ -57,6 +58,14 @@ class CloseIn(BaseModel):
     slippage_pct: float = Field(ot.DEFAULT_SLIPPAGE_PCT, ge=0, le=50)
     contracts: Optional[int] = Field(None, ge=1)
     confirm: bool = False
+
+
+class ExitsIn(BaseModel):
+    """Stop-loss / targets on the UNDERLYING's price; each one left out is kept."""
+    stop_loss: Optional[float] = Field(None, gt=0)
+    t1: Optional[float] = Field(None, gt=0)
+    t2: Optional[float] = Field(None, gt=0)
+    t3: Optional[float] = Field(None, gt=0)
 
 
 class OptionTriggerIn(BaseModel):
@@ -123,6 +132,12 @@ def place_order(body: OrderIn):
 def close_position(position_id: int, body: CloseIn):
     return _wrap(ot.close_position, position_id, body.order_type, body.limit_price, body.slippage_pct,
                  confirm=body.confirm, contracts=body.contracts)
+
+
+@router.post("/positions/{position_id}/exits", summary="Set or change an open option position's stop-loss and targets")
+def set_exits(position_id: int, body: ExitsIn, request: Request):
+    return _wrap(ot.set_exits, position_id, body.stop_loss, body.t1, body.t2, body.t3,
+                 user=(getattr(request.state, "user", None) or {}).get("username"))
 
 
 @router.get("/triggers", summary="Option triggers (active first)")

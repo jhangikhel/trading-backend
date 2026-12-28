@@ -29,8 +29,8 @@ Each pass (at most every CHECK_SECONDS):
      is kept as "tracking" with 0 lots until it would take profit or expire, so it holds the coin's
      slot and counts toward max_trades_per_day exactly like the backtest (it also ends at the default
      stop-loss). Default stop-loss on the coin price (dp_stop, default_sl_atr; every Daily Premium
-     strategy): the farther of the option chain's stop and the sold strike +/- 2 x ATR(14) of 1-hour
-     candles, worked out every 5 minutes and watched by trade_controls. Paused for the day
+     strategy): the farther of the option chain's stop and the sold strike +/- 1 x ATR(14) of 1-hour
+     candles (Overnight 4 x, 21:30 trend 2 x), worked out every 5 minutes and watched by trade_controls. Paused for the day
     (losing streak) when the strategy's running result is below its average of the last
     pause_below_avg_days settled days: worked out once a UTC day in a background thread by
     simulating every trade of the last PAUSE_LOOKBACK_DAYS days with the backtest (so the
@@ -54,6 +54,7 @@ from sqlalchemy import func, select
 import app_logger
 import credential_store as cs
 import daily_premium_bt as bt
+import dp_stop
 import db
 import loss_double as ld
 import options_market as om
@@ -88,8 +89,14 @@ def get_settings():
         row = conn.execute(select(dp_settings.c.settings).where(dp_settings.c.id == 1)).first()
     s = dict(SETTING_DEFAULTS)
     if row and isinstance(row.settings, dict):
-        s.update({k: v for k, v in row.settings.items() if k in SETTING_DEFAULTS})
+        saved = dp_stop.upgrade_saved(row.settings, 2.0, dp_stop.ATR_X)
+        s.update({k: v for k, v in saved.items() if k in SETTING_DEFAULTS})
     return s
+
+
+def _stored(s):
+    """The settings as saved, marked with the default stop's rules version (dp_stop.upgrade_saved)."""
+    return {**s, "stop_rules": dp_stop.RULES_VERSION}
 
 
 def save_settings(updates, phrase=None):
@@ -160,9 +167,9 @@ def save_settings(updates, phrase=None):
             raise ValueError("No exchange API key saved - add it on the Exchange settings page first.")
     with db.begin() as conn:
         done = conn.execute(dp_settings.update().where(dp_settings.c.id == 1)
-                            .values(settings=new, updated_at=db.now_utc())).rowcount
+                            .values(settings=_stored(new), updated_at=db.now_utc())).rowcount
         if not done:
-            conn.execute(dp_settings.insert().values(id=1, settings=new, updated_at=db.now_utc()))
+            conn.execute(dp_settings.insert().values(id=1, settings=_stored(new), updated_at=db.now_utc()))
     changed = {k: new[k] for k in new if new[k] != cur.get(k)}
     if changed:
         rm.log_decision("OPTIONS", "DAILY_PREMIUM_SETTINGS", f"Daily Premium settings changed: {changed}", changed,
@@ -178,9 +185,9 @@ def reset_to_defaults():
            "capital_usd": cur.get("capital_usd"), "capital_since": cur.get("capital_since")}   # the capital record stays
     with db.begin() as conn:
         done = conn.execute(dp_settings.update().where(dp_settings.c.id == 1)
-                            .values(settings=new, updated_at=db.now_utc())).rowcount
+                            .values(settings=_stored(new), updated_at=db.now_utc())).rowcount
         if not done:
-            conn.execute(dp_settings.insert().values(id=1, settings=new, updated_at=db.now_utc()))
+            conn.execute(dp_settings.insert().values(id=1, settings=_stored(new), updated_at=db.now_utc()))
     changed = {k: new[k] for k in new if new[k] != cur.get(k)}
     rm.log_decision("OPTIONS", "DAILY_PREMIUM_SETTINGS", f"Daily Premium settings reset to defaults: {changed or 'no change'}",
                     changed, strategy="daily_premium")

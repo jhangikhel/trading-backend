@@ -7,7 +7,8 @@ GET  /ask-ai/jobs/{id} the job: per coin its stage (waiting / reading the market
 GET  /ask-ai/last      the last finished run (any signed-in user): kept in app_settings "ask_ai_last"
 Uses the AI saved on the AI settings page (trade_controls); one run at a time.
 
-Take trade (ask_ai_trade.py) - the site's mode (paper / live); live needs confirm + the phrase "TRADE LIVE":
+Take trade (ask_ai_trade.py) - mode=paper / live on each route (left out = the site's mode); live only while Manual
+trades is Live (Strategies page), and it needs confirm + the phrase "TRADE LIVE":
 GET  /ask-ai/trade/quote?coin=&lots=&sl_above=&sl_below=&tp_above=&tp_below=  the card's option trade priced now:
                        lots that risk the risk per trade, max profit / loss, the default stop and target (the AI's
                        T1: every leg closes there), and P&L if the coin reached T1 / T2 / T3 / the target / the stop now
@@ -55,6 +56,7 @@ class OptionTradeIn(BaseModel):
     sl_below: Optional[str] = None
     tp_above: Optional[str] = None     # "" = no target above; left out = the default (the AI's T1 on its side)
     tp_below: Optional[str] = None
+    mode: Optional[str] = None         # paper / live; left out = the site's (live only while the site is live)
     confirm: bool = False
     phrase: Optional[str] = None
 
@@ -69,6 +71,7 @@ class LevelsIn(BaseModel):
 class FuturesTradeIn(BaseModel):
     coin: str
     lots: int
+    mode: Optional[str] = None         # as OptionTradeIn.mode
     confirm: bool = False
     phrase: Optional[str] = None
 
@@ -185,24 +188,25 @@ def ai_errors():
 
 @router.get("/trade/quote", summary="The card's option trade priced now, with P&L at the targets / stop")
 def trade_quote(coin: str, lots: Optional[int] = None, sl_above: Optional[str] = None,
-                sl_below: Optional[str] = None, tp_above: Optional[str] = None, tp_below: Optional[str] = None):
-    return _call(at.quote_option, coin, lots, sl_above, sl_below, tp_above=tp_above, tp_below=tp_below)
+                sl_below: Optional[str] = None, tp_above: Optional[str] = None, tp_below: Optional[str] = None,
+                mode: Optional[str] = None):
+    return _call(at.quote_option, coin, lots, sl_above, sl_below, tp_above=tp_above, tp_below=tp_below, mode=mode)
 
 
-@router.post("/trade/open", summary="Open the card's option trade now (the site's mode)")
+@router.post("/trade/open", summary="Open the card's option trade now, paper or live")
 def trade_open(body: OptionTradeIn, request: Request):
     return _call(at.open_option, body.coin, body.lots, body.sl_above, body.sl_below, body.confirm, body.phrase,
-                 _user(request), tp_above=body.tp_above, tp_below=body.tp_below)
+                 _user(request), tp_above=body.tp_above, tp_below=body.tp_below, mode=body.mode)
 
 
 @router.get("/futures/quote", summary="The futures trade in the AI's direction, with P&L at each target / the stop")
-def futures_quote(coin: str, lots: Optional[int] = None):
-    return _call(at.quote_futures, coin, lots)
+def futures_quote(coin: str, lots: Optional[int] = None, mode: Optional[str] = None):
+    return _call(at.quote_futures, coin, lots, mode)
 
 
-@router.post("/futures/open", summary="Open the futures trade now (the site's mode)")
+@router.post("/futures/open", summary="Open the futures trade now, paper or live")
 def futures_open(body: FuturesTradeIn, request: Request):
-    return _call(at.open_futures, body.coin, body.lots, body.confirm, body.phrase, _user(request))
+    return _call(at.open_futures, body.coin, body.lots, body.confirm, body.phrase, _user(request), mode=body.mode)
 
 
 @router.get("/trades", summary="Ask AI option trades: open (default), closed or all")

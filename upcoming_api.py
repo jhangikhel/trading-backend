@@ -348,6 +348,7 @@ def _view(key, now):
 
 
 # condor sections place the entry at hh:05 (its window opens at hh:00): Trade now ends with the window's start
+TRADE_NOW_EARLY_S = 30 * 60      # Trade now is offered from 30 minutes before the entry
 _LEAD_S = {"ic": icp.ENTRY_DELAY, "fly": icp.ENTRY_DELAY, "gc": icp.ENTRY_DELAY}
 
 
@@ -388,6 +389,9 @@ def trade_now(body: TradeNowIn, user: dict = Depends(auth.current_user)):
     nxt = datetime.fromisoformat(first["entry"])
     if entry != nxt:
         raise HTTPException(409, f"The next {name} entry is now {nxt:%d %b %H:%M} UTC: refresh Next trades.")
+    opens = nxt - timedelta(seconds=TRADE_NOW_EARLY_S)
+    if now < opens:
+        raise HTTPException(400, f"Trade now opens 30 minutes before the entry: at {opens:%d %b %H:%M} UTC.")
     if now >= nxt - timedelta(seconds=_LEAD_S.get(key, 0)):
         raise HTTPException(400, f"The {nxt:%H:%M} UTC entry's window is open: {name} takes it as scheduled.")
     c = first["coins"].get(u)

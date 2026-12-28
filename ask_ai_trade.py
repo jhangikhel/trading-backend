@@ -267,16 +267,29 @@ def _level_problems(spot, sa, sb, ta, tb):
     return out
 
 
-def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False, tp_above=None, tp_below=None):
-    """The option trade the card shows, priced now, for `lots` (default: the suggested lots). problems lists
-    what stops it from being opened."""
+def _pick_mode(mode=None):
+    """(mode of a new Ask AI trade, live allowed). Live is offered only while Manual trades is set to Live (the
+    site-wide mode, Strategies page); paper always. None = the site's mode."""
+    site = rm.get_mode()
+    m = (mode or site).strip().lower()
+    if m not in ("paper", "live"):
+        raise TradeError("mode must be 'paper' or 'live'.")
+    if m == "live" and site != "live":
+        raise TradeError("Live trading is off: set Manual trades to Live on the Strategies page first.")
+    return m, site == "live"
+
+
+def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False, tp_above=None, tp_below=None, mode=None):
+    """The option trade the card shows, priced now, for `lots` (default: the suggested lots) in `mode` (paper / live,
+    default the site's). problems lists what stops it from being opened."""
+    mode, live_allowed = _pick_mode(mode)
     snap, c = _saved(coin)
     coin = coin.upper()
     a, m = c["answer"], c.get("market") or {}
     tr = a.get("trade") or {}
     st = tr.get("structure")
     out = {"coin": coin, "kind": "option", "asked_at": snap.get("finished"), "timeframe": c.get("timeframe"),
-           "structure": st, "problems": [], "notes": []}
+           "structure": st, "mode": mode, "live_allowed": live_allowed, "problems": [], "notes": []}
     if st not in STOP_SIDES or not tr.get("legs"):
         out["problems"].append("The AI suggested no option trade on this expiry.")
         return out
@@ -312,8 +325,7 @@ def quote_option(coin, lots=None, sl_above=None, sl_below=None, fresh=False, tp_
         out["problems"].append("No net credit at the current bid/ask.")
         return out
     loss_per_lot = (width - credit) * cv
-    mode, cfg = rm.get_mode(), rm.get_config()
-    out["mode"] = mode
+    cfg = rm.get_config()
     try:
         equity = _equity(mode)
     except TradeError as e:
@@ -461,7 +473,7 @@ def _live_held(symbols):
 
 def _check_live(confirm, phrase):
     if not confirm or (phrase or "").strip().upper() != LIVE_PHRASE:
-        raise TradeError(f"The site is in LIVE mode: this places real orders on Delta Exchange. Tick the "
+        raise TradeError(f"This is a LIVE trade: it places real orders on Delta Exchange. Tick the "
                          f"confirmation and type {LIVE_PHRASE} to go ahead.")
 
 
@@ -470,12 +482,13 @@ def _legs_text(legs):
 
 
 def open_option(coin, lots, sl_above=None, sl_below=None, confirm=False, phrase=None, user=None, tp_above=None,
-                tp_below=None):
-    """Opens the card's option trade now. Returns the trade row."""
+                tp_below=None, mode=None):
+    """Opens the card's option trade now in `mode` (default the site's). Returns the trade row."""
     if not _open_lock.acquire(blocking=False):
         raise TradeError("Another Ask AI trade is being placed - wait a moment.")
     try:
-        q = quote_option(coin, lots, sl_above, sl_below, fresh=True, tp_above=tp_above, tp_below=tp_below)
+        q = quote_option(coin, lots, sl_above, sl_below, fresh=True, tp_above=tp_above, tp_below=tp_below,
+                         mode=mode)
         if q["problems"]:
             raise TradeError(" ".join(q["problems"]))
         coin, mode, n, cv = q["coin"], q["mode"], q["lots"], q["contract_value"]
@@ -834,14 +847,16 @@ def _futures_plan(coin, c, price):
     return side, sl, t1, t2, t3, ([err] if err else [])
 
 
-def quote_futures(coin, lots=None):
+def quote_futures(coin, lots=None, mode=None):
     """The futures trade in the AI's direction for `lots` contracts (default: the risk per trade), with what it
-    makes at each target and loses at the stop (Delta's fee rates; funding left out)."""
+    makes at each target and loses at the stop (Delta's fee rates; funding left out). mode: paper / live, default
+    the site's."""
+    mode, live_allowed = _pick_mode(mode)
     snap, c = _saved(coin)
     coin = coin.upper()
     symbol = om.UNDERLYINGS[coin]
     out = {"coin": coin, "kind": "futures", "symbol": symbol, "asked_at": snap.get("finished"),
-           "timeframe": c.get("timeframe"), "problems": [], "notes": []}
+           "timeframe": c.get("timeframe"), "mode": mode, "live_allowed": live_allowed, "problems": [], "notes": []}
     price = pt.mark_price(symbol)
     side, sl, t1, t2, t3, probs = _futures_plan(coin, c, price)
     out.update(price=price, side=side, stop_loss=sl, ai_targets=[t1, t2, t3])
@@ -853,8 +868,7 @@ def quote_futures(coin, lots=None):
     if moved:
         out["notes"].append(f"Targets moved out: T1 must be at least {MIN_T1_R:g}x the stop distance from the "
                             f"price ({abs(price - sl):g}).")
-    mode, cfg = rm.get_mode(), rm.get_config()
-    out["mode"] = mode
+    cfg = rm.get_config()
     allowed, why = rm.can_open_new_position(symbol, mode)
     if not allowed:
         out["problems"].append(why)
@@ -916,12 +930,12 @@ def quote_futures(coin, lots=None):
     return out
 
 
-def open_futures(coin, lots, confirm=False, phrase=None, user=None):
+def open_futures(coin, lots, confirm=False, phrase=None, user=None, mode=None):
     """The futures trade now through price_triggers.trade_now. Returns {ok, status, message, trigger}."""
     if not _open_lock.acquire(blocking=False):
         raise TradeError("Another Ask AI trade is being placed - wait a moment.")
     try:
-        q = quote_futures(coin, lots)
+        q = quote_futures(coin, lots, mode)
         if q["problems"]:
             raise TradeError(" ".join(q["problems"]))
         if q["mode"] == "live":
@@ -930,7 +944,7 @@ def open_futures(coin, lots, confirm=False, phrase=None, user=None):
         try:
             row = pt.trade_now(q["symbol"], q["side"], q["stop_loss"], t1, note=f"Ask AI {q['coin']} ({q['timeframe']})",
                                created_by=user, take_profit_2=t2, take_profit_3=t3, source=SOURCE,
-                               size=q["units"])
+                               size=q["units"], mode=q["mode"])
         except pt.TriggerError as e:
             raise TradeError(str(e))
         ok = row.get("status") == "triggered"

@@ -5,9 +5,9 @@ Every Daily Premium trade (same-day, Overnight ETH, 21:30 trend) gets a stop-los
 its sold option loses (a call spread above the price, a put spread below), worked out again at the start of every
 5-minute bar from two levels:
 
-  - ATR level: the sold strike + / - ATR_X (setting default_sl_atr, 2) x ATR(14) of the perp's 1-hour candles
-    (the mean true range of the last 14 COMPLETED candles; each candle's range includes the gap from the close
-    before it);
+  - ATR level: the sold strike + / - ATR_X (setting default_sl_atr, 1; Overnight 4 and 21:30 trend 2:
+    X_BY_STRATEGY) x ATR(14) of the perp's 1-hour candles (the mean true range of the last 14 COMPLETED
+    candles; each candle's range includes the gap from the close before it);
   - chain level: option_chain_levels' stop for the trade's own expiry: just past the open-interest wall on the
     losing side (the strike with the most call OI above the price / put OI below it, within 3 expected moves,
     plus 0.1 expected move) or the trade's break-even (sold strike + / - the credit, while the price has not
@@ -21,11 +21,18 @@ It is hit when the perp mark reaches it. Study (2026-12-24, 2 years, prod settin
 
 Live: trade_controls (default_stop_pass) writes each open trade's level at every 5-minute bar and checks the mark
 with the other levels; the backtest (daily_premium_bt.simulate_day) checks each 5-minute mark candle's high / low.
+Study (2026-12-28, 24 months, about 30 stops per strategy, $1,000 start, P&L / largest drop, last 12 months and the
+12 before): same-day 1 x ATR $970 / 11.6% and $4 / 37.3%, 2 x ATR $934 / 15.9% and -$63 / 40.4%; Overnight 4 x ATR
+$488 / 12.0% and $492 / 17.5%, 2 x ATR $411 / 12.9% and $446 / 17.8%; 21:30 trend best as it was (2 x ATR with its
+own 2 x credit stop). Twin spreads keeps this rule with 4 x ATR (its own setting): 12 months $1,803 / 17.7%, against
+$1,287 / 20.6% with 1 x ATR alone and $1,364 / 20.4% with the farther of the chain level and 1 x ATR.
 This module has no exchange or database access.
 """
 import math
 
-ATR_X = 2.0            # default multiple of the ATR beyond the sold strike (setting default_sl_atr)
+ATR_X = 1.0            # default multiple of the ATR beyond the sold strike (setting default_sl_atr)
+X_BY_STRATEGY = {"overnight": 4.0, "trend2130": 2.0}   # dp_trades.strategy -> its own multiple (same-day: the setting)
+RULES_VERSION = 2      # of the saved default_sl_atr of Daily premium (upgrade_saved)
 ATR_N = 14             # candles in the ATR
 ATR_SEC = 3600         # 1-hour candles
 EM_FACTOR = 0.8        # = option_chain_levels.EM_FACTOR: ATM straddle = 0.8 x one standard deviation move
@@ -89,6 +96,21 @@ def farther(q, levels):
     if not lv:
         return None
     return max(lv) if q > 0 else min(lv)
+
+
+def x_for(strategy, setting):
+    """The multiple of one Daily Premium trade: Overnight and 21:30 trend have their own, the same-day trades the
+    setting. The setting off (None / 0) = no default stop for any of them."""
+    x = float(setting or 0)
+    return X_BY_STRATEGY.get(strategy, x) if x > 0 else 0.0
+
+
+def upgrade_saved(saved, old_x, new_x):
+    """Settings saved before RULES_VERSION: a default_sl_atr at the old default old_x becomes new_x (off, or a value
+    of the user's own, stays). Settings saved since then carry stop_rules and are used as they are."""
+    if saved.get("default_sl_atr") == old_x and int(saved.get("stop_rules") or 1) < RULES_VERSION:
+        return {**saved, "default_sl_atr": new_x}
+    return saved
 
 
 def touched(q, level, high, low):

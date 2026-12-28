@@ -17,8 +17,9 @@ Up to four extra trades a night next to the same-day strategy (daily_premium.py)
     the closer bought call gives more credit for the same maximum loss
     (backtest 2025-2026: reward:risk 1:7.9 instead of 1:9.5, win rate, profit
     and drawdown about the same).
-  * Held to expiry - no stop, no take profit (the tests showed both cost more
-    than they save). The maximum loss is fixed by the bought strike.
+  * Held to expiry, no take profit, unless the default stop-loss is reached
+    (dp_stop, 4 x ATR past the sold strike or the option chain's stop, the
+    farther: a safety net). The maximum loss is fixed by the bought strike.
 
 Paper or live (the "mode" setting, Strategy control; going live needs the
 phrase SELL OPTIONS and a saved exchange API key). The trade is kept in
