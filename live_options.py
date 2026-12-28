@@ -29,7 +29,6 @@ import app_logger
 import credential_store as cs
 import db
 import options_trading as ot
-import risk_manager as rm
 from db import option_positions
 
 LIVE_PHRASE = "SELL OPTIONS"
@@ -79,8 +78,9 @@ def live_balance():
     return (eq, None) if eq is not None else (None, f"the live balance could not be read ({src})")
 
 
-def lots_cap():
-    return int(rm.get_config().get("max_option_contracts", 10))
+def lots_cap(source=None):
+    """Max contracts of one live option position for orders of `source` (options_trading.contracts_cap)."""
+    return ot.contracts_cap(source)[0]
 
 
 # ---------------------------------------------------------------- positions
@@ -98,12 +98,11 @@ def _rows(ids):
         return {r.id: r for r in conn.execute(select(option_positions).where(option_positions.c.id.in_(ids))).all()}
 
 
-def conflict(legs, lots):
-    """Why these legs can't be opened live now (nothing is sent then), or None."""
-    limit = lots_cap()
+def conflict(legs, lots, source=None):
+    """Why these legs can't be opened live now by `source` (nothing is sent then), or None."""
+    limit, where = ot.contracts_cap(source)
     if lots > limit:
-        return (f"{lots} contracts is more than the {limit} allowed per option position (Risk management "
-                f"'max option contracts').")
+        return f"{lots} contracts is more than the {limit} allowed per option position ({where})."
     with db.begin() as conn:
         for l in legs:
             pos = _open_row(conn, l["symbol"])
@@ -159,7 +158,7 @@ def open_legs(legs, lots, source, note):
     """Opens every leg (bought ones first) with `lots` contracts. Returns the legs as filled: price = the
     average fill price, fee_usd, position_id, contracts. LiveSkip: nothing was sent; LiveError: a leg did not
     fill in full - the ones that did were closed again (the error's legs: those that could not be)."""
-    why = conflict(legs, lots)
+    why = conflict(legs, lots, source)
     if why:
         raise LiveSkip(why)
     filled, failure = {}, None

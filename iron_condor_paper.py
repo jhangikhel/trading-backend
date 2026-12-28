@@ -94,7 +94,8 @@ leg is a real order on Delta (source = the section's key), bought legs first, a 
 does not fill undoes the others; exits are real orders (sold legs first); Delta settles the
 expiry itself and the trade is booked from its positions (P&L and fees as filled). Live
 sizing: the capital comes from account_usd capped by the live balance (the live balance
-when empty), and the Risk management 'max option contracts' caps every section, Gold too.
+when empty), and the Risk management 'max option contracts' caps the contracts - Gold's only by its own
+max_lots (one contract is 0.001 oz; options_trading.contracts_cap), as in paper.
 Each trade keeps the mode it opened in until it is done.
 """
 import json
@@ -540,11 +541,11 @@ class CondorSection:
         self._ivh = {"key": None, "hist": None, "running": False, "error": None, "error_at": 0.0}
 
     def lots_cap(self, s):
-        """Max contracts per leg, live and in the backtest: max_lots and the Risk management
+        """Max contracts per leg, paper, live and in the backtest: max_lots and the Risk management
         max_option_contracts - or only max_lots when the section has its own cap (Gold: one contract
-        is 0.001 oz, so a cap sized for BTC/ETH contracts would cut every trade to ~$0.40 of risk) and
-        trades paper. Real orders (mode live) always have the Risk management cap."""
-        return int(s["max_lots"]) if self.own_lots_cap and s.get("mode") != "live" else _lots_cap(s)
+        is 0.001 oz, so a cap sized for BTC/ETH contracts would cut every trade to ~$0.40 of risk). Its
+        real orders are held to the same max_lots (options_trading.contracts_cap)."""
+        return int(s["max_lots"]) if self.own_lots_cap else _lots_cap(s)
 
     def _log(self, symbol, what, msg, details=None):
         rm.log_decision(symbol, f"{self.act}_{what}", msg, details, strategy=self.key)

@@ -19,7 +19,8 @@ Fills
          filled is recorded, at the exchange's average fill price and fee.
 
 Safety
-  - max_option_contracts (risk config) caps any one position's open contracts.
+  - max_option_contracts (risk config) caps any one position's open contracts -
+    Gold condor's own positions: its Max contracts setting instead (contracts_cap).
   - The daily loss circuit breaker blocks new/added exposure (reducing is
     always allowed). Realized option P&L (after fees) counts toward it.
   - Live orders need confirm=true; opening or adding to a SHORT (selling an
@@ -135,14 +136,25 @@ def _check_owner(pos, effect, source):
                            f"it can only be reduced or closed here, not added to.")
 
 
-def _check_new_exposure(pos, effect, contracts, mode):
+def contracts_cap(source=None):
+    """(max open contracts of one option position, where that is set): Risk management's max_option_contracts,
+    or for Gold condor's own orders its Max contracts setting (max_lots) - one XAUT contract is 0.001 oz, so a
+    Gold trade takes hundreds while the Risk management cap is sized for BTC/ETH contracts. Only server code
+    sets an order's source."""
+    if source == "gold_condor":
+        import gold_condor_paper as gc
+        return int(gc.SECTION.get_settings()["max_lots"]), "Max contracts on the Gold condor page"
+    return int(rm.get_config().get("max_option_contracts", 10)), "'max_option_contracts' on the Risk Management page"
+
+
+def _check_new_exposure(pos, effect, contracts, mode, source=None):
     if effect not in ("open", "add"):
         return
-    limit = int(rm.get_config().get("max_option_contracts", 10))
+    limit, where = contracts_cap(source)
     total = contracts + (pos.contracts if pos is not None else 0)
     if total > limit:
         raise OptionsError(f"Limit: at most {limit} open contracts per option position (this would be {total}). "
-                           f"Change 'max_option_contracts' on the Risk Management page.")
+                           f"Change {where}.")
     if mode == "live" and rm.day_start_equity("live") is None:
         _read_live_balance()
     tripped, info = rm.is_daily_breaker_tripped(mode)   # this mode's losses only
@@ -211,7 +223,7 @@ def place_order(symbol, action, contracts, order_type="market", limit_price=None
         effect, new_side = _plan(pos, action, contracts)
         if mode == "live":
             _check_owner(pos, effect, source)
-        _check_new_exposure(pos, effect, contracts, mode)
+        _check_new_exposure(pos, effect, contracts, mode, source)
         if not skip_confirmation:
             _check_confirmation(mode, effect, new_side, confirm, phrase)
 

@@ -40,8 +40,8 @@ contract is 0.001 oz, so a butterfly risks only ~$0.04 per contract and a trade 
 hundreds of them: Gold's contracts are capped by its own max_lots (1000) only, not by
 the Risk management 'max option contracts' (10 by default, sized for BTC/ETH contracts),
 which would cut every Gold trade to ~$0.40 of risk (+0.5% instead of +85% in the test).
-In live mode that cap applies again (real orders: CondorSection.lots_cap), so a live Gold trade is
-at most 'max option contracts' contracts - raise it on Risk management for a useful size.
+Live trades too: Gold condor's real orders are capped by its max_lots, not by 'max option
+contracts' (options_trading.contracts_cap); the size is still risk_pct of the capital and max_loss_usd.
 """
 import iron_condor_paper as icp
 from db import gc_settings, gc_trades
