@@ -87,7 +87,10 @@ a saved amount other than that is kept). Version 8 only gives each structure its
 3 losses (double_by_structure; double_after_losses is the chosen structure's): on for the iron
 condor, off for the butterfly (a 2x switched on in older settings stays on for their structure). In the 12 months to 2026-12-28 from $1,000 with the version 7
 sizing it added $38 to the iron condor (+$608 against +$570, max drawdown 5.9% -> 5.3%, 4 of 153
-trades doubled) and $16 to the butterfly at a deeper drawdown (17.8% -> 21.9%). Version 1 was
+trades doubled) and $16 to the butterfly at a deeper drawdown (17.8% -> 21.9%). Version 9 only
+makes the iron condor the default structure (was the butterfly; saved settings switch to it once):
+in the same 12 months it made +$608 against the butterfly's +$980, at 5.3% max drawdown against
+17.8%. Version 1 was
 "study version B" of research/dp_condor_fly.py (iron condor, k 0.8, w 1.0, close
 the tested side at 0.25 x EM, take profit 70%), which lost money in 2025.
 
@@ -139,18 +142,18 @@ SETTLE_WAIT_MIN = 30     # Delta's settlement still not published this long afte
 INDEX = {"BTC": ".DEXBTUSD", "ETH": ".DEETHUSD", "XAUT": ".DEXAUTUSD"}   # Delta's settlement index of each coin's options
 LAST_HOUR = 3600         # no adjustment this close to expiry
 CHECK_SECONDS = 15
-RULES_VERSION = 8        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
+RULES_VERSION = 9        # stored settings of an older version take the new defaults, keeping KEEP_ON_UPGRADE
 RULE_CHANGES = {3: ("risk_pct",), 4: ("k",), 5: ("double_after_losses",),
                 6: ("double_after_losses",), 7: ("risk_pct", "max_loss_usd"),
-                8: ("double_by_structure",)}   # a version that changed only these defaults: older settings keep the rest
-DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "fly", "entry_hour_utc": 16,
+                8: ("double_by_structure",), 9: ("structure",)}   # a version that changed only these defaults: older settings keep the rest
+DEFAULTS = {"enabled": False, "coins": ["BTC", "ETH"], "structure": "ic", "entry_hour_utc": 16,
             "k": 0.25, "w": 1.5, "adjust": "none", "trigger": 0.25, "tp": None, "sl": None,
             "min_iv_rv": 0.9, "max_iv_rv": None, "max_pre_move": None, "pause_days": 8,
             "min_quiet_range": None, "quiet_hours": 12,
             "iv_rank_below": 0.2, "iv_rv24_above": 1.4, "iv_size": 0.5,
             "risk_pct": 3.0, "max_loss_usd": None, "capital_pct": 20.0, "account_usd": None, "max_lots": 1000,
             "double_by_structure": {"ic": True, "fly": False},   # 2x after 3 losses (loss_double.py), each
-            "double_after_losses": False,   # structure its own (rules version 8); this one is the chosen structure's
+            "double_after_losses": True,   # structure its own (rules version 8); this one is the chosen structure's
             "rules_version": RULES_VERSION}
 KEEP_ON_UPGRADE = ("enabled", "coins", "capital_pct", "account_usd", "max_lots")
 LIMITS = {"k": (0.2, 3.0), "w": (0.25, 4.0), "trigger": (0.0, 3.0), "tp": (0.1, 0.95), "sl": (0.25, 10.0),
@@ -565,6 +568,7 @@ class CondorSection:
         d = row.settings if row and isinstance(row.settings, dict) else {}
         mode = d.get("mode") if d.get("mode") in lv.MODES else "paper"     # never reset by a rules upgrade
         old = int(d.get("rules_version") or 1)
+        was = d.get("structure")     # the saved structure, before an upgrade drops it
         if row is not None and old < self.rules_version:
             changes = [self.rule_changes.get(v) for v in range(old + 1, self.rules_version + 1)]
             if all(changes):    # every newer version changed only some defaults: just those take the new values
@@ -576,7 +580,8 @@ class CondorSection:
         s = {**{k: d.get(k, v) for k, v in self.defaults.items()}, "mode": mode}
         if "double_by_structure" in self.defaults and not isinstance(d.get("double_by_structure"), dict) \
                 and d.get("double_after_losses") is True:   # saved before each structure had its own 2x (rules
-            s["double_by_structure"] = {**self.defaults["double_by_structure"], s["structure"]: True}  # v8): it stays on
+            s["double_by_structure"] = {**self.defaults["double_by_structure"],   # v8): it stays on for its structure
+                                        (was if was in STRUCTURES else s["structure"]): True}
         return self._sync_double(s), row is not None
 
     def _sync_double(self, s):
