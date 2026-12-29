@@ -15,6 +15,9 @@ fixed amount set (account_usd): of the starting pot.
 pot "split" (default): every strategy keeps its own part of the pot. "shared": all of them size from the whole pot,
 share_pct % of it each (sizes, which need not add up to 100), and compound together (combo_bt, shared).
 
+all_live: without the trades that can't be opened when all the picked strategies trade live at once (one needs an option
+another one's open trade holds; combo_bt.live_day).
+
 Iron condor (ic) and Iron butterfly (fly) are both run on the BTC/ETH Iron condor section, each with
 its structure fixed (combo_bt.CONDOR_STRUCTURE) whatever the body says.
 """
@@ -85,6 +88,7 @@ class ComboIn(BaseModel):
     to_date: date
     start_capital: float = Field(1000.0, gt=0)
     pot: Literal["split", "shared"] = "split"
+    all_live: bool = False
     ic: Optional[CondorPartIn] = None    # left out = not in the test
     fly: Optional[CondorPartIn] = None
     dp: Optional[DpPartIn] = None
@@ -106,7 +110,7 @@ def _evening_settings(key, part):
     return {**evening.live_settings(key), **{k: v for k, v in over.items() if v is not None or k == "max_loss_usd"}}
 
 
-def _run_job(job_id, from_date, to_date, parts, capital, shared=False):
+def _run_job(job_id, from_date, to_date, parts, capital, shared=False, all_live=False):
     def progress(key, done, total):
         with _jobs_lock:
             j = _jobs[job_id]
@@ -115,7 +119,8 @@ def _run_job(job_id, from_date, to_date, parts, capital, shared=False):
             j["total"] = sum(p["total"] for p in j["parts"].values())
             j["running"] = key
     try:
-        rep = combo_bt.run_backtest(from_date, to_date, parts, capital, progress, upto_now=True, shared=shared)
+        rep = combo_bt.run_backtest(from_date, to_date, parts, capital, progress, upto_now=True, shared=shared,
+                                    all_live=all_live)
         with _jobs_lock:
             _jobs[job_id].update(status="done", report=rep, running=None)
     except Exception as e:
@@ -178,10 +183,10 @@ def start_backtest(body: ComboIn):
                          "parts": {k: {"done": 0, "total": 0} for k in parts}, "started": now,
                          "settings": {k: p["settings"] for k, p in parts.items()},
                          "shares": {k: p["share_pct"] for k, p in parts.items()},
-                         "start_capital": body.start_capital, "pot": body.pot}
+                         "start_capital": body.start_capital, "pot": body.pot, "all_live": body.all_live}
     threading.Thread(target=_run_job, daemon=True,
                      args=(job_id, body.from_date.isoformat(), body.to_date.isoformat(), parts,
-                           body.start_capital, body.pot == "shared")).start()
+                           body.start_capital, body.pot == "shared", body.all_live)).start()
     return {"job_id": job_id}
 
 

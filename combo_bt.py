@@ -35,6 +35,14 @@ of the starting pot, and the $ and contracts caps apply as ever. Only results kn
 starts with everything that ended by 12:00 UTC the day before, and pp sizes from the start of the pot day it enters on.
 The trades then differ from each strategy's own backtest.
 
+All live (all_live=True): the trades left when all of the strategies trade live at once. Delta nets the positions of one
+option, so a live entry is refused while another live trade holds one of its options (options_trading.share_clash); only
+Twin and Ladder spreads' trades share an option, on the same side. The trades of a day are walked in entry order
+(live_day) with what each could be sized to: one that is refused goes to skips ("blocked"), and a roll whose new
+spread is refused leaves the first spread as it was without the roll. Works with both kinds of pot. Not looked at: a
+later Daily premium entry that would have been taken because an earlier one was refused, and Delta's margin.
+Price Action patterns (futures) are never refused.
+
 DP Overnight (ov) and DP 21:30 trend (t21) come from dp_evening_bt with the rules they trade with now; each sizes from
 its own part like Daily premium (live: Daily premium's capital_pct of the starting account plus its own results).
 
@@ -54,6 +62,7 @@ Up to now (upto_now and a to_date of today): every strategy takes today's entrie
 still running are sized as the others but listed apart ("open_trades", strategy set) and left out of the
 pot, the curve, the months and every figure until they settle (daily_premium_bt._report does the same).
 """
+import ast
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -65,6 +74,7 @@ import iron_condor_paper as icp
 import gold_condor_paper as gcp
 import ladder_spreads_bt as lsbt
 import loss_double
+import options_trading as ot
 import pattern_trades_bt as ptbt
 import twin_spreads_bt as tsbt
 
@@ -76,6 +86,9 @@ SPREADS = {"ts": tsbt, "ls": lsbt}              # the same-day spread strategies
 STOPS = ("STOP_LOSS", "DEFAULT_STOP", "SL")
 PROFITS = ("TAKE_PROFIT", "T1", "T2", "T3")     # T1-T3: Price Action patterns' targets
 CONDOR_STRUCTURE = {"ic": "ic", "fly": "fly"}   # parts on the Iron condor section, each with its structure fixed
+# all live: the order the server looks at the strategies in, for entries at the same time (api.py), and their live sources
+LIVE_ORDER = ("dp", "ov", "t21", "ic", "fly", "gc", "ts", "ls")
+SHARING = {"ts": "twin_spreads", "ls": "ladder_spreads"}
 GOLD_FROM = "2026-07-24"      # Delta's Gold options began 24 Jul 2026
 
 
@@ -142,6 +155,81 @@ def _size_patterns(trades, start, risk_pct):
             waiting.append((t["exit_T"], t["sized_from"] * risk_pct / 100 * t["r"]))
 
 
+def _legs(t):
+    """[(option, side)] of an option trade: option = (coin, expiry day, call / put, strike), side long / short."""
+    fills = t.get("fills") or []
+    if isinstance(fills, str):
+        fills = ast.literal_eval(fills)
+    return [((t["underlying"], t["day"], "call" if "call" in f["leg"] else "put", float(f["strike"])),
+             "short" if "short" in f["leg"] else "long") for f in fills]
+
+
+def live_day(by_k, fits):
+    """({strategy: its trades}, skips) of one expiry day with all strategies live: by_k = {strategy: the day's trades},
+    fits(k, t) = whether t is worth one contract or more (a trade too small to open holds nothing). A day's trades
+    only hold options that expire that day, so each day stands on its own."""
+    def until(t):
+        return "9999" if bt.is_open(t) or not t.get("exit_time") else t["exit_time"]
+
+    def holder(k, t):
+        """The strategy whose open trade keeps t from being opened, or None."""
+        for option, side in _legs(t):
+            for h in held.get(option, []):
+                if h["until"] > t["entry_time"] and not (
+                        k in SHARING and h["k"] in SHARING
+                        and {SHARING[k], SHARING[h["k"]]} <= set(ot.SHARED_SOURCES) and h["side"] == side):
+                    return h["k"]
+        return None
+
+    def hold(k, i, t):
+        for option, side in _legs(t):
+            h = {"until": until(t), "side": side, "k": k}
+            held.setdefault(option, []).append(h)
+            mine.setdefault((k, i), []).append(h)
+
+    def unroll(k, i):
+        """The new spread of a roll is not opened: the first one (the trade before it) stays as it was."""
+        gone.add((k, i))
+        by_k[k][i - 1] = by_k[k][i - 1]["held"]
+        for h in mine.get((k, i - 1), []):
+            h["until"] = until(by_k[k][i - 1])
+
+    by_k = {k: list(v) for k, v in by_k.items()}
+    held, mine, gone, idle, skips = {}, {}, set(), set(), []
+    order = sorted((t["entry_time"], LIVE_ORDER.index(k), i, k)
+                   for k, v in by_k.items() if k in LIVE_ORDER for i, t in enumerate(v))
+    for _, _, i, k in order:
+        t = by_k[k][i]
+        rolled = t.get("roll") == "in"
+        if rolled and (k, i - 1) in gone:
+            gone.add((k, i))
+            continue
+        if rolled and (k, i - 1) in idle:
+            continue
+        if not fits(k, t):                     # its sizing skips it
+            if rolled:
+                unroll(k, i)
+            else:
+                idle.add((k, i))
+            continue
+        by = holder(k, t)
+        if by is None:
+            hold(k, i, t)
+            continue
+        why = f"All live: {'another' if by == k else 'a'} {TITLES[by]} trade already held one of its options."
+        if rolled:
+            unroll(k, i)
+            why = f"Not rolled, the first spread was kept. {why}"
+        else:
+            gone.add((k, i))
+        hour = t.get("entry_hour")
+        skips.append({"day": t["day"], "underlying": t["underlying"], "strategy": k, "blocked": by, "reason": why,
+                      **({"rule": t["rule"], "side": t["side"], **({"slot": t["slot"]} if t.get("slot") else {})}
+                         if k in SPREADS else {"entry_hour": int(t["entry_time"][11:13]) if hour is None else hour})})
+    left = {k: [t for i, t in enumerate(v) if (k, i) not in gone] for k, v in by_k.items()}
+    return {k: v for k, v in left.items() if v}, skips
+
+
 def _pattern_row(t, s, start_eq):
     risk = t["sized_from"] * s["risk_pct"] / 100
     return {**ptbt.trade_row(t, risk, s["extra_cost_r"], t["sized_from"]), "day": t["day"], "strategy": "pp",
@@ -155,13 +243,15 @@ def strategy_from(key, from_date):
     return max(from_date, GOLD_FROM) if key == "gc" else from_date
 
 
-def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None, upto_now=False, shared=False):
+def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None, upto_now=False, shared=False,
+                 all_live=False):
     """from/to: 'YYYY-MM-DD' (inclusive). parts: {key: {"settings": {...}, "share_pct": 1-100}} for the
     strategies to run (keys ORDER; settings as each strategy's own backtest takes them, with lots_cap).
     progress(key, done, total). Returns the report (daily_premium_bt._report format plus the per-strategy
     parts: strategies, together, months[].by (trades, wins, pnl after fees, fees), equity_curve[].cum / .day_pnl,
     trades[].strategy). upto_now: a to_date of today runs up to now (see the module's notes).
-    shared: one pot all of them size from, share_pct % of it each (see the module's notes)."""
+    shared: one pot all of them size from, share_pct % of it each; all_live: without the trades that can't be opened
+    when all of them trade live (see the module's notes)."""
     asof = bt.asof_for(to_date) if upto_now else None
     keys = [k for k in ORDER if k in parts]
     sel, notes = {}, []
@@ -173,7 +263,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
         cb = (lambda done, total, k=k: progress(k, done, total)) if progress else None
         share = float(parts[k].get("share_pct") or 100) / 100
         trades, skips, shown, sizing, coins, to_day = _select(k, f, to_date, parts[k].get("settings") or {}, cb, asof,
-                                                              float(start_capital) * share, shared)
+                                                              float(start_capital) * share, shared or all_live)
         running = []
         if k == "pp":
             if not shared:
@@ -203,8 +293,29 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
     # 2x after 3 losses, as each strategy's own backtest (daily_premium_bt._report); not Twin / Ladder spreads (no setting)
     streaks = {k: loss_double.Streaks() for k, p in sel.items()
                if k not in SPREADS and p["sizing"].get("double_after_losses")}
+
+    def part_eq(k, start_eq):
+        """A strategy's part of the pot now: its own results; one shared pot: its size of all of it."""
+        p = sel[k]
+        return max(start_eq * p["share"] if shared else float(start_capital) * p["share"] + cum[k], 0.0)
+
+    def size_base(k, day_eq):
+        return float(start_capital) * sel[k]["share"] if sel[k]["sizing"].get("size_from_start") else day_eq
+
+    def fits(k, t):
+        s, day_eq = sel[k]["sizing"], part_eq(k, equity)
+        if k in SPREADS:
+            return tsbt.lots_for(lsbt.rule_view(s, t["rule"]) if k == "ls" else s, t["underlying"], t["max_loss"],
+                                 day_eq) >= 1
+        one = bt.size_day([t], s, day_eq, size_base(k, day_eq))[0]
+        return bool(one) and one[0][2] >= 1
+
     for day in sorted(entries | set(by_day)):
         start_eq = pot[day] = equity
+        if all_live and day in by_day:
+            by_day[day], refused = live_day(by_day[day], fits)
+            for x in refused:
+                sel[x["strategy"]]["skips"].append(x)
         if day not in by_day:                             # only entries of trades that last longer
             continue
         rows, day_k, fees_k, counted = [], {}, {}, {}
@@ -212,9 +323,8 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
             if k not in by_day[day]:
                 continue
             p = sel[k]
-            # its part of the pot now: its own results; one shared pot: its size of all of it
-            day_eq = max(start_eq * p["share"] if shared else float(start_capital) * p["share"] + cum[k], 0.0)
-            base = float(start_capital) * p["share"] if p["sizing"].get("size_from_start") else day_eq
+            day_eq = part_eq(k, start_eq)
+            base = size_base(k, day_eq)
             if k == "pp":
                 pnl_k = fee_k = 0.0
                 for t in by_day[day][k]:
@@ -228,7 +338,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
                 continue
             if k in SPREADS:      # sized by its own backtest from its part (sized_from)
                 base = None
-                if shared:
+                if shared or all_live:
                     by_day[day][k] = tsbt.size_trades(by_day[day][k], p["sizing"], day_eq, p["skips"],
                                                       lsbt.rule_view if k == "ls" else None)
                 sized = [(t, bt.CONTRACT_VALUE[t["underlying"]], t["lots"],
@@ -327,6 +437,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
             v.update(open_trades=len(mine), open_pnl=round(sum(t["pnl_usd"] for t in mine), 2))
     return {"summary": summary,
             "pot": "shared" if shared else "split",
+            "all_live": all_live,
             "strategies": strategies,
             "together": _together(days, list(sel)),
             "settings": {k: p["shown"] for k, p in sel.items()},
@@ -381,7 +492,7 @@ def _strategy(k, p, out, days, start_capital):
             "stop_loss_exits": sum(1 for t in rows if t["reason"] in STOPS),
             "default_stop_exits": sum(1 for t in rows if t["reason"] == "DEFAULT_STOP"),
             "expiry_exits": sum(1 for t in rows if t["reason"] == "EXPIRY"),
-            "skipped": len(p["skips"]), "days": len(mine),
+            "skipped": len(p["skips"]), "blocked": sum(1 for x in p["skips"] if x.get("blocked")), "days": len(mine),
             "losing_days": sum(1 for d in mine if d["by"][k] < 0),
             "worst_day_usd": round(min(d["by"][k] for d in mine), 2) if mine else None,
             "best_trade_usd": round(max(t["pnl_usd"] for t in rows), 2) if rows else None,
