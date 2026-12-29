@@ -8,7 +8,7 @@ paper starting balance back to $1,000.
 
 Real money is never touched:
   - every delete is filtered to paper rows: trades.is_paper, mode == "paper" on the option, trigger, condor,
-    Daily premium, Iron condor, Gold condor and Twin spreads tables, and futures positions whose order_ids say paper
+    Daily premium, Iron condor, Gold condor, Twin spreads and Ladder spreads tables, and futures positions whose order_ids say paper
     (a position with no order_ids can't be told apart and is kept, listed as unknown);
   - nothing is sent to Delta Exchange: paper trades never had orders there;
   - live rows, the credentials, the trading modes and every strategy setting stay as they are. The only
@@ -18,7 +18,7 @@ Kept as well: the app log, the decision log, the journal and the backtests. The 
 What goes, in one transaction: paper futures trades and open paper futures positions; paper option
 positions and their fills; paper price triggers, option triggers and option exit plans; paper condors
 (Condor manager) and their events; paper Daily premium (same-day, Overnight, Trend 21:30), Iron condor,
-Gold condor and Twin spreads trades with their SL / target settings (trade_controls).
+Gold condor, Twin spreads and Ladder spreads trades with their SL / target settings (trade_controls).
 
 Refused (409) while a paper strategy is inside its entry window: each one enters once per slot, and the
 slot's own row is what stops a second entry, so deleting it then would open the trade again.
@@ -37,7 +37,7 @@ import app_logger
 import auth
 import contracts
 import db
-from db import (ai_trades, dp_trades, gc_trades, ic_trades, option_condor_events, option_condors, option_exit_plans,
+from db import (ai_trades, dp_trades, gc_trades, ic_trades, ls_trades, option_condor_events, option_condors, option_exit_plans,
                 option_fills, option_positions, option_triggers, positions, price_triggers, risk_config,
                 trade_controls, trades, ts_trades)
 
@@ -49,7 +49,8 @@ RESWEEP_AFTER = (5, 30)         # seconds after the reset: delete what a manager
 _lock = threading.Lock()        # one reset at a time
 
 STRATEGY_TABLES = (("dp", dp_trades, "Daily premium trades"), ("ic", ic_trades, "Iron condor trades"),
-                   ("gc", gc_trades, "Gold condor trades"), ("ts", ts_trades, "Twin spreads trades"))
+                   ("gc", gc_trades, "Gold condor trades"), ("ts", ts_trades, "Twin spreads trades"),
+                   ("ls", ls_trades, "Ladder spreads trades"))
 OPEN_TRADE = ("open", "opening", "stop_hedge", "tracking")
 ACTIVE_TRIGGER = ("active", "executing", "pending")
 
@@ -126,6 +127,7 @@ def _delete(conn, plan):
                         ("price_triggers", price_triggers), ("option_condors", option_condors),
                         ("option_positions", option_positions), ("dp_trades", dp_trades),
                         ("ic_trades", ic_trades), ("gc_trades", gc_trades), ("ts_trades", ts_trades),
+                        ("ls_trades", ls_trades),
                         ("ai_trades", ai_trades)):
         for chunk in _chunks(plan[name]):
             conn.execute(delete(table).where(table.c.id.in_(chunk), table.c.mode == "paper"))
@@ -176,6 +178,12 @@ def _forget(plan):
         import twin_spreads as ts
         for tid in plan.get("ts_trades") or []:
             ts._settle_try.pop(tid, None)
+    except Exception:
+        pass
+    try:
+        import ladder_spreads as ls
+        for tid in plan.get("ls_trades") or []:
+            ls._settle_try.pop(tid, None)
     except Exception:
         pass
     try:
@@ -243,6 +251,17 @@ def entry_windows(now=None):
             check("Twin spreads", day0 + timedelta(hours=ts.ENTRY_HOUR), ts.WINDOW_MIN)
     except Exception as e:
         out.append({"strategy": "Twin spreads", "until": None, "error": str(e)})
+    try:
+        import ladder_spreads as ls
+        s = ls.get_settings()
+        if s.get("enabled"):                       # five entries a day: the one whose window is open now
+            wait = {}
+            for u in ls.lb.COINS:
+                for m in ls.entries(u, s):
+                    wait[m] = max([wait.get(m, 0)] + [ls.WAITS[k[0]][1] for k in ls.spreads_at(u, m, s)])
+            any(check("Ladder spreads", day0 + timedelta(minutes=m), w) for m, w in sorted(wait.items(), reverse=True))
+    except Exception as e:
+        out.append({"strategy": "Ladder spreads", "until": None, "error": str(e)})
     return out
 
 
@@ -269,6 +288,7 @@ LABELS = (
     ("ic_trades", "Iron condor trades"),
     ("gc_trades", "Gold condor trades"),
     ("ts_trades", "Twin spreads trades"),
+    ("ls_trades", "Ladder spreads trades"),
     ("ai_trades", "Ask AI option trades"),
     ("trade_controls", "Trade SL / target settings"),
 )
@@ -293,6 +313,7 @@ def _open_counts(conn, plan):
         "ic_trades": n(ic_trades, plan["ic_trades"], ic_trades.c.status.in_(OPEN_TRADE)),
         "gc_trades": n(gc_trades, plan["gc_trades"], gc_trades.c.status.in_(OPEN_TRADE)),
         "ts_trades": n(ts_trades, plan["ts_trades"], ts_trades.c.status.in_(OPEN_TRADE)),
+        "ls_trades": n(ls_trades, plan["ls_trades"], ls_trades.c.status.in_(OPEN_TRADE)),
         "ai_trades": n(ai_trades, plan["ai_trades"], ai_trades.c.status.in_(("open", "opening", "closing"))),
     }
 

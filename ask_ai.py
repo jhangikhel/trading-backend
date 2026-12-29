@@ -6,7 +6,8 @@ Per coin (BTC, ETH, XAUT) and the timeframe picked for it:
     expected move, put/call open-interest ratio, max pain, the call and put walls (option_chain_levels.analyse),
     the 25-delta skew, realized volatility (1-hour candles of the last 7 days) and IV / RV, and the quotes and
     greeks of the strikes near the price; plus what the app's own strategies would trade now (their preview
-    plans: Daily premium, the Iron condor section, the Gold condor section, Twin spreads).
+    plans: Daily premium, the Iron condor section, the Gold condor section, Twin spreads,
+    Ladder spreads).
   * prompt() / SCHEMA: what the AI is sent and the JSON it must answer with: a bias, stop-loss and targets T1-T3
     on the coin price for that timeframe, the best of the three strategies (scored), and the legs of a trade on
     that expiry.
@@ -26,6 +27,7 @@ import iron_condor_paper as icp
 import option_chain_levels as ocl
 import options_market as om
 import trade_controls as tc
+import ladder_spreads as ls
 import twin_spreads as ts
 import twin_spreads_bt as tsbt
 
@@ -124,15 +126,15 @@ def strategy_plans(u):
             except Exception as e:
                 out.append({"strategy": f"{sec.title} section", "error": str(e)})
     if u in tsbt.COINS:
-        out += _ts_views(u)
+        out += _ts_views(u, ts, "Twin spreads") + _ts_views(u, ls, "Ladder spreads")
     return out
 
 
-def _ts_views(u):
-    """Twin spreads' two spreads on `u` (trend + counter, in the strategy's mode), each as a plan of its own."""
-    name = f"Twin spreads ({ts.get_settings().get('mode') or 'paper'})"
+def _ts_views(u, mod, title):
+    """The spreads of Twin spreads / Ladder spreads' next entry on `u` (in the strategy's mode), each as a plan of its own."""
+    name = f"{title} ({mod.get_settings().get('mode') or 'paper'})"
     try:
-        p = ts.plan(u)
+        p = mod.plan(u)
     except Exception as e:
         return [{"strategy": name, "error": str(e)}]
     chk = p.get("checks") or {}

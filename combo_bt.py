@@ -1,6 +1,6 @@
 """
 Combined backtest - Iron condor + Iron butterfly + Daily premium + DP Overnight + DP 21:30 trend + Gold condor +
-Twin spreads from ONE pot
+Twin spreads + Ladder spreads from ONE pot
 ================================================================================================================
 Each strategy picks its trades with its own rules, exactly as its own backtest does
 (iron_condor_bt.select_trades / daily_premium_bt.select_trades: every filter there works
@@ -19,9 +19,9 @@ in R, so no capital is needed yet). Then one pot holds all of them:
     another's trade sizes, so each strategy's trades here (the Strategy filter) are its own backtest's trades
     with share_pct % of the starting pot as its starting amount.
 
-Twin spreads (ts) sizes every spread as a % of its part of the pot (btc_risk_pct / eth_risk_pct, its own contracts
-cap), compounding on its own results: its trades here are its own backtest's trades from share_pct % of the
-starting pot (twin_spreads_bt.select_trades). A day's spreads are all sized before the day's
+Twin spreads (ts) and Ladder spreads (ls) size every spread as a % of its part of the pot (btc_risk_pct / eth_risk_pct, Ladder's
+late spreads late_risk_pct; its own contracts cap), compounding on its own results: its trades here are its own
+backtest's trades from share_pct % of the starting pot (select_trades of twin_spreads_bt / ladder_spreads_bt). A day's spreads are all sized before the day's
 results are known, so one strategy's results never change another's trades.
 
 DP Overnight (ov) and DP 21:30 trend (t21) come from dp_evening_bt with the rules they trade with now; each sizes from
@@ -33,7 +33,7 @@ each with its structure fixed: "ic" (shorts k x the move out) and "fly" (both sh
 Timing: Daily premium enters 02-07 UTC and settles 12:00 UTC the same day; Iron condor and Iron
 butterfly enter 16:05 UTC the day before and settle 12:00 UTC; DP Overnight enters 17:00-20:30 UTC and DP 21:30
 trend 16:00 UTC the day before and both settle 12:00 UTC; Gold condor enters 17:05 UTC the
-day before and settles 16:00 UTC; Twin spreads enters 10:00 UTC and settles 12:00 UTC the same day
+day before and settles 16:00 UTC; Twin spreads enters 10:00 UTC and Ladder spreads 10:00-11:00 UTC, both settle 12:00 UTC the same day
 (its backtest lists a day once its expiry has settled). So everything that settles on a day was opened after the day before's
 results were known - the start-of-day balance Daily premium sizes from is already final.
 
@@ -50,29 +50,32 @@ import dp_evening_bt as evening
 import iron_condor_bt as icbt
 import iron_condor_paper as icp
 import gold_condor_paper as gcp
+import ladder_spreads_bt as lsbt
 import loss_double
 import twin_spreads_bt as tsbt
 
-ORDER = ("ic", "fly", "dp", "ov", "t21", "gc", "ts")
+ORDER = ("ic", "fly", "dp", "ov", "t21", "gc", "ts", "ls")
 TITLES = {"ic": "Iron condor", "fly": "Iron butterfly", "dp": "Daily premium", "ov": "DP Overnight",
-          "t21": "DP 21:30 trend", "gc": "Gold condor", "ts": "Twin spreads"}
+          "t21": "DP 21:30 trend", "gc": "Gold condor", "ts": "Twin spreads", "ls": "Ladder spreads"}
+SPREADS = {"ts": tsbt, "ls": lsbt}              # the same-day spread strategies: sized by their own backtest
 CONDOR_STRUCTURE = {"ic": "ic", "fly": "fly"}   # parts on the Iron condor section, each with its structure fixed
 GOLD_FROM = "2026-07-24"      # Delta's Gold options began 24 Jul 2026
 
 
 def _select(key, from_date, to_date, settings, progress, asof=None, capital=None):
     """(trades, skips, settings to show, settings to size with, coins, last day) of one strategy. asof: up to
-    now (daily_premium_bt.asof_for). capital: the strategy's part of the starting pot (Twin spreads is sized here)."""
+    now (daily_premium_bt.asof_for). capital: the strategy's part of the starting pot (Twin and Ladder spreads are sized here)."""
     if key == "dp":
         trades, skips, s, unders, to_day = bt.select_trades(from_date, to_date, settings, progress, asof=asof)
         return trades, skips, s, s, unders, to_day
     if key in evening.KEYS:
         trades, skips, s, coins, to_day = evening.select_trades(key, from_date, to_date, settings, progress, asof)
         return trades, skips, s, evening.sizing(key, s), coins, to_day
-    if key == "ts":           # already sized (% of its part, compounding); only settled days
-        with tsbt.RUN_LOCK:
-            trades, skips, s, to_day = tsbt.select_trades(from_date, to_date, settings, progress, capital=capital)
-        return trades, skips, s, s, list(s["coins"]), to_day
+    if key in SPREADS:        # already sized (% of its part, compounding); only settled days
+        m = SPREADS[key]
+        with m.RUN_LOCK:
+            trades, skips, s, to_day = m.select_trades(from_date, to_date, settings, progress, capital=capital)
+        return trades, skips, s, s, lsbt.coins_of(s) if key == "ls" else list(s["coins"]), to_day
     sec = gcp.SECTION if key == "gc" else icp.SECTION
     trades, skips, s, coins, to_day = icbt.select_trades(from_date, to_date, settings, progress, section=sec,
                                                          asof=asof)
@@ -81,12 +84,12 @@ def _select(key, from_date, to_date, settings, progress, asof=None, capital=None
 
 def _sized_from(key, part, t, base):
     """What a trade was sized from: the strategy's part of the pot."""
-    return t["sized_from"] if key == "ts" else base
+    return t["sized_from"] if key in SPREADS else base
 
 
 def strategy_from(key, from_date):
     """First day a strategy can be tested from (Gold: when its options began)."""
-    if key == "ts":
+    if key in SPREADS:
         return max(from_date, tsbt.MIN_DATE)
     return max(from_date, GOLD_FROM) if key == "gc" else from_date
 
@@ -109,7 +112,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
         share = float(parts[k].get("share_pct") or 100) / 100
         trades, skips, shown, sizing, coins, to_day = _select(k, f, to_date, parts[k].get("settings") or {}, cb, asof,
                                                               float(start_capital) * share)
-        if k != "ts":
+        if k not in SPREADS:
             trades = bt.drop_calm(trades, sizing, skips)
         sel[k] = {"trades": trades, "skips": skips, "shown": shown, "sizing": sizing, "coins": coins,
                   "from": f, "to": to_day, "share": share}
@@ -127,8 +130,9 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
         for t in p["trades"]:
             by_day.setdefault(t["day"], {}).setdefault(k, []).append(t)
     out, month, days, open_rows = [], {}, [], []
-    # 2x after 3 losses, as each strategy's own backtest (daily_premium_bt._report); not Twin spreads (no setting)
-    streaks = {k: loss_double.Streaks() for k, p in sel.items() if k != "ts" and p["sizing"].get("double_after_losses")}
+    # 2x after 3 losses, as each strategy's own backtest (daily_premium_bt._report); not Twin / Ladder spreads (no setting)
+    streaks = {k: loss_double.Streaks() for k, p in sel.items()
+               if k not in SPREADS and p["sizing"].get("double_after_losses")}
     for day in sorted(by_day):
         start_eq = equity
         rows, day_k, fees_k, counted = [], {}, {}, {}
@@ -138,7 +142,7 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
             p = sel[k]
             day_eq = max(float(start_capital) * p["share"] + cum[k], 0.0)   # its part of the pot now: its own results
             base = float(start_capital) * p["share"] if p["sizing"].get("size_from_start") else day_eq
-            if k == "ts":         # sized by its own backtest from its part (sized_from)
+            if k in SPREADS:      # sized by its own backtest from its part (sized_from)
                 base = None
                 sized = [(t, bt.CONTRACT_VALUE[t["underlying"]], t["lots"],
                           t["max_loss"] * bt.CONTRACT_VALUE[t["underlying"]]) for t in by_day[day][k]]

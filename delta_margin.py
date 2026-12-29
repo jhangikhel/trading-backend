@@ -25,7 +25,7 @@ from sqlalchemy import select
 import app_logger
 import db
 import fetch_data
-from db import ai_trades, dp_trades, gc_trades, ic_trades, option_positions, positions, ts_trades
+from db import ai_trades, dp_trades, gc_trades, ic_trades, ls_trades, option_positions, positions, ts_trades
 
 PRODUCT_SECONDS = 3600           # a live product's rates are read again after an hour (expired: never)
 MISSING_SECONDS = 24 * 3600      # a symbol Delta doesn't know is not asked again for a day
@@ -198,7 +198,7 @@ def fill_option_positions(items):
 
 
 def start_backfill(delay=60):
-    """In the background: works out the margin of every Daily premium / condor / Ask AI / Twin spreads trade that has none
+    """In the background: works out the margin of every Daily premium / condor / Ask AI / Twin / Ladder spreads trade that has none
     (trades from before it was recorded), a few at a time so Delta isn't asked too fast."""
     threading.Thread(target=_backfill, args=(delay,), name="margin-backfill", daemon=True).start()
 
@@ -207,7 +207,7 @@ def _backfill(delay, batch=20, pause=3.0):
     time.sleep(delay)
     filled = 0
     try:
-        for table in (dp_trades, ic_trades, gc_trades, ai_trades, ts_trades):
+        for table in (dp_trades, ic_trades, gc_trades, ai_trades, ts_trades, ls_trades):
             last_id = 0
             while True:
                 with db.begin() as conn:

@@ -36,9 +36,11 @@ from db import entry_now_requests as R
 TIMEOUT_S = 180          # a request still pending this long is dropped (no loop took it)
 WAIT_S = 120             # a Retry is tried again on every pass this long, then the request ends with its reason
 NAMES = {"dp": "Daily premium", "ic": "Iron condor", "fly": "Iron butterfly", "gc": "Gold condor",
-         "overnight": "DP Overnight", "trend2130": "DP Trend 21:30", "ts": "Twin spreads"}
+         "overnight": "DP Overnight", "trend2130": "DP Trend 21:30", "ts": "Twin spreads",
+         "ls": "Ladder spreads"}
 DECISION_STRATEGY = {"dp": "daily_premium", "overnight": "daily_premium", "trend2130": "daily_premium",
-                     "ic": "iron_condor", "fly": "iron_condor", "gc": "gold_condor", "ts": "twin_spreads"}
+                     "ic": "iron_condor", "fly": "iron_condor", "gc": "gold_condor", "ts": "twin_spreads",
+                     "ls": "ladder_spreads"}
 FINAL = ("done", "skipped", "failed", "expired")
 
 

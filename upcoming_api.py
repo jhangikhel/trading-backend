@@ -25,6 +25,9 @@ what is already known about it:
           window), two spreads per coin (trend + counter) on the option that expires the same day at 12:00 UTC.
           A coin lists both spreads already taken in the window under "trades" (rule, status, id, note) and the
           first of them under "trade". Its own switch and spread switches only: no pause or weekday skip applies.
+  * ls    Ladder spreads (ladder_spreads, paper only, its own section): BTC and ETH at 10:00 UTC as Twin spreads, and a
+          BTC call and put spread at 10:00, 10:15, 10:30, 10:45 and 11:00 UTC (15:30-16:30 IST, 12-minute windows); same
+          "trades" list as Twin spreads.
 Per entry: entry (start of its window), window_end, expiry, coins, and per coin a known outcome: a trade already
 taken in this window (status, id, note) or a skip that is certain now (a no-trade weekday, the losing-streak pause
 of that day). Whether the trade passes its market filters is known only at the entry: the frontend prices the next
@@ -46,9 +49,11 @@ import daily_premium_trend21 as t21
 import db
 import gold_condor_paper as gcp
 import iron_condor_paper as icp
+import ladder_spreads as ls
+import ladder_spreads_bt as lsbt
 import twin_spreads as ts
 import twin_spreads_bt as tsbt
-from db import dp_trades, ts_trades
+from db import dp_trades, ls_trades, ts_trades
 
 router = APIRouter(prefix="/trading", tags=["trading automation"])
 
@@ -220,6 +225,55 @@ def ts_entries(n, now=None):
                      f"IV/RV is under the minimum; held to expiry unless a stop closes it.")}
 
 
+def ls_entries(n, now=None):
+    """The next n entries of Ladder spreads (up to five a day, 10:00 to 11:00 UTC: the 15:30 IST spreads per coin and
+    the BTC late pairs; paper only). An entry has only the coins it trades."""
+    s = ls.get_settings()
+    now = now or datetime.now(timezone.utc)
+    times, first = [], ls.next_entry(now, s=s)
+    if first:
+        day0 = first.replace(hour=0, minute=0)
+        ms = sorted({m for u in lsbt.COINS for m in ls.entries(u, s)})
+        times = [t for t in (day0 + timedelta(days=d, minutes=m) for d in range(n + 1) for m in ms) if t >= first][:n]
+    days = sorted({t.strftime("%Y-%m-%d") for t in times})
+    taken = {}
+    T = ls_trades.c
+    with db.begin() as conn:
+        for r in conn.execute(select(T.id, T.trade_day, T.underlying, T.rule, T.side, T.slot, T.status, T.note)
+                              .where(T.trade_day.in_(days)).order_by(T.id)).all():
+            x = f" {r.side}" if r.rule == "late" else ""
+            taken.setdefault((r.trade_day, r.underlying, r.rule, r.slot), []).append(
+                {"id": r.id, "status": r.status, "note": r.note, "rule": r.rule, "slot": r.slot,
+                 "rule_name": lsbt.RULE_NAMES.get(r.rule, r.rule) + x})
+    out = []
+    for t in times:
+        m, day = t.hour * 60 + t.minute, t.strftime("%Y-%m-%d")
+        win, coins_out = 0, {}
+        for u in lsbt.COINS:
+            want = ls.spreads_at(u, m, s)
+            if not want:
+                continue
+            win = max([win] + [ls.WAITS[rule][1] for rule, _, _ in want])
+            c = {"expiry": _iso(t.replace(hour=ls.EXPIRY_HOUR, minute=0)),
+                 "spreads": [lsbt.RULE_NAMES[rule] + (f" {side}" if side else "") for rule, side, _ in want]}
+            got = [x for key in dict.fromkeys((rule, slot) for rule, _, slot in want)
+                   for x in taken.get((day, u, *key), [])]
+            if got:
+                c["trade"], c["trades"] = got[0], got
+            coins_out[u] = c
+        out.append({"entry": _iso(t), "window_end": _iso(t + timedelta(minutes=win)), "entry_hour_utc": t.hour,
+                    "coins": coins_out})
+    rules = [r for r in lsbt.RULES if s.get(r)]
+    names = " + ".join(lsbt.RULE_NAMES[r] for r in rules) or "no spread switched on"
+    return {"key": "ls", "name": "Ladder spreads", "section": "Ladder spreads", "traded": True,
+            "enabled": bool(s.get("enabled")) and bool(times), "mode": "paper", "paper_only": True,
+            "structure": "ladder_spreads", "structure_name": "Same-day credit spreads in steps",
+            "coins": lsbt.coins_of(s), "window_min": ls.WINDOW_MIN, "entries": out, "pause": None,
+            "note": (f"{_mode_note({'mode': 'paper'})}{names}: the trend and counter spreads at 15:30 IST, the late spreads (a "
+                     f"call and a put on {lsbt.LATE_COIN}) every 15 minutes from 15:30 to 16:30 IST, all on the option "
+                     f"expiring the same day at 12:00 UTC; skipped when IV/RV is under the minimum.")}
+
+
 def condor_entries(sec, n, now=None):
     """The next n entries of a condor section (one a day), its structure and on/off."""
     s = sec.get_settings()
@@ -297,7 +351,7 @@ def _add_trade_now(views, now):
 
 
 @router.get("/upcoming-trades", summary="The next scheduled entries of Daily premium, Iron condor, Iron butterfly, "
-                                         "Gold condor, DP Overnight, DP Trend 21:30 and Twin spreads (n per strategy)")
+                                         "Gold condor, DP Overnight, DP Trend 21:30, Twin spreads and Ladder spreads (n per strategy)")
 def upcoming_trades(n: int = Query(5, ge=1, le=10)):
     now = datetime.now(timezone.utc)
     out, errors = [], {}
@@ -325,6 +379,10 @@ def upcoming_trades(n: int = Query(5, ge=1, le=10)):
         out.append(ts_entries(n, now))
     except Exception as e:
         errors["ts"] = str(e)
+    try:
+        out.append(ls_entries(n, now))
+    except Exception as e:
+        errors["ls"] = str(e)
     _add_trade_now(out, now)
     return {"now": _iso(now), "n": n, "strategies": out, "errors": errors}
 
@@ -344,6 +402,8 @@ def _view(key, now):
         return trend21_entries(1, now)
     if key == "ts":
         return ts_entries(1, now)
+    if key == "ls":
+        return ls_entries(1, now)
     raise ValueError(f"Unknown strategy {key!r}: one of {', '.join(en.NAMES)}.")
 
 
@@ -353,7 +413,7 @@ _LEAD_S = {"ic": icp.ENTRY_DELAY, "fly": icp.ENTRY_DELAY, "gc": icp.ENTRY_DELAY}
 
 
 class TradeNowIn(BaseModel):
-    strategy: str = Field(..., description="dp / ic / fly / gc / overnight / trend2130 / ts")
+    strategy: str = Field(..., description="dp / ic / fly / gc / overnight / trend2130 / ts / ls")
     underlying: str = Field(..., description="the coin, e.g. BTC")
     entry: str = Field(..., description="the next entry it takes early (ISO, as GET /trading/upcoming-trades gives it)")
     mode: str = Field(..., description="paper / live: the strategy's mode as the confirm box showed it")

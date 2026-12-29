@@ -637,10 +637,11 @@ def run_backtest(from_date, to_date, settings=None, progress=None, workers=4):
     return report(trades, skips, s, from_date, last)
 
 
-def size_trades(trades, s, capital, skips):
+def size_trades(trades, s, capital, skips, view=None):
     """The trades (in day order) with their contracts and USD amounts. All of a day's spreads are sized from the
     balance at the start of that day ("sized_from"): capital + the days before. Too small for one contract: a skip;
-    a roll whose new spread is too small: the old one is held instead ("held"), as live."""
+    a roll whose new spread is too small: the old one is held instead ("held"), as live. view(s, rule): the settings
+    a rule is sized with (Ladder spreads, whose late spreads have their own risk %); default s for every rule."""
     out, bal, days = [], float(capital), OrderedDict()
     for t in trades:
         days.setdefault(t["day"], []).append(t)
@@ -657,12 +658,13 @@ def size_trades(trades, s, capital, skips):
         while i < len(rows):
             t, new = rows[i], rows[i + 1] if rows[i].get("roll") == "out" else None
             i += 1 if new is None else 2
-            lots = lots_for(s, t["underlying"], t["max_loss"], start)
+            lots = lots_for(view(s, t["rule"]) if view else s, t["underlying"], t["max_loss"], start)
             if lots < 1:
                 skips.append({"day": day, "underlying": t["underlying"], "rule": t["rule"],
                               "reason": "The risk per trade is too small for one contract."})
                 continue
-            lots2 = lots_for(s, new["underlying"], new["max_loss"], start) if new is not None else 0
+            lots2 = (lots_for(view(s, new["rule"]) if view else s, new["underlying"], new["max_loss"], start)
+                     if new is not None else 0)
             if new is not None and lots2 < 1:
                 got = [sized(t["held"], lots)]
             else:

@@ -905,6 +905,53 @@ ts_trades = Table(
 )
 
 
+# Ladder spreads section (ladder_spreads.py), paper only: Twin spreads' two 15:30 spreads at half its size plus a small
+# BTC call and put spread at 15:30, 15:45, 16:00, 16:15 and 16:30 IST, held to the 12:00 UTC expiry. Own tables, so
+# the trades never net with other strategies' legs.
+ls_settings = Table(
+    "ls_settings", metadata,
+    Column("id", Integer, primary_key=True),                 # 1 = the paper strategy
+    Column("settings", JSONText, nullable=False),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+)
+
+ls_trades = Table(
+    "ls_trades", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("underlying", String(8), nullable=False),          # BTC / ETH
+    Column("trade_day", String(10), nullable=False),          # UTC date of the expiry
+    Column("rule", String(8), nullable=False),                # trend / counter / late
+    Column("side", String(4), nullable=True),                 # call / put (the side sold)
+    Column("slot", String(5), nullable=True),                 # a late spread's entry time in India, "15:45"; null: the 15:30 spreads
+    Column("mode", String(10), nullable=False),               # always paper
+    Column("status", String(12), nullable=False),             # open / expired / closed / skipped
+    Column("entry_hour", Integer, nullable=True),             # UTC entry hour (10 / 11)
+    Column("expiry", UtcDateTime, nullable=True),
+    Column("lots", Integer, nullable=True),
+    Column("spot", Money, nullable=True),
+    Column("expected_move", Money, nullable=True),
+    Column("iv_rv", Float, nullable=True),                    # expected move / realized move at entry
+    Column("legs", JSONText, nullable=True),                  # [{leg, symbol, strike, action, price, mark, delta}]
+    Column("credit", Money, nullable=True),                   # per 1 coin, at the fill prices
+    Column("max_loss_usd", Money, nullable=True),
+    Column("max_profit_usd", Money, nullable=True),
+    Column("fees_usd", Money, nullable=True),
+    Column("pnl_usd", Money, nullable=True),
+    Column("capital_usd", Money, nullable=True),              # display capital at entry
+    Column("risk_usd", Money, nullable=True),                 # risk per trade setting at entry
+    Column("margin_usd", Money, nullable=True),               # capital used (delta_margin): Delta's rates at entry
+    Column("margin_src", String(8), nullable=True),           # delta / estimate
+    Column("margin_at", UtcDateTime, nullable=True),
+    Column("settle_price", Money, nullable=True),
+    Column("note", Text, nullable=True),
+    Column("details", JSONText, nullable=True),               # the entry checks (24 h average, sigma, ...)
+    Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("closed_at", UtcDateTime, nullable=True),
+    Index("ix_ls_trades_day", "underlying", "trade_day"),
+    Index("ix_ls_trades_status", "status"),
+)
+
+
 # Next trades -> Trade now (entry_now.py): an admin asked a strategy to take its next scheduled entry on one coin
 # early. The strategy's own loop takes it on its next pass (the entry's checks at the prices of then) and records
 # the trade as that entry, so the entry is not taken again at its time.

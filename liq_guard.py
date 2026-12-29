@@ -483,7 +483,7 @@ def _watch_paper_future(pos, price, s):
 # backtests apply the same rule (setting liq_close_at).
 def _paper_option_trades():
     """(kind, trade) of every open paper options trade: Daily Premium,
-    Iron condor, Gold condor, Twin spreads. Trades placed in live mode are
+    Iron condor, Gold condor, Twin spreads, Ladder spreads. Trades placed in live mode are
     real Delta positions: the live watchdog reads those from Delta."""
     import trade_controls as tc
     out = []

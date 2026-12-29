@@ -1,6 +1,7 @@
 """
 Combined backtest endpoints (combo_bt.py): Iron condor + Iron butterfly + Daily premium + DP Overnight
-+ DP 21:30 trend + Gold condor + Twin spreads from one pot.
++ DP 21:30 trend + Gold condor + Twin spreads
++ Ladder spreads from one pot.
 
 POST /combo/backtest       start it in the background -> {job_id}
 GET  /combo/backtest/{id}  progress (per strategy too), then the report
@@ -31,6 +32,7 @@ import dp_evening_bt as evening
 import gold_condor_paper as gcp
 import iron_condor_api as icapi
 import iron_condor_paper as icp
+import ladder_spreads_api as lsapi
 import twin_spreads_api as tsapi
 
 router = APIRouter(prefix="/combo", tags=["combined backtest"])
@@ -64,6 +66,11 @@ class TsPartIn(tsapi.BacktestRulesIn):
     share_pct: float = Field(100.0, gt=0, le=100)
 
 
+class LsPartIn(lsapi.BacktestRulesIn):
+    """Ladder spreads rules (as its own backtest takes them); sized as a % of its part of the pot."""
+    share_pct: float = Field(100.0, gt=0, le=100)
+
+
 class ComboIn(BaseModel):
     from_date: date
     to_date: date
@@ -75,6 +82,7 @@ class ComboIn(BaseModel):
     t21: Optional[EveningPartIn] = None
     gc: Optional[CondorPartIn] = None
     ts: Optional[TsPartIn] = None
+    ls: Optional[LsPartIn] = None
 
 
 def _rules(part, model, **fixed):
@@ -140,6 +148,11 @@ def start_backtest(body: ComboIn):
             parts["ts"] = {"settings": tsapi.backtest_settings(body.ts), "share_pct": body.ts.share_pct}
         except ValueError as e:
             raise HTTPException(400, f"Twin spreads: {e}")
+    if body.ls:
+        try:
+            parts["ls"] = {"settings": lsapi.backtest_settings(body.ls), "share_pct": body.ls.share_pct}
+        except ValueError as e:
+            raise HTTPException(400, f"Ladder spreads: {e}")
     job_id = uuid.uuid4().hex[:12]
     now = datetime.now(timezone.utc)
     with _jobs_lock:
