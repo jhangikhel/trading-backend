@@ -14,7 +14,7 @@ Size: each spread's most loss, fees included, is a % of the strategy capital: bt
 15:30 spreads, late_risk_pct for each late spread, at most max_lots contracts. The capital is Twin spreads': the
 backtest starts from capital_usd and compounds, all of a day's spreads are sized from the balance at its start; the
 paper strategy sizes from capital_pct of the account plus its own results. The three defaults keep the ratio the
-study tested ($47.50 / $22.50 / $14, against Twin spreads' $95 / $45) at Twin spreads' present scale (3.75% / 1.75%).
+study tested ($47.50 / $22.50 / $14, against Twin spreads' $95 / $45) at Twin spreads' present scale (4.7% / 2.2%).
 
 Study (Dec 2026, fixed sizes on $1,000, 2024-01-01 to 2026-12-28, against Twin spreads over the same days): +$7,104
 against +$6,538; largest drop from the peak $254 against $294 in 2025-2026 and $169 against $204 in 2024. The mix was
@@ -43,7 +43,7 @@ SIDES = ("C", "P")
 RUN_LOCK = tb.RUN_LOCK
 
 DEFAULTS = {"enabled": True, "coins": ["BTC", "ETH"], "trend": True, "counter": True, "late": True,
-            "btc_risk_pct": 1.875, "eth_risk_pct": 0.875, "late_risk_pct": 0.55, "capital_pct": 20.0, "max_lots": 500,
+            "btc_risk_pct": 2.35, "eth_risk_pct": 1.1, "late_risk_pct": 0.69, "capital_pct": 20.0, "max_lots": 500,
             "min_iv_rv": 0.65, "trend_delta": 0.20, "trend_wing": 0.5, "counter_delta": 0.35, "counter_wing": 1.5,
             "late_delta": 0.30, "late_wing": 1.0, "default_sl_atr": 4.0, "roll_delta": 0.05, "capital_usd": 1000.0}
 LIMITS = {**tb.LIMITS, "late_risk_pct": (0.05, 20.0), "late_delta": (0.05, 0.45), "late_wing": (0.1, 5.0)}
@@ -53,8 +53,10 @@ LABELS = {**tb.LABELS, "btc_risk_pct": "Max loss per 15:30 BTC spread (%)",
 OPTIONAL = tb.OPTIONAL                    # empty = off
 # Version 2 (29 Dec 2026), as Twin spreads': counter delta 0.30 -> 0.35 and 1.25 x the size. On $200, 2024 / 2025 / the last
 # 12 months: return 114% / 98% / 61% -> 187% / 155% / 93%, largest drop 4.5% / 4.5% / 6.2% -> 5.4% / 5.9% / 7.9%.
-RULES_VERSION = 2
-OLD_DEFAULTS = {"btc_risk_pct": 1.5, "eth_risk_pct": 0.7, "late_risk_pct": 0.44, "counter_delta": 0.30}   # version 1's
+# Version 3 (29 Dec 2026), as Twin spreads': 1.25 x the size again, the same trades.
+RULES_VERSION = 3
+OLD_DEFAULTS = {1: {"btc_risk_pct": 1.5, "eth_risk_pct": 0.7, "late_risk_pct": 0.44, "counter_delta": 0.30},
+                2: {"btc_risk_pct": 1.875, "eth_risk_pct": 0.875, "late_risk_pct": 0.55}}     # as twin_spreads_bt's
 
 
 def slot_name(m):

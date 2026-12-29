@@ -13,7 +13,7 @@ trend spread is rolled:
     the last 3 days' 5-minute closes x sqrt(time to expiry). Both trades are skipped when EM / realized
     move (IV/RV) is under 0.65: options cheap against how much the price is moving.
   * Size: the most a spread can lose, fees included, is a % of the strategy capital, set per coin (btc_risk_pct
-    3.75, eth_risk_pct 1.75 by default), at most max_lots contracts. Strategy capital: live and paper capital_pct of the
+    4.7, eth_risk_pct 2.2 by default), at most max_lots contracts. Strategy capital: live and paper capital_pct of the
     account's balance now; the backtest starts from capital_usd and compounds (a day's spreads are all sized from
     the balance at the start of the day). The dollar figures in the studies below are from the fixed-$ size before.
   * Default stop-loss (default_sl_atr, 4 by default, Daily premium's rule, dp_stop / daily_premium_bt.DefaultStop):
@@ -97,7 +97,7 @@ ROLL_FIRST = 11 * 3600             # first roll look: the 5-minute candle closin
 ROLL_LAST = 11 * 3600 + 25 * 60    # last: the one closing at 11:25 UTC (the fill before Delta's 11:30-12:00 average)
 
 DEFAULTS = {"enabled": True, "coins": ["BTC", "ETH"], "trend": True, "counter": True,
-            "btc_risk_pct": 3.75, "eth_risk_pct": 1.75, "capital_pct": 20.0, "max_lots": 500, "min_iv_rv": 0.65,
+            "btc_risk_pct": 4.7, "eth_risk_pct": 2.2, "capital_pct": 20.0, "max_lots": 500, "min_iv_rv": 0.65,
             "trend_delta": 0.20, "trend_wing": 0.5, "counter_delta": 0.35, "counter_wing": 1.5,
             "default_sl_atr": 4.0, "roll_delta": 0.05, "capital_usd": 1000.0}
 LIMITS = {"btc_risk_pct": (0.1, 50.0), "eth_risk_pct": (0.1, 50.0), "capital_pct": (1.0, 100.0), "max_lots": (1, 5000), "min_iv_rv": (0.1, 5.0),
@@ -114,16 +114,21 @@ OPTIONAL = ("min_iv_rv", "default_sl_atr", "roll_delta")   # empty = off
 # Version 2 (29 Dec 2026): counter delta 0.30 -> 0.35 and 1.25 x the size. On $200, 2024 / 2025 / the last 12 months:
 # return 109% / 102% / 80% -> 190% / 154% / 117%, largest drop 6.0% / 8.1% / 7.7% -> 6.5% / 10.9% / 8.9% (the delta alone:
 # 133% / 110% / 87%, drop 5.2% / 8.7% / 7.1%).
-RULES_VERSION = 2
-OLD_DEFAULTS = {"btc_risk_pct": 3.0, "eth_risk_pct": 1.4, "counter_delta": 0.30}     # version 1's, where they changed
+# Version 3 (29 Dec 2026): 1.25 x the size again, the same trades (a second entry a day was tested instead: more drop for
+# the same return).
+RULES_VERSION = 3
+OLD_DEFAULTS = {1: {"btc_risk_pct": 3.0, "eth_risk_pct": 1.4, "counter_delta": 0.30},     # {version: its defaults that changed since}
+                2: {"btc_risk_pct": 3.75, "eth_risk_pct": 1.75}}
 
 
 def upgrade_saved(d, version=RULES_VERSION, old=OLD_DEFAULTS):
-    """Saved settings d without the values of an older version still on its default (old), so they take the new
-    default; a value the user changed is kept. Settings are saved with "rules_version" (none = version 1)."""
-    if int(d.get("rules_version") or 1) >= version:
+    """Saved settings d without the values still on the default of the older version they were saved with (old), so
+    they take the new default; a value the user changed is kept. Saved with "rules_version" (none = version 1)."""
+    v0 = int(d.get("rules_version") or 1)
+    if v0 >= version:
         return d
-    return {k: v for k, v in d.items() if not (k in old and v == old[k])}
+    was = old.get(v0, {})
+    return {k: v for k, v in d.items() if not (k in was and v == was[k])}
 
 
 def clean_settings(updates, base=None):
