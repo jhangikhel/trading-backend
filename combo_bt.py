@@ -1,6 +1,6 @@
 """
 Combined backtest - Iron condor + Iron butterfly + Daily premium + DP Overnight + DP 21:30 trend + Gold condor +
-Twin spreads + Ladder spreads from ONE pot
+Twin spreads + Ladder spreads + Price Action patterns from ONE pot
 ================================================================================================================
 Each strategy picks its trades with its own rules, exactly as its own backtest does
 (iron_condor_bt.select_trades / daily_premium_bt.select_trades: every filter there works
@@ -24,6 +24,17 @@ late spreads late_risk_pct; its own contracts cap), compounding on its own resul
 backtest's trades from share_pct % of the starting pot (select_trades of twin_spreads_bt / ladder_spreads_bt). A day's spreads are all sized before the day's
 results are known, so one strategy's results never change another's trades.
 
+Price Action patterns (pp) is a futures strategy: its trades last hours to days. Each risks risk_pct % of its part at the
+entry and is booked when it ends, on the settlement day its exit falls in (pot_day: 12:00 to 12:00 UTC), so its trades are
+its own backtest's too. A trade still running at the end of the period is an open trade.
+
+One shared pot (shared=True): the parts are not kept apart. Every strategy sizes from share_pct % of the WHOLE pot at the
+start of the settlement day (the shares are sizes and need not add up to 100), so all of them compound on the common
+result, and a loss of one makes the next trades of all smaller. A condor with a fixed amount still sizes from share_pct %
+of the starting pot, and the $ and contracts caps apply as ever. Only results known at the entry are used: a pot day
+starts with everything that ended by 12:00 UTC the day before, and pp sizes from the start of the pot day it enters on.
+The trades then differ from each strategy's own backtest.
+
 DP Overnight (ov) and DP 21:30 trend (t21) come from dp_evening_bt with the rules they trade with now; each sizes from
 its own part like Daily premium (live: Daily premium's capital_pct of the starting account plus its own results).
 
@@ -43,6 +54,8 @@ Up to now (upto_now and a to_date of today): every strategy takes today's entrie
 still running are sized as the others but listed apart ("open_trades", strategy set) and left out of the
 pot, the curve, the months and every figure until they settle (daily_premium_bt._report does the same).
 """
+from datetime import datetime, timedelta, timezone
+
 import numpy as np
 
 import daily_premium_bt as bt
@@ -52,19 +65,24 @@ import iron_condor_paper as icp
 import gold_condor_paper as gcp
 import ladder_spreads_bt as lsbt
 import loss_double
+import pattern_trades_bt as ptbt
 import twin_spreads_bt as tsbt
 
-ORDER = ("ic", "fly", "dp", "ov", "t21", "gc", "ts", "ls")
+ORDER = ("ic", "fly", "dp", "ov", "t21", "gc", "ts", "ls", "pp")
 TITLES = {"ic": "Iron condor", "fly": "Iron butterfly", "dp": "Daily premium", "ov": "DP Overnight",
-          "t21": "DP 21:30 trend", "gc": "Gold condor", "ts": "Twin spreads", "ls": "Ladder spreads"}
+          "t21": "DP 21:30 trend", "gc": "Gold condor", "ts": "Twin spreads", "ls": "Ladder spreads",
+          "pp": "Price Action patterns"}
 SPREADS = {"ts": tsbt, "ls": lsbt}              # the same-day spread strategies: sized by their own backtest
+STOPS = ("STOP_LOSS", "DEFAULT_STOP", "SL")
+PROFITS = ("TAKE_PROFIT", "T1", "T2", "T3")     # T1-T3: Price Action patterns' targets
 CONDOR_STRUCTURE = {"ic": "ic", "fly": "fly"}   # parts on the Iron condor section, each with its structure fixed
 GOLD_FROM = "2026-07-24"      # Delta's Gold options began 24 Jul 2026
 
 
-def _select(key, from_date, to_date, settings, progress, asof=None, capital=None):
+def _select(key, from_date, to_date, settings, progress, asof=None, capital=None, shared=False):
     """(trades, skips, settings to show, settings to size with, coins, last day) of one strategy. asof: up to
-    now (daily_premium_bt.asof_for). capital: the strategy's part of the starting pot (Twin and Ladder spreads are sized here)."""
+    now (daily_premium_bt.asof_for). capital: the strategy's part of the starting pot (Twin and Ladder spreads are sized here,
+    not with shared: sized day by day from the pot)."""
     if key == "dp":
         trades, skips, s, unders, to_day = bt.select_trades(from_date, to_date, settings, progress, asof=asof)
         return trades, skips, s, s, unders, to_day
@@ -74,8 +92,16 @@ def _select(key, from_date, to_date, settings, progress, asof=None, capital=None
     if key in SPREADS:        # already sized (% of its part, compounding); only settled days
         m = SPREADS[key]
         with m.RUN_LOCK:
-            trades, skips, s, to_day = m.select_trades(from_date, to_date, settings, progress, capital=capital)
+            trades, skips, s, to_day = m.select_trades(from_date, to_date, settings, progress, capital=capital,
+                                                      sized=not shared)
         return trades, skips, s, s, lsbt.coins_of(s) if key == "ls" else list(s["coins"]), to_day
+    if key == "pp":
+        with ptbt.RUN_LOCK:
+            trades, filtered, s, _ = ptbt.select_trades(from_date, to_date, settings,
+                                                        progress)
+        skips = [{"day": ptbt._day(x["T"]), "underlying": ptbt.coin(x["symbol"]),
+                  "entry_hour": x["T"] // 3600 % 24, "reason": x["reason"]} for x in filtered]
+        return trades, skips, s, {}, [ptbt.coin(x) for x in s["symbols"]], to_date
     sec = gcp.SECTION if key == "gc" else icp.SECTION
     trades, skips, s, coins, to_day = icbt.select_trades(from_date, to_date, settings, progress, section=sec,
                                                          asof=asof)
@@ -87,6 +113,41 @@ def _sized_from(key, part, t, base):
     return t["sized_from"] if key in SPREADS else base
 
 
+def pot_day(t, to_date):
+    """The settlement day a time belongs to: 12:00 UTC the day before (not included) to 12:00 UTC. The last day of the
+    period takes the rest of that day too."""
+    d = datetime.fromtimestamp(t, timezone.utc) + timedelta(hours=12, seconds=-1)
+    return min(d.strftime("%Y-%m-%d"), to_date)
+
+
+def _patterns(trades, to_date):
+    """(closed trades with the fields the report counts, open ones) of Price Action patterns, sized later."""
+    closed, running = [], []
+    for t in trades:
+        t = {**t, "underlying": ptbt.coin(t["symbol"]), "pnl": t["r"], "reason": t["exit_reason"],
+             "entry_day": pot_day(t["T"], to_date), "day": pot_day(t["exit_T"], to_date)}
+        (running if ptbt.is_open(t) else closed).append(t)
+    return closed, running
+
+
+def _size_patterns(trades, start, risk_pct):
+    """Each trade's sized_from, compounding on the trades that ended by its entry (its own backtest's sizing)."""
+    bal, waiting = float(start), []
+    for t in trades:                      # in entry order
+        waiting.sort(key=lambda x: x[0])
+        while waiting and waiting[0][0] <= t["T"]:
+            bal += waiting.pop(0)[1]
+        t["sized_from"] = max(bal, 0.0)
+        if not ptbt.is_open(t):
+            waiting.append((t["exit_T"], t["sized_from"] * risk_pct / 100 * t["r"]))
+
+
+def _pattern_row(t, s, start_eq):
+    risk = t["sized_from"] * s["risk_pct"] / 100
+    return {**ptbt.trade_row(t, risk, s["extra_cost_r"], t["sized_from"]), "day": t["day"], "strategy": "pp",
+            "max_loss_usd": risk, "equity_before": start_eq, "balance_after": None}
+
+
 def strategy_from(key, from_date):
     """First day a strategy can be tested from (Gold: when its options began)."""
     if key in SPREADS:
@@ -94,12 +155,13 @@ def strategy_from(key, from_date):
     return max(from_date, GOLD_FROM) if key == "gc" else from_date
 
 
-def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None, upto_now=False):
+def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None, upto_now=False, shared=False):
     """from/to: 'YYYY-MM-DD' (inclusive). parts: {key: {"settings": {...}, "share_pct": 1-100}} for the
     strategies to run (keys ORDER; settings as each strategy's own backtest takes them, with lots_cap).
     progress(key, done, total). Returns the report (daily_premium_bt._report format plus the per-strategy
     parts: strategies, together, months[].by (trades, wins, pnl after fees, fees), equity_curve[].cum / .day_pnl,
-    trades[].strategy). upto_now: a to_date of today runs up to now (see the module's notes)."""
+    trades[].strategy). upto_now: a to_date of today runs up to now (see the module's notes).
+    shared: one pot all of them size from, share_pct % of it each (see the module's notes)."""
     asof = bt.asof_for(to_date) if upto_now else None
     keys = [k for k in ORDER if k in parts]
     sel, notes = {}, []
@@ -111,11 +173,16 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
         cb = (lambda done, total, k=k: progress(k, done, total)) if progress else None
         share = float(parts[k].get("share_pct") or 100) / 100
         trades, skips, shown, sizing, coins, to_day = _select(k, f, to_date, parts[k].get("settings") or {}, cb, asof,
-                                                              float(start_capital) * share)
-        if k not in SPREADS:
+                                                              float(start_capital) * share, shared)
+        running = []
+        if k == "pp":
+            if not shared:
+                _size_patterns(trades, float(start_capital) * share, shown["risk_pct"])
+            trades, running = _patterns(trades, to_date)
+        elif k not in SPREADS:
             trades = bt.drop_calm(trades, sizing, skips)
         sel[k] = {"trades": trades, "skips": skips, "shown": shown, "sizing": sizing, "coins": coins,
-                  "from": f, "to": to_day, "share": share}
+                  "from": f, "to": to_day, "share": share, "running": running}
         if f != from_date:
             notes.append(f"{TITLES[k]}: tested from {f} (its options began then).")
     last = max((p["to"] for p in sel.values()), default=to_date)
@@ -130,20 +197,40 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
         for t in p["trades"]:
             by_day.setdefault(t["day"], {}).setdefault(k, []).append(t)
     out, month, days, open_rows = [], {}, [], []
+    pot = {}                                              # {day: the pot at its start}
+    entries = {t["entry_day"] for t in sel["pp"]["running"] + sel["pp"]["trades"]} if shared and "pp" in sel else set()
+    most_risk = 0.0                                       # shared: most the trades settling on one day could lose, % of the pot
     # 2x after 3 losses, as each strategy's own backtest (daily_premium_bt._report); not Twin / Ladder spreads (no setting)
     streaks = {k: loss_double.Streaks() for k, p in sel.items()
                if k not in SPREADS and p["sizing"].get("double_after_losses")}
-    for day in sorted(by_day):
-        start_eq = equity
+    for day in sorted(entries | set(by_day)):
+        start_eq = pot[day] = equity
+        if day not in by_day:                             # only entries of trades that last longer
+            continue
         rows, day_k, fees_k, counted = [], {}, {}, {}
         for k in keys:
             if k not in by_day[day]:
                 continue
             p = sel[k]
-            day_eq = max(float(start_capital) * p["share"] + cum[k], 0.0)   # its part of the pot now: its own results
+            # its part of the pot now: its own results; one shared pot: its size of all of it
+            day_eq = max(start_eq * p["share"] if shared else float(start_capital) * p["share"] + cum[k], 0.0)
             base = float(start_capital) * p["share"] if p["sizing"].get("size_from_start") else day_eq
+            if k == "pp":
+                pnl_k = fee_k = 0.0
+                for t in by_day[day][k]:
+                    if shared:                            # from the pot at the start of the day it entered on
+                        t["sized_from"] = max(pot[t["entry_day"]] * p["share"], 0.0)
+                    row = _pattern_row(t, p["shown"], start_eq)
+                    pnl_k += row["pnl_usd"]
+                    fee_k += row["fees_usd"]
+                    rows.append(row)
+                day_k[k], fees_k[k], counted[k] = pnl_k, fee_k, by_day[day][k]
+                continue
             if k in SPREADS:      # sized by its own backtest from its part (sized_from)
                 base = None
+                if shared:
+                    by_day[day][k] = tsbt.size_trades(by_day[day][k], p["sizing"], day_eq, p["skips"],
+                                                      lsbt.rule_view if k == "ls" else None)
                 sized = [(t, bt.CONTRACT_VALUE[t["underlying"]], t["lots"],
                           t["max_loss"] * bt.CONTRACT_VALUE[t["underlying"]]) for t in by_day[day][k]]
                 counted[k] = list(by_day[day][k])
@@ -176,6 +263,8 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
         if not rows and all(bt.is_open(t) for tk in by_day[day].values() for t in tk):
             continue                                      # only open trades: nothing settled on this day yet
         rows.sort(key=lambda r: (r.get("exit_time") or day, ORDER.index(r["strategy"])))
+        if start_eq > 0:
+            most_risk = max(most_risk, sum(r["max_loss_usd"] for r in rows) / start_eq)
         bal = start_eq
         for row in rows:
             bal += row["pnl_usd"]
@@ -207,6 +296,11 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
         m["pnl"] += day_pnl
         m["end"] = equity
 
+    for t in (sel["pp"]["running"] if "pp" in sel else []):
+        if shared:
+            t["sized_from"] = max(pot[t["entry_day"]] * sel["pp"]["share"], 0.0)
+        open_rows.append({**_pattern_row(t, sel["pp"]["shown"], None), "win": None})
+
     months = bt.month_rows(month, out)
     for row in months:
         row["by"] = {k: {"trades": b["trades"], "wins": b["wins"], "pnl": round(b["pnl"], 2), "fees": round(b["fees"], 2)}
@@ -214,18 +308,25 @@ def run_backtest(from_date, to_date, parts, start_capital=1000.0, progress=None,
     skips = [{**s, "strategy": k} for k, p in sel.items() for s in p["skips"]]
     skips.sort(key=lambda s: (s["day"], ORDER.index(s["strategy"])))
     summary = bt.summarize(out, months, len(skips), start_capital, equity, max_dd, from_date, last)
-    summary["stop_loss_exits"] = sum(1 for t in out if t["reason"] in ("STOP_LOSS", "DEFAULT_STOP"))
+    summary["stop_loss_exits"] = sum(1 for t in out if t["reason"] in STOPS)
+    if "pp" in sel:
+        summary["take_profit_exits"] = sum(1 for t in out if t["reason"] in PROFITS)
+    if shared:
+        summary["most_risk_pct"] = round(100 * most_risk, 1)
     summary.update(_day_stats(days))
     summary["profit_factor_usd"] = _profit_factor_usd(out)
     if asof is not None:
         bt.open_summary(summary, open_rows, asof)
+    elif open_rows:                                       # pp trades still running at the end of the period
+        summary.update(open_trades=len(open_rows), open_pnl=round(sum(t["pnl_usd"] for t in open_rows), 2))
     unders = sorted({u for p in sel.values() for u in p["coins"]})
     strategies = {k: _strategy(k, p, out, days, start_capital) for k, p in sel.items()}
-    if asof is not None:
+    if asof is not None or open_rows:
         for k, v in strategies.items():
             mine = [t for t in open_rows if t["strategy"] == k]
             v.update(open_trades=len(mine), open_pnl=round(sum(t["pnl_usd"] for t in mine), 2))
     return {"summary": summary,
+            "pot": "shared" if shared else "split",
             "strategies": strategies,
             "together": _together(days, list(sel)),
             "settings": {k: p["shown"] for k, p in sel.items()},
@@ -275,9 +376,9 @@ def _strategy(k, p, out, days, start_capital):
             "pnl": round(pnl, 2), "pnl_pct_of_start": round(100 * pnl / start_capital, 2) if start_capital else None,
             "fees": round(sum(t.get("fees_usd", 0) for t in rows), 2),
             "spread_cost": round(sum(t.get("spread_usd", 0) for t in rows), 2),
-            "take_profit_exits": sum(1 for t in rows if t["reason"] == "TAKE_PROFIT"),
+            "take_profit_exits": sum(1 for t in rows if t["reason"] in PROFITS),
             "profit_lock_exits": sum(1 for t in rows if t["reason"] == "PROFIT_LOCK"),
-            "stop_loss_exits": sum(1 for t in rows if t["reason"] in ("STOP_LOSS", "DEFAULT_STOP")),
+            "stop_loss_exits": sum(1 for t in rows if t["reason"] in STOPS),
             "default_stop_exits": sum(1 for t in rows if t["reason"] == "DEFAULT_STOP"),
             "expiry_exits": sum(1 for t in rows if t["reason"] == "EXPIRY"),
             "skipped": len(p["skips"]), "days": len(mine),

@@ -593,14 +593,15 @@ def paper_strategy_results():
     """[{name, trades, pnl}] of the settled paper trades the strategies keep in their own tables (not in
     total_paper_pnl). The paper balance = starting equity + total_paper_pnl + these."""
     done = ("expired", "take_profit", "stop_loss", "closed")
-    ic, gc, dp, ai, tw, la = (db.ic_trades, db.gc_trades, db.dp_trades, db.ai_trades, db.ts_trades,
-                              db.ls_trades)
+    ic, gc, dp, ai, tw, la, pp = (db.ic_trades, db.gc_trades, db.dp_trades, db.ai_trades, db.ts_trades,
+                                  db.ls_trades, db.pp_trades)
     out = []
     with _begin() as conn:
         for label, t, extra in (("Iron condor", ic, None), ("Gold condor", gc, None),
                                 ("DP Overnight", dp, dp.c.strategy == "overnight"),
                                 ("DP Trend 21:30", dp, dp.c.strategy == "trend2130"),
                                 ("Twin spreads", tw, None), ("Ladder spreads", la, None),
+                                ("Price Action patterns", pp, None),
                                 ("Ask AI options", ai, None)):
             q = select(func.count(), func.coalesce(func.sum(t.c.pnl_usd), 0.0)).where(
                 t.c.status.in_(done), t.c.mode == "paper")

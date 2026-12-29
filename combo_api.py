@@ -1,7 +1,7 @@
 """
 Combined backtest endpoints (combo_bt.py): Iron condor + Iron butterfly + Daily premium + DP Overnight
 + DP 21:30 trend + Gold condor + Twin spreads
-+ Ladder spreads from one pot.
++ Ladder spreads + Price Action patterns from one pot.
 
 POST /combo/backtest       start it in the background -> {job_id}
 GET  /combo/backtest/{id}  progress (per strategy too), then the report
@@ -12,6 +12,9 @@ pot it sizes its trades from, all of them a % of the balance at the start of eac
 backtests do (100 = that strategy's own backtest from the same starting amount); a condor with a
 fixed amount set (account_usd): of the starting pot.
 
+pot "split" (default): every strategy keeps its own part of the pot. "shared": all of them size from the whole pot,
+share_pct % of it each (sizes, which need not add up to 100), and compound together (combo_bt, shared).
+
 Iron condor (ic) and Iron butterfly (fly) are both run on the BTC/ETH Iron condor section, each with
 its structure fixed (combo_bt.CONDOR_STRUCTURE) whatever the body says.
 """
@@ -19,7 +22,7 @@ import threading
 import traceback
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -33,6 +36,7 @@ import gold_condor_paper as gcp
 import iron_condor_api as icapi
 import iron_condor_paper as icp
 import ladder_spreads_api as lsapi
+import pattern_trades_api as ppapi
 import twin_spreads_api as tsapi
 
 router = APIRouter(prefix="/combo", tags=["combined backtest"])
@@ -71,10 +75,16 @@ class LsPartIn(lsapi.BacktestRulesIn):
     share_pct: float = Field(100.0, gt=0, le=100)
 
 
+class PpPartIn(ppapi.BacktestRulesIn):
+    """Price Action patterns rules (as its own backtest takes them); each trade risks risk_pct % of its part of the pot."""
+    share_pct: float = Field(100.0, gt=0, le=100)
+
+
 class ComboIn(BaseModel):
     from_date: date
     to_date: date
     start_capital: float = Field(1000.0, gt=0)
+    pot: Literal["split", "shared"] = "split"
     ic: Optional[CondorPartIn] = None    # left out = not in the test
     fly: Optional[CondorPartIn] = None
     dp: Optional[DpPartIn] = None
@@ -83,6 +93,7 @@ class ComboIn(BaseModel):
     gc: Optional[CondorPartIn] = None
     ts: Optional[TsPartIn] = None
     ls: Optional[LsPartIn] = None
+    pp: Optional[PpPartIn] = None
 
 
 def _rules(part, model, **fixed):
@@ -95,7 +106,7 @@ def _evening_settings(key, part):
     return {**evening.live_settings(key), **{k: v for k, v in over.items() if v is not None or k == "max_loss_usd"}}
 
 
-def _run_job(job_id, from_date, to_date, parts, capital):
+def _run_job(job_id, from_date, to_date, parts, capital, shared=False):
     def progress(key, done, total):
         with _jobs_lock:
             j = _jobs[job_id]
@@ -104,7 +115,7 @@ def _run_job(job_id, from_date, to_date, parts, capital):
             j["total"] = sum(p["total"] for p in j["parts"].values())
             j["running"] = key
     try:
-        rep = combo_bt.run_backtest(from_date, to_date, parts, capital, progress, upto_now=True)
+        rep = combo_bt.run_backtest(from_date, to_date, parts, capital, progress, upto_now=True, shared=shared)
         with _jobs_lock:
             _jobs[job_id].update(status="done", report=rep, running=None)
     except Exception as e:
@@ -113,7 +124,7 @@ def _run_job(job_id, from_date, to_date, parts, capital):
             _jobs[job_id].update(status="error", error=str(e), running=None)
 
 
-@router.post("/backtest", summary="Start a combined backtest of the option strategies from one pot")
+@router.post("/backtest", summary="Start a combined backtest of the strategies from one pot")
 def start_backtest(body: ComboIn):
     if body.to_date < body.from_date:
         raise HTTPException(400, "to_date must not be before from_date.")
@@ -153,6 +164,11 @@ def start_backtest(body: ComboIn):
             parts["ls"] = {"settings": lsapi.backtest_settings(body.ls), "share_pct": body.ls.share_pct}
         except ValueError as e:
             raise HTTPException(400, f"Ladder spreads: {e}")
+    if body.pp:
+        try:
+            parts["pp"] = {"settings": ppapi.backtest_settings(body.pp), "share_pct": body.pp.share_pct}
+        except ValueError as e:
+            raise HTTPException(400, f"Price Action patterns: {e}")
     job_id = uuid.uuid4().hex[:12]
     now = datetime.now(timezone.utc)
     with _jobs_lock:
@@ -162,10 +178,10 @@ def start_backtest(body: ComboIn):
                          "parts": {k: {"done": 0, "total": 0} for k in parts}, "started": now,
                          "settings": {k: p["settings"] for k, p in parts.items()},
                          "shares": {k: p["share_pct"] for k, p in parts.items()},
-                         "start_capital": body.start_capital}
+                         "start_capital": body.start_capital, "pot": body.pot}
     threading.Thread(target=_run_job, daemon=True,
                      args=(job_id, body.from_date.isoformat(), body.to_date.isoformat(), parts,
-                           body.start_capital)).start()
+                           body.start_capital, body.pot == "shared")).start()
     return {"job_id": job_id}
 
 

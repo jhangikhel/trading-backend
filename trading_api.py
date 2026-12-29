@@ -732,10 +732,10 @@ def restart_option_capital():
     return option_capital.info()
 
 
-@router.get("/balance/paper", summary="Paper balance: starting equity + realized paper P&L + Iron condor, Gold condor, DP Overnight, DP Trend 21:30, Twin spreads and Ladder spreads results")
+@router.get("/balance/paper", summary="Paper balance: starting equity + realized paper P&L + Iron condor, Gold condor, DP Overnight, DP Trend 21:30, Twin spreads, Ladder spreads and Price Action patterns results")
 def paper_balance():
     """equity = paper_starting_equity + every realized paper trade (futures, and options after fees)
-    + the settled P&L of Iron condor, Gold condor, Daily Premium Overnight, DP Trend 21:30, Twin spreads, Ladder spreads and the
+    + the settled P&L of Iron condor, Gold condor, Daily Premium Overnight, DP Trend 21:30, Twin spreads, Ladder spreads, Price Action patterns and the
     paper Ask AI option trades (simulated on their own, listed under included).
     The option strategies size from their share of the starting equity plus their own results (option_capital).
     account_equity = without them (futures).

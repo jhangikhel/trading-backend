@@ -951,6 +951,52 @@ ls_trades = Table(
     Index("ix_ls_trades_status", "status"),
 )
 
+# Price Action patterns (pattern_trades.py): paper only, separate from the Price Action strategy.
+pp_settings = Table(
+    "pp_settings", metadata,
+    Column("id", Integer, primary_key=True),                 # 1 = the paper strategy
+    Column("settings", JSONText, nullable=False),
+    Column("updated_at", UtcDateTime, nullable=False, default=now_utc),
+)
+
+pp_trades = Table(
+    "pp_trades", metadata,
+    Column("id", Id, primary_key=True, autoincrement=True),
+    Column("symbol", String(20), nullable=False),             # BTCUSD, NVDABUSD, ...
+    Column("underlying", String(16), nullable=False),         # the same without USD
+    Column("trade_day", String(10), nullable=False),          # UTC date of the exit (of the signal while open / skipped)
+    Column("mode", String(10), nullable=False),               # always paper
+    Column("status", String(12), nullable=False),             # open / take_profit / stop_loss / closed / skipped
+    Column("side", String(4), nullable=False),                # BUY / SELL
+    Column("pattern", String(12), nullable=False),            # dbl_break / box_break
+    Column("signal_t", BigInteger, nullable=False),           # the signal candle's close, unix
+    Column("signal_price", Float, nullable=True),
+    Column("entry_hour", Integer, nullable=True),             # UTC hour of the signal
+    Column("entry_price", Float, nullable=True),
+    Column("sl", Float, nullable=True),
+    Column("t1", Float, nullable=True),
+    Column("t2", Float, nullable=True),
+    Column("t3", Float, nullable=True),
+    Column("lots", Integer, nullable=True),
+    Column("units", Float, nullable=True),
+    Column("risk_usd", Money, nullable=True),                 # lost at the first stop, before fees
+    Column("capital_usd", Money, nullable=True),              # the strategy's balance at entry
+    Column("skew", Float, nullable=True),                     # the option chain's reading (BTC / ETH)
+    Column("exit_price", Float, nullable=True),               # average of the parts
+    Column("exit_t", BigInteger, nullable=True),
+    Column("exit_reason", String(12), nullable=True),
+    Column("targets_hit", Integer, nullable=True),
+    Column("r", Float, nullable=True),                        # after fees, per unit risked
+    Column("fees_usd", Money, nullable=True),
+    Column("pnl_usd", Money, nullable=True),
+    Column("note", Text, nullable=True),
+    Column("details", JSONText, nullable=True),               # state: the exits so far and the time checked to
+    Column("opened_at", UtcDateTime, nullable=False, default=now_utc),
+    Column("closed_at", UtcDateTime, nullable=True),
+    Index("ix_pp_trades_symbol", "symbol", "signal_t"),
+    Index("ix_pp_trades_status", "status"),
+)
+
 
 # Next trades -> Trade now (entry_now.py): an admin asked a strategy to take its next scheduled entry on one coin
 # early. The strategy's own loop takes it on its next pass (the entry's checks at the prices of then) and records

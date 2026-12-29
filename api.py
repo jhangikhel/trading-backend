@@ -76,6 +76,8 @@ import twin_spreads
 import twin_spreads_api
 import ladder_spreads
 import ladder_spreads_api
+import pattern_trades
+import pattern_trades_api
 from trading_api import router as trading_router
 
 app = FastAPI(
@@ -324,6 +326,7 @@ app.include_router(ask_ai_api.router)  # /ask-ai (Ask AI page: the AI's read of 
 app.include_router(closed_trades_api.router)  # /reports/closed-trades/pdf (Overview -> Closed option trades: PDF)
 app.include_router(twin_spreads_api.router)  # /twin-spreads (paper or live: two same-day spreads at 10:00 UTC)
 app.include_router(ladder_spreads_api.router)  # /ladder-spreads (paper only: same-day spreads from 10:00 to 11:00 UTC)
+app.include_router(pattern_trades_api.router)  # /pattern-trades (paper only: 4H chart pattern breakouts on futures)
 app.include_router(trading_router)
 
 
@@ -440,6 +443,11 @@ def _resume_trading_scheduler():
         ladder_spreads.start()
     except Exception as e:
         app_logger.log_error("ladder_spreads", f"Ladder spreads did not start: {e!r}")
+    # Price Action patterns (paper only): the same, its own background thread.
+    try:
+        pattern_trades.start()
+    except Exception as e:
+        app_logger.log_error("pattern_trades", f"Price Action patterns did not start: {e!r}")
 
 
 @app.get("/", include_in_schema=False)

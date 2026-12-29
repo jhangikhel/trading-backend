@@ -213,9 +213,10 @@ def run_backtest(from_date, to_date, settings=None, progress=None, workers=4):
     return report(trades, skips, s, from_date, last)
 
 
-def select_trades(from_date, to_date, settings=None, progress=None, workers=4, capital=None):
+def select_trades(from_date, to_date, settings=None, progress=None, workers=4, capital=None, sized=True):
     """(trades, skips, settings, last day) of from/to, unrounded and already sized from capital (default the
-    settings' capital_usd). The Combined backtest takes these as they are."""
+    settings' capital_usd). The Combined backtest takes these as they are, or with sized=False as they are before
+    size_trades (one shared pot)."""
     s = clean_settings(settings or {})
     days = tb.backtest_days(from_date, to_date)
     jobs = [(u, d) for d in days for u in coins_of(s)]
@@ -240,8 +241,9 @@ def select_trades(from_date, to_date, settings=None, progress=None, workers=4, c
             trades += r["trades"]
             skips += r["skips"]
     last = days[-1].strftime("%Y-%m-%d") if days else to_date
-    trades = tb.size_trades(trades, s, float(s["capital_usd"]) if capital is None else float(capital), skips,
-                            view=rule_view)
+    if sized:
+        trades = tb.size_trades(trades, s, float(s["capital_usd"]) if capital is None else float(capital), skips,
+                                view=rule_view)
     return trades, skips, s, last
 
 

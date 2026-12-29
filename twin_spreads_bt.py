@@ -692,9 +692,10 @@ def size_trades(trades, s, capital, skips, view=None):
     return out
 
 
-def select_trades(from_date, to_date, settings=None, progress=None, workers=4, capital=None):
+def select_trades(from_date, to_date, settings=None, progress=None, workers=4, capital=None, sized=True):
     """(trades, skips, settings, last day) of from/to, unrounded and already sized (size_trades) from capital
-    (default the settings' capital_usd). The Combined backtest takes these as they are."""
+    (default the settings' capital_usd). The Combined backtest takes these as they are, or with sized=False as they
+    are before size_trades (one shared pot)."""
     s = clean_settings(settings or {})
     days = backtest_days(from_date, to_date)
     jobs = [(u, d) for d in days for u in s["coins"]]
@@ -723,7 +724,8 @@ def select_trades(from_date, to_date, settings=None, progress=None, workers=4, c
         trades += results[job]["trades"]
         skips += results[job]["skips"]
     last = days[-1].strftime("%Y-%m-%d") if days else to_date
-    trades = size_trades(trades, s, float(s["capital_usd"]) if capital is None else float(capital), skips)
+    if sized:
+        trades = size_trades(trades, s, float(s["capital_usd"]) if capital is None else float(capital), skips)
     return trades, skips, s, last
 
 
