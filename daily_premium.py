@@ -508,6 +508,14 @@ def _open_plan(u, s, p, day, hour, note=None):
     if mode == "live":   # an option another trade holds live would net into it: nothing is sent
         import live_options as lo
         why = lo.conflict(p["legs"], p["lots"])
+        if not why:      # the sold options' leverage, so the liquidation guard doesn't close the trade after the fill
+            try:
+                levs = lo.set_leverage([{**l, "price": l["bid"] if l["action"] == "sell" else l["ask"]}
+                                        for l in p["legs"]], p["lots"])
+                p = {**p, "legs": [{**l, "leverage": levs[l["symbol"]]} if l["symbol"] in levs else l
+                                   for l in p["legs"]]}
+            except lo.LiveSkip as e:
+                why = str(e)
         if why:
             text = f"Daily Premium {u} {day}: no trade - {why}"
             # a Trade now that was skipped does not take the entry's place: its scheduled time still trades

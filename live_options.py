@@ -15,12 +15,13 @@ paper; in live mode every leg is also a real order on Delta Exchange (options_tr
     an open live position (any source: options_trading keeps one position per option and mode, so two
     trades on one option would net) and no leg may exceed the strategy's own Max contracts (max_lots);
     otherwise nothing is sent and the trade is "skipped".
-  * Leverage (set_leverage; LEVERAGE_SOURCES, Twin spreads): Delta margins a sold option on its own, without the
-    bought leg that covers it, and at Delta's default leverage its liquidation price is so near that the
-    liquidation guard (liq_guard._watch_option) closes the trade right after the fill. So before any order the
-    sold option's order leverage is set to one whose liquidation price clears the guard, and the margin of the
-    whole spread at that leverage must fit the balance available now; otherwise nothing is sent and the trade is
-    "skipped". Leverage only changes the margin locked, never the contracts or the most the spread can lose.
+  * Leverage (set_leverage; every strategy above, and Daily premium before its own orders): Delta margins a sold
+    option on its own, without the bought leg that covers it, and at Delta's default leverage its liquidation
+    price is so near that the liquidation guard (liq_guard._watch_option) closes the trade right after the fill.
+    So before any order each sold option's order leverage is set to one whose liquidation price clears the
+    guard, and the margin of the whole trade at that leverage (a condor: both sold sides) must fit the balance
+    available now; otherwise nothing is sent and the trade is "skipped". Leverage only changes the margin
+    locked, never the contracts or the most the trade can lose.
   * Closing (close_legs): sold legs first; a bought leg is not sold while a sold leg it covers could not be
     bought back. Each leg is closed with up to three immediate-or-cancel orders (10%, 20%, 35% past the
     touch). A leg whose position was already closed (by hand on the Options page, the kill switch, the
@@ -42,7 +43,6 @@ SOURCES = {"overnight": "dp_overnight", "trend2130": "dp_trend2130", "iron_condo
            "gold_condor": "gold_condor", "twin_spreads": "twin_spreads"}
 OPEN_SLIP, UNDO_SLIPS, CLOSE_SLIPS = 10, (20, 35), (10, 20, 35)
 MODES = ("paper", "live")
-LEVERAGE_SOURCES = ("twin_spreads",)   # strategies whose sold option gets its own leverage before the orders
 LIQ_CUSHION = 1.1        # the liquidation distance aimed for, x what the guard asks (Delta's formula is estimated)
 MARGIN_SPARE = 1.05      # the balance must cover the spread's margin x this (fees, a price moving before the fill)
 
@@ -180,8 +180,9 @@ def leverage_for(product, spot, width, price, lots, buffer_x):
 
 
 def set_leverage(legs, lots):
-    """Sets each sold leg's order leverage on Delta (leverage_for) after checking that the spread's margin at it fits
-    the available balance. Returns {symbol: leverage}. LiveSkip when it can't be done - no order was sent."""
+    """Sets each sold leg's order leverage on Delta (leverage_for) after checking that the trade's margin at it fits
+    the available balance. legs: price = the bid (sold) / ask (bought) now. Returns {symbol: leverage}. LiveSkip
+    when it can't be done - no order was sent."""
     import liq_guard
     import options_market as om
     try:
@@ -205,7 +206,7 @@ def set_leverage(legs, lots):
             todo.append((l["symbol"], product["id"], lev))
         free = liq_guard.usd_wallet(broker)["available"]
         if margin * MARGIN_SPARE > free:
-            raise LiveSkip(f"the spread needs about {margin * MARGIN_SPARE:.2f} USD of margin (sold option at "
+            raise LiveSkip(f"the trade needs about {margin * MARGIN_SPARE:.2f} USD of margin (sold option at "
                            f"{', '.join(f'{v}x' for _, _, v in todo)}), more than the {free:.2f} USD available.")
         for sym, pid, lev in todo:
             got = (broker.set_leverage(pid, lev) or {}).get("leverage")
@@ -225,9 +226,8 @@ def open_legs(legs, lots, source, note):
     why = conflict(legs, lots, source)
     if why:
         raise LiveSkip(why)
-    if source in LEVERAGE_SOURCES:
-        levs = set_leverage(legs, lots)
-        legs = [{**l, "leverage": levs[l["symbol"]]} if l["symbol"] in levs else l for l in legs]
+    levs = set_leverage(legs, lots)
+    legs = [{**l, "leverage": levs[l["symbol"]]} if l["symbol"] in levs else l for l in legs]
     filled, failure = {}, None
     for i in sorted(range(len(legs)), key=lambda i: legs[i]["action"] != "buy"):
         l = legs[i]
