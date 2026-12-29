@@ -37,7 +37,8 @@ kept only in ts_trades, so it never nets with another strategy's legs. Its settl
 balance, which every option strategy sizes from (capital_pct of it); Daily premium's daily loss limit does
 not count them. Live (live_options.py): every leg is a real order on Delta Exchange (bought leg first; a leg that
 does not fill in full undoes the other: the trade is "failed"), at most its own Max contracts (max_lots)
-per leg, never on an option that already has an open live position; every exit (stops, close by hand, the roll)
+per leg, never on an option that already has an open live position - except one a Ladder spreads trade holds on the
+same side (live_options.py: each trade keeps its own position row); every exit (stops, close by hand, the roll)
 is a real order too, and the P&L and fees are those of the live positions. Delta settles expired options itself
 (options_trading.settle_expired); a leg whose position was closed outside the strategy (Options page, kill switch,
 liquidation guard) is booked at that position's exit price. Each trade keeps the mode it opened in; the roll's new
@@ -722,6 +723,11 @@ def _roll_open(t, s, typ, hit):
         return "none", "The risk per trade is too small for one contract."
     if t.mode == "live" and _short_of_balance(n):
         return "none", _short_of_balance(n)
+    if t.mode == "live":                 # asked before the old spread is closed, so it is kept when the new one can't open
+        why = lv.roll_conflict(t, [{"symbol": ql["symbol"], "action": "buy"}, {"symbol": qs["symbol"], "action": "sell"}],
+                               n["lots"], STRATEGY)
+        if why:
+            return "none", f"The new spread can't be opened: {why}"
     ms, mlg = pk["short"]["mark"], pk["long"]["mark"]
     model = tb.spread_numbers(u, S, width, ms - bt.half_spread(u, ms), mlg + bt.half_spread(u, mlg), s, capital)
     side = "call" if typ == "C" else "put"

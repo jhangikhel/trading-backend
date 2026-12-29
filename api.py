@@ -325,7 +325,7 @@ app.include_router(upcoming_api.router)  # /trading/upcoming-trades (Open trades
 app.include_router(ask_ai_api.router)  # /ask-ai (Ask AI page: the AI's read of BTC / ETH / Gold options, nearest expiry)
 app.include_router(closed_trades_api.router)  # /reports/closed-trades/pdf (Overview -> Closed option trades: PDF)
 app.include_router(twin_spreads_api.router)  # /twin-spreads (paper or live: two same-day spreads at 10:00 UTC)
-app.include_router(ladder_spreads_api.router)  # /ladder-spreads (paper only: same-day spreads from 10:00 to 11:00 UTC)
+app.include_router(ladder_spreads_api.router)  # /ladder-spreads (paper or live: same-day spreads from 10:00 to 11:00 UTC)
 app.include_router(pattern_trades_api.router)  # /pattern-trades (paper only: 4H chart pattern breakouts on futures)
 app.include_router(trading_router)
 
@@ -438,7 +438,7 @@ def _resume_trading_scheduler():
         twin_spreads.start()
     except Exception as e:
         app_logger.log_error("twin_spreads", f"Twin spreads did not start: {e!r}")
-    # Ladder spreads (paper only): the same, its own background thread.
+    # Ladder spreads (paper or live): the same, its own background thread.
     try:
         ladder_spreads.start()
     except Exception as e:

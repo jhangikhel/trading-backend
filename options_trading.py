@@ -6,6 +6,11 @@ Buying/selling the same option nets into it - same direction adds (average
 entry), the other direction reduces/closes it and realizes P&L. Flipping
 long<->short in one order is refused (close first). Every fill is recorded
 in option_fills.
+Exception (SHARED_SOURCES): each Twin spreads / Ladder spreads trade has its
+own row (contracts, fills, fees, P&L), also when several of them hold the
+same option on the same side - Delta holds the total. Such a row is closed
+by its id (position_id). An option is never held long by one trade and
+short by another: that would net on Delta.
 
 Prices are per 1 coin of the underlying (Delta's quote); one contract is
 `contract_value` coins, so cash amounts = price * contracts * contract_value.
@@ -66,7 +71,10 @@ _lock = threading.Lock()  # one order at a time: netting reads then writes the p
 
 # the strategies that trade options live: a strategy's position is its own - no other order may add to it, and
 # a strategy never trades into a position it does not own (live_options.py checks before it sends anything)
-STRATEGY_SOURCES = ("daily_premium", "dp_overnight", "dp_trend2130", "iron_condor", "gold_condor", "twin_spreads")
+STRATEGY_SOURCES = ("daily_premium", "dp_overnight", "dp_trend2130", "iron_condor", "gold_condor", "twin_spreads",
+                    "ladder_spreads")
+# strategies whose live trades may hold the same option, on the same side only: one position row per trade
+SHARED_SOURCES = ("twin_spreads", "ladder_spreads")
 # what may still reduce or close a strategy's live position: by hand (Options page, kill switch), the
 # liquidation guard, option triggers / exit plans, the trade controls' leg levels
 CLOSERS = ("manual", "liq_guard", "option_trigger", "option_exit", "leg_level")
@@ -104,10 +112,46 @@ def _pos_view(r):
     return d
 
 
-def _open_position(conn, mode, symbol, lock=False):
+def _open_position(conn, mode, symbol, lock=False, position_id=None):
+    """The open position an order on `symbol` nets into: row position_id, or the option's only open one (None without
+    one). OptionsError when position_id is not open, or several trades hold the option and none was named."""
     q = select(option_positions).where(option_positions.c.mode == mode, option_positions.c.status == "open",
                                        option_positions.c.product_symbol == symbol)
-    return conn.execute(q.with_for_update() if lock else q).first()
+    if position_id is not None:
+        q = q.where(option_positions.c.id == position_id)
+    rows = conn.execute((q.with_for_update() if lock else q).order_by(option_positions.c.id)).all()
+    if position_id is not None and not rows:
+        raise OptionsError(f"Position #{position_id} ({symbol}) is not open.")
+    if len(rows) > 1:
+        raise OptionsError(f"{len(rows)} trades hold {symbol} (positions {', '.join(f'#{r.id}' for r in rows)}): "
+                           f"close the trade or the position itself, not the option.")
+    return rows[0] if rows else None
+
+
+def share_clash(rows, side, source):
+    """Why a new position of `source` on an option with these open live rows can't be opened on `side` (long /
+    short), or None: only SHARED_SOURCES' trades share an option, and only on the same side."""
+    for r in rows:
+        held = f"#{r.id}, {r.side} {r.contracts}, {r.source or 'manual'}"
+        if source not in SHARED_SOURCES or r.source not in SHARED_SOURCES:
+            return (f"{r.product_symbol} already has an open live position ({held}): two trades on one option would "
+                    f"net into one position.")
+        if r.side != side:
+            return (f"{r.product_symbol} is held {r.side} by another trade ({held}) and this one needs it {side}: the "
+                    f"two would cancel out on Delta.")
+    return None
+
+
+def _check_new_row(mode, symbol, action, source):
+    if mode != "live":
+        raise OptionsError("Only live trades of a strategy get their own position on an option.")
+    with db.begin() as conn:
+        rows = conn.execute(select(option_positions).where(
+            option_positions.c.mode == mode, option_positions.c.status == "open",
+            option_positions.c.product_symbol == symbol)).all()
+    why = share_clash(rows, "long" if action == "buy" else "short", source)
+    if why:
+        raise OptionsError(why)
 
 
 def _plan(pos, action, contracts):
@@ -156,6 +200,9 @@ def _strategy_max_lots(source):
     if source == "twin_spreads":
         import twin_spreads as m
         return m.get_settings()["max_lots"], "Twin spreads"
+    if source == "ladder_spreads":
+        import ladder_spreads as m
+        return m.get_settings()["max_lots"], "Ladder spreads"
     return None
 
 
@@ -215,9 +262,12 @@ def _broker():
 # ---------------------------------------------------------------- orders
 def place_order(symbol, action, contracts, order_type="market", limit_price=None,
                 slippage_pct=DEFAULT_SLIPPAGE_PCT, confirm=False, phrase=None,
-                source="manual", note=None, mode=None, skip_confirmation=False):
+                source="manual", note=None, mode=None, skip_confirmation=False, new_position=False,
+                position_id=None):
     """Buys or sells `contracts` of option `symbol` now. Returns
-    {"position", "fill", "message"}. Raises OptionsError when refused."""
+    {"position", "fill", "message"}. Raises OptionsError when refused.
+    new_position: opens a position row of its own (live SHARED_SOURCES trades); position_id: only reduces or
+    closes that row."""
     if action not in ("buy", "sell"):
         raise OptionsError("action must be 'buy' or 'sell'")
     if order_type not in ("market", "limit"):
@@ -241,9 +291,15 @@ def place_order(symbol, action, contracts, order_type="market", limit_price=None
 
     mode = mode or rm.get_mode()
     with _lock:
-        with db.begin() as conn:
-            pos = _open_position(conn, mode, symbol)
+        if new_position:
+            _check_new_row(mode, symbol, action, source)
+            pos = None
+        else:
+            with db.begin() as conn:
+                pos = _open_position(conn, mode, symbol, position_id=position_id)
         effect, new_side = _plan(pos, action, contracts)
+        if position_id is not None and effect not in ("reduce", "close"):
+            raise OptionsError(f"Position #{position_id} is {pos.side}: this order would add to it, not close it.")
         if mode == "live":
             _check_owner(pos, effect, source)
         _check_new_exposure(pos, effect, contracts, mode, source)
@@ -292,7 +348,8 @@ def place_order(symbol, action, contracts, order_type="market", limit_price=None
                 app_logger.log_warning("options", msg)
                 return {"position": _pos_view(pos) if pos else None, "fill": None, "message": msg}
 
-        result = _record_fill(mode, p, action, filled, fill_price, fee, order_json, source, note, spot=spot)
+        result = _record_fill(mode, p, action, filled, fill_price, fee, order_json, source, note, spot=spot,
+                              position_id=pos.id if pos is not None else None, new_position=new_position)
     text = (f"{mode.upper()} {action.upper()} {filled}x {symbol} @ {fill_price:g}"
             f"{'' if filled == contracts else f' (of {contracts} requested)'} fee {fee:.4f}")
     rm.log_decision(p["underlying"], f"OPTION_{action.upper()}", text,
@@ -301,15 +358,17 @@ def place_order(symbol, action, contracts, order_type="market", limit_price=None
     return {**result, "message": text}
 
 
-def _record_fill(mode, p, action, contracts, price, fee, order_json, source, note, spot=None):
-    """Applies a fill to the position (one transaction) and books P&L. Capital used: an open / add
-    stores the margin estimated from Delta's rates (delta_margin.py; a live one is replaced by
+def _record_fill(mode, p, action, contracts, price, fee, order_json, source, note, spot=None, position_id=None,
+                 new_position=False):
+    """Applies a fill to the option's position (position_id when given; new_position: always a new row; one
+    transaction) and books P&L. Capital used: an open / add stores the margin estimated from Delta's rates (delta_margin.py; a live one is replaced by
     Delta's own figure within a minute), a reduce scales it down, a close keeps it."""
     now = db.now_utc()
     cv = p["contract_value"]
     grew = False
     with db.begin() as conn:
-        pos = _open_position(conn, mode, p["symbol"], lock=True)
+        pos = (None if new_position else
+               _open_position(conn, mode, p["symbol"], lock=True, position_id=position_id))
         realized = 0.0
         if pos is None:
             pos_id = conn.execute(option_positions.insert().values(
@@ -397,7 +456,7 @@ def close_position(position_id, order_type="market", limit_price=None,
         raise OptionsError(f"Position #{position_id} is a {pos.mode}-mode position; switch to {pos.mode} mode to close it.")
     n = int(contracts or pos.contracts)
     return place_order(pos.product_symbol, "sell" if pos.side == "long" else "buy", n, order_type, limit_price,
-                       slippage_pct, confirm=confirm, mode=pos.mode)
+                       slippage_pct, confirm=confirm, mode=pos.mode, position_id=pos.id)
 
 
 # ---------------------------------------------------------------- views
@@ -835,7 +894,7 @@ def _sell(pos, contracts, why, e):
     number actually closed (live orders are IOC and can fill partly/not at all)."""
     res = place_order(pos.product_symbol, "sell" if pos.side == "long" else "buy", contracts, "market", slippage_pct=20, confirm=True,
                       source="option_exit", note=f"exit plan #{e.id}: {why}", mode=pos.mode,
-                      skip_confirmation=True)
+                      skip_confirmation=True, position_id=pos.id)
     return (res.get("fill") or {}).get("contracts", 0), res["message"]
 
 

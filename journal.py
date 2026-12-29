@@ -637,7 +637,7 @@ SECTION_TEXT = {
     "ts": "Twin spreads: an automated paper or live strategy that sells two same-day credit spreads on BTC / ETH at 15:30 IST "
           "(a Trend spread on the side the price moves away from and a Counter spread on the other side), held to "
           "the 17:30 IST expiry, skipped when options are cheap against the price's recent moves (IV/RV under 0.65).",
-    "ls": "Ladder spreads: an automated paper strategy that sells same-day credit spreads in steps: at 15:30 IST a Trend and "
+    "ls": "Ladder spreads: an automated paper or live strategy that sells same-day credit spreads in steps: at 15:30 IST a Trend and "
           "a Counter spread on BTC / ETH (as Twin spreads, half the size, with a stop), and every 15 minutes from 15:30 to "
           "16:30 IST a small call and put spread on BTC held to the 17:30 IST expiry; skipped when options are cheap "
           "against the price's recent moves (IV/RV under 0.65).",

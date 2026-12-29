@@ -905,8 +905,8 @@ ts_trades = Table(
 )
 
 
-# Ladder spreads section (ladder_spreads.py), paper only: Twin spreads' two 15:30 spreads at half its size plus a small
-# BTC call and put spread at 15:30, 15:45, 16:00, 16:15 and 16:30 IST, held to the 12:00 UTC expiry. Own tables, so
+# Ladder spreads section (ladder_spreads.py), paper or live (mode): Twin spreads' two 15:30 spreads at half its
+# size plus a small BTC call and put spread at 15:30, 15:45, 16:00, 16:15 and 16:30 IST, held to the 12:00 UTC expiry. Own tables, so
 # the trades never net with other strategies' legs.
 ls_settings = Table(
     "ls_settings", metadata,
@@ -923,7 +923,7 @@ ls_trades = Table(
     Column("rule", String(8), nullable=False),                # trend / counter / late
     Column("side", String(4), nullable=True),                 # call / put (the side sold)
     Column("slot", String(5), nullable=True),                 # a late spread's entry time in India, "15:45"; null: the 15:30 spreads
-    Column("mode", String(10), nullable=False),               # always paper
+    Column("mode", String(10), nullable=False),               # paper / live
     Column("status", String(12), nullable=False),             # open / expired / closed / skipped
     Column("entry_hour", Integer, nullable=True),             # UTC entry hour (10 / 11)
     Column("expiry", UtcDateTime, nullable=True),

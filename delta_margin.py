@@ -2,7 +2,8 @@
 checks or blocks a trade).
 
 Live trades: Delta's own figure, the `margin` of each open position (GET /v2/positions/margined).
-Strategy trades placed in live mode (DP Overnight, DP Trend 21:30, Iron condor, Gold condor, Twin spreads) too.
+Strategy trades placed in live mode (DP Overnight, DP Trend 21:30, Iron condor, Gold condor, Twin / Ladder
+spreads) too.
 The liquidation guard's live pass reads the positions every 15 s; refresh_live() stores their margin
 at most once a minute on the futures position, the option position and the Daily premium / condor /
 Ask AI trade that holds them. The last read stays on the trade after it closes.
@@ -270,7 +271,7 @@ def refresh_live(on_delta, live_futures=(), force=False):
             if m is not None:
                 conn.execute(option_positions.update().where(option_positions.c.id == r.id)
                              .values(margin_usd=round(m, 4), margin_src="delta", margin_at=now))
-        for table in (dp_trades, ic_trades, gc_trades, ai_trades, ts_trades):
+        for table in (dp_trades, ic_trades, gc_trades, ai_trades, ts_trades, ls_trades):
             for t in conn.execute(select(table.c.id, table.c.lots, table.c.legs)
                                   .where(table.c.mode == "live", table.c.status.in_(LIVE_STATUSES))).all():
                 parts = [_share(on_delta, leg.get("symbol"), t.lots) for leg in (t.legs or [])]
@@ -297,7 +298,7 @@ def any_live_open():
         if conn.execute(select(option_positions.c.id).where(option_positions.c.status == "open",
                                                             option_positions.c.mode == "live").limit(1)).first():
             return True
-        for table in (dp_trades, ic_trades, gc_trades, ai_trades, ts_trades):
+        for table in (dp_trades, ic_trades, gc_trades, ai_trades, ts_trades, ls_trades):
             if conn.execute(select(table.c.id).where(table.c.mode == "live",
                                                      table.c.status.in_(LIVE_STATUSES)).limit(1)).first():
                 return True

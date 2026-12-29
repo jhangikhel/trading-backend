@@ -666,7 +666,7 @@ def _live_short_options():
 def _trade_of(position_id):
     """(kind, trade) of the open live options trade holding this option
     position (Daily Premium and its overnight / 21:30 trend trades, Iron
-    condor, Gold condor, Twin spreads), or (None, None)."""
+    condor, Gold condor, Twin / Ladder spreads), or (None, None)."""
     import trade_controls as tc
     for kind in tc.KINDS:
         T = tc._table(kind)
@@ -700,7 +700,8 @@ def _close_option(row, owner, why, kind):
         else:
             import options_trading as ot
             r = ot.place_order(symbol, "buy", int(row.contracts), slippage_pct=20, source=SOURCE,
-                               note=f"Liquidation guard: {why}"[:200], mode="live", skip_confirmation=True) or {}
+                               note=f"Liquidation guard: {why}"[:200], mode="live", skip_confirmation=True,
+                               position_id=row.id) or {}
             done = f"short bought back: {r.get('message')}"
             ok = bool((r.get("fill") or {}).get("contracts"))   # IOC: nothing filled is not an error
         if not ok:

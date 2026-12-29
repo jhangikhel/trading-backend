@@ -25,7 +25,7 @@ what is already known about it:
           window), two spreads per coin (trend + counter) on the option that expires the same day at 12:00 UTC.
           A coin lists both spreads already taken in the window under "trades" (rule, status, id, note) and the
           first of them under "trade". Its own switch and spread switches only: no pause or weekday skip applies.
-  * ls    Ladder spreads (ladder_spreads, paper only, its own section): BTC and ETH at 10:00 UTC as Twin spreads, and a
+  * ls    Ladder spreads (ladder_spreads, paper or live, its own section): BTC and ETH at 10:00 UTC as Twin spreads, and a
           BTC call and put spread at 10:00, 10:15, 10:30, 10:45 and 11:00 UTC (15:30-16:30 IST, 12-minute windows); same
           "trades" list as Twin spreads.
 Per entry: entry (start of its window), window_end, expiry, coins, and per coin a known outcome: a trade already
@@ -227,7 +227,7 @@ def ts_entries(n, now=None):
 
 def ls_entries(n, now=None):
     """The next n entries of Ladder spreads (up to five a day, 10:00 to 11:00 UTC: the 15:30 IST spreads per coin and
-    the BTC late pairs; paper only). An entry has only the coins it trades."""
+    the BTC late pairs). An entry has only the coins it trades."""
     s = ls.get_settings()
     now = now or datetime.now(timezone.utc)
     times, first = [], ls.next_entry(now, s=s)
@@ -266,10 +266,10 @@ def ls_entries(n, now=None):
     rules = [r for r in lsbt.RULES if s.get(r)]
     names = " + ".join(lsbt.RULE_NAMES[r] for r in rules) or "no spread switched on"
     return {"key": "ls", "name": "Ladder spreads", "section": "Ladder spreads", "traded": True,
-            "enabled": bool(s.get("enabled")) and bool(times), "mode": "paper", "paper_only": True,
+            "enabled": bool(s.get("enabled")) and bool(times), "mode": s["mode"],
             "structure": "ladder_spreads", "structure_name": "Same-day credit spreads in steps",
             "coins": lsbt.coins_of(s), "window_min": ls.WINDOW_MIN, "entries": out, "pause": None,
-            "note": (f"{_mode_note({'mode': 'paper'})}{names}: the trend and counter spreads at 15:30 IST, the late spreads (a "
+            "note": (f"{_mode_note(s)}{names}: the trend and counter spreads at 15:30 IST, the late spreads (a "
                      f"call and a put on {lsbt.LATE_COIN}) every 15 minutes from 15:30 to 16:30 IST, all on the option "
                      f"expiring the same day at 12:00 UTC; skipped when IV/RV is under the minimum.")}
 

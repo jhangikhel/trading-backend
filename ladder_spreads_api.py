@@ -1,13 +1,13 @@
 """
-Ladder spreads endpoints (ladder_spreads.py / ladder_spreads_bt.py) - paper only, with its own section
+Ladder spreads endpoints (ladder_spreads.py / ladder_spreads_bt.py) - paper or live, with its own section
 
   GET  /ladder-spreads/status                  settings, next entry, open trades, results so far
-  PUT  /ladder-spreads/settings                change settings
+  PUT  /ladder-spreads/settings                change settings (going live needs mode "live" and the phrase)
   POST /ladder-spreads/settings/reset          back to the tested defaults
   GET  /ladder-spreads/preview?underlying=BTC  the coin's next entry at live prices (nothing is placed)
   GET  /ladder-spreads/trades/page             the trades, server-paged / sorted / filtered (MUI grid)
   GET  /ladder-spreads/trades/breakdown        closed trades: summary, equity, by month / coin / spread
-  POST /ladder-spreads/trades/{id}/close       close an open paper trade now (body: confirm)
+  POST /ladder-spreads/trades/{id}/close       close an open trade now (body: confirm)
   POST /ladder-spreads/backtest                start a backtest job -> {job_id}
   GET  /ladder-spreads/backtest/{job_id}       progress, then the report
 """
@@ -58,7 +58,8 @@ class SettingsIn(BaseModel):
     default_sl_atr: Optional[float] = None  # null or 0 = no default stop-loss
     roll_delta: Optional[float] = None      # null or 0 = no roll of the trend spread
     capital_usd: Optional[float] = None
-    mode: Optional[str] = None              # only "paper" is accepted
+    mode: Optional[str] = None              # paper | live
+    phrase: Optional[str] = None            # "SELL OPTIONS", needed to go live
 
 
 class CloseIn(BaseModel):
@@ -107,10 +108,12 @@ def get_status():
     return ls.info()
 
 
-@router.put("/settings", summary="Change Ladder spreads settings (paper only)")
+@router.put("/settings", summary="Change Ladder spreads settings (mode live needs the phrase SELL OPTIONS)")
 def put_settings(body: SettingsIn):
     try:
         return ls.save_settings(body.model_dump(exclude_unset=True))
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -262,7 +265,7 @@ def trades_breakdown(coins: Optional[str] = Query(None), statuses: Optional[str]
     return out
 
 
-@router.post("/trades/{trade_id}/close", summary="Close an open Ladder spreads paper trade now")
+@router.post("/trades/{trade_id}/close", summary="Close an open Ladder spreads trade now")
 def close(trade_id: int, body: CloseIn):
     if not body.confirm:
         raise HTTPException(400, "Confirm the close first (confirm=true).")

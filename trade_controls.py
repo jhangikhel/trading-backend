@@ -1,6 +1,6 @@
 """
 Trade controls for Daily Premium (dp_trades), Iron Condor (ic_trades), Gold condor (gc_trades), Twin spreads
-(ts_trades) and Ladder spreads (ls_trades, paper only) trades
+(ts_trades) and Ladder spreads (ls_trades) trades
 ===============================================================================================================
   - Close part of a trade: the sold legs, the bought legs, or all of it. After a one-side close the trade
     stays open with the other legs; its P&L counts what was closed plus what is still open.
@@ -1203,7 +1203,7 @@ def _default_stop_ts(bar, kind):
 
 
 def _default_rules(t, x, bar, kind="dp"):
-    """A trade with positions (or a Twin / Ladder spreads paper trade): its default stop-loss in its controls' rules
+    """A trade with positions (or a Twin / Ladder spreads trade): its default stop-loss in its controls' rules
     (checked by _check_rules)."""
     sold = _sold_leg(kind, t) if x > 0 and not _expired(t) else None
     with _rules_lock:
