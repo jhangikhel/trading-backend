@@ -7,7 +7,7 @@ Per coin (BTC, ETH, XAUT) and the timeframe picked for it:
     the 25-delta skew, realized volatility (1-hour candles of the last 7 days) and IV / RV, and the quotes and
     greeks of the strikes near the price; plus what the app's own strategies would trade now (their preview
     plans: Daily premium, the Iron condor section, the Gold condor section, Twin spreads,
-    Ladder spreads).
+    Ladder spreads, Price Action patterns).
   * prompt() / SCHEMA: what the AI is sent and the JSON it must answer with: a bias, stop-loss and targets T1-T3
     on the coin price for that timeframe, the best of the three strategies (scored), and the legs of a trade on
     that expiry.
@@ -26,6 +26,7 @@ import gold_condor_paper as gcp
 import iron_condor_paper as icp
 import option_chain_levels as ocl
 import options_market as om
+import pattern_trades as pp
 import trade_controls as tc
 import ladder_spreads as ls
 import twin_spreads as ts
@@ -127,6 +128,11 @@ def strategy_plans(u):
                 out.append({"strategy": f"{sec.title} section", "error": str(e)})
     if u in tsbt.COINS:
         out += _ts_views(u, ts, "Twin spreads") + _ts_views(u, ls, "Ladder spreads")
+    name = f"{pp.NAME} (4-hour futures breakouts, {pp.MODE})"
+    try:
+        out.append({"strategy": name, **pp.plan(u)})
+    except Exception as e:
+        out.append({"strategy": name, "error": str(e)})
     return out
 
 
@@ -232,8 +238,7 @@ SCHEMA = {
 SYSTEM = (
     "You are an options trader on Delta Exchange (crypto and gold options with daily expiries, European, cash "
     "settled in USD). For one coin you get its price candles on a chosen timeframe, the option chain of its "
-    "nearest expiry with IV, greeks and open interest, and what this app's premium-selling strategies would trade "
-    "now. You answer with JSON only.\n"
+    "nearest expiry with IV, greeks and open interest, and what this app's strategies would trade now. You answer with JSON only.\n"
     "The strategies:\n"
     "- dp (Daily premium): a credit spread on the trend side - a put spread (sell a put, buy a lower put) when the "
     "trend is up, a call spread (sell a call, buy a higher call) when it is down. It wins when the price stays on "
@@ -243,6 +248,9 @@ SYSTEM = (
     "- fly (Iron butterfly): sell the at-the-money call and put at the same strike and buy a wing on each side. "
     "The most credit, the most when the price ends near the sold strike, but it loses sooner on a move.\n"
     "- none: no trade on this expiry, when nothing has an edge.\n"
+    "The app also runs Price Action patterns: futures, bought or sold at a 4-hour close that breaks a double top / "
+    "bottom or a box with the trend. Its open trade or signal is evidence for the bias and the levels; it has no "
+    "option legs and is never the pick.\n"
     "The fields:\n"
     "- bias: up / down / range, for the time to the expiry.\n"
     "- levels: on the coin price, from the candles of the chosen timeframe (swing highs and lows, support and "

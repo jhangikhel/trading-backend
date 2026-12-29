@@ -281,7 +281,8 @@ def _book(t, st, exit_t, note=None):
     if not n:
         return None
     rm.log_decision(t.symbol, "PATTERN_TRADES_DONE",
-                    f"{NAME} #{t.id} {t.symbol} {status}: P&L {t.risk_usd * r:.2f} USD ({r:+.2f}R)",
+                    f"{NAME} #{t.id} {t.symbol} {status}: P&L {t.risk_usd * r:.2f} USD ({r:+.2f}R)"
+                    + (f", {note[0].lower()}{note[1:]}" if note else ""),
                     {"trade_id": t.id, "pnl": t.risk_usd * r}, strategy=STRATEGY)
     return t.risk_usd * r
 
@@ -398,8 +399,55 @@ def _view(t):
             "pattern_name": pt.PATTERNS.get(t.pattern, t.pattern), "entry_price": t.entry_price, "sl": t.sl,
             "current_sl": st.get("current_sl"), "t1": t.t1, "t2": t.t2, "t3": t.t3,
             "targets_hit": st.get("targets_hit", 0), "left_pct": round(100 * st.get("remaining", 1)), "lots": t.lots,
+            "units": t.units,
+            "exits": [{k: e[k] for k in ("reason", "price", "fraction")} for e in st.get("exits") or []],
             "risk_usd": t.risk_usd, "price": price, "pnl_usd": pnl, "opened_at": db.iso(t.opened_at),
             "closes_by": _iso(t.signal_t + pt.HOLD_HOURS * pt.H1)}
+
+
+def plan(coin):
+    """What the strategy would do on `coin` (BTC, ETH, XAUT...) now, for Ask AI: its open trade, and the signal of the
+    last closed 4H candle with the levels at the live price. Nothing is ordered or stored."""
+    symbol = next((x for x in pt.SYMBOLS if pt.coin(x) == coin), None)
+    if symbol is None:
+        raise ValueError(f"{NAME} does not trade {coin}.")
+    now, s = time.time(), get_settings()
+    out = {"symbol": symbol, "mode": MODE, "would_trade": False, "problems": [], "next_check": _iso(next_check(now))}
+    held = [_view(t) for t in _open_rows() if t.symbol == symbol]
+    if held:
+        keys = ("side", "pattern_name", "entry_price", "current_sl", "t1", "t2", "t3", "targets_hit", "left_pct",
+                "pnl_usd", "opened_at")
+        out["open_trade"] = {k: held[0][k] for k in keys}
+        out["problems"].append("A trade on this coin is already open.")
+    if not s["enabled"]:
+        out["problems"].append("The strategy is switched off.")
+    elif symbol not in s["symbols"]:
+        out["problems"].append("This coin is switched off in the strategy's settings.")
+    T = last_close(now)
+    d4 = pt.candles(symbol, "4h", T - pt.WARM_BARS * pt.H4, T)
+    if not len(d4) or int(d4["t"].iloc[-1]) != T - pt.H4:
+        out["problems"].append("The last 4H candle is not out yet.")
+        return out
+    sig = next((x for x in pt.signals(d4, len(d4) - 1) if x["T"] == T and s[x["pattern"]]), None)
+    if sig is None:
+        out["problems"].append("No pattern break with the trend on the last closed 4H candle.")
+        return out
+    bid, ask = _quote(symbol)
+    st, why = pt.setup_at(sig, ask if sig["side"] == "BUY" else bid)
+    out.update(side=sig["side"], pattern=pt.PATTERNS[sig["pattern"]], signal_time=_iso(T), stop_loss=sig["sl"])
+    if st is None:
+        out["problems"].append(why)
+    else:
+        out.update(entry_price=st["entry_price"], stop_loss=st["sl"], t1=st["t1"], t2=st["t2"], t3=st["t3"])
+    if T // pt.H1 % 24 in pt.SKIP_CLOSE_HOURS:
+        out["problems"].append("No entries at this 4H close.")
+    elif now >= T + WINDOW_S:
+        out["problems"].append(f"The entry window ({WINDOW_S // 60} minutes after the 4H close) is over.")
+    if s["use_skew"] and symbol in pt.SKEW_COINS and not pt.skew_ok({**sig, "symbol": symbol},
+                                                                   pt.skew_at(symbol, T, sig["price"])):
+        out["problems"].append("The option chain leans the other way.")
+    out["would_trade"] = not out["problems"]
+    return out
 
 
 def info():

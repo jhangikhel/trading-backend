@@ -2,7 +2,7 @@
 Trading journal
 ===============
 Every signed-in user keeps a private journal for each section (Daily premium, Iron condor, Gold condor,
-Zones) and one for all of them together, one entry per IST calendar day:
+Twin spreads, Ladder spreads, Price Action patterns, Zones) and one for all of them together, one entry per IST calendar day:
 
   - written by the user: followed the plan (yes / partly / no), discipline 1-5, emotions, mistake tags,
     what went well / wrong, lessons, notes; and a note plus mistake tags on any trade of the day (a trade's
@@ -26,14 +26,15 @@ from sqlalchemy import and_, delete, insert, or_, select, update
 
 import contracts
 import db
+import pattern_trades_bt as pt
 import trade_controls as tc
 from db import (decisions, dp_trades, gc_trades, ic_trades, journal_entries, journal_reviews, journal_trade_notes,
-                ls_trades, positions, trade_controls, trades, ts_trades)
+                ls_trades, positions, pp_trades, trade_controls, trades, ts_trades)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 SECTIONS = {"dp": "Daily premium", "ic": "Iron condor", "gc": "Gold condor", "ts": "Twin spreads", "ls": "Ladder spreads",
-            "zones": "Zones", "all": "All strategies"}
-NOTE_SECTIONS = ("dp", "ic", "gc", "ts", "ls", "zones", "futures")         # a trade's own section (futures = not Zones)
+            "pp": "Price Action patterns", "zones": "Zones", "all": "All strategies"}
+NOTE_SECTIONS = ("dp", "ic", "gc", "ts", "ls", "pp", "zones", "futures")         # a trade's own section (futures = not Zones)
 PERIODS = (7, 30, 90, 365)
 PLAN = ("yes", "partly", "no")
 TEXT_FIELDS = ("went_well", "went_wrong", "lessons", "notes")
@@ -73,10 +74,10 @@ STRUCTURES = {"ic": "Iron condor", "fly": "Iron butterfly"}
 FUT_NAMES = {"zones": "Zones", "price_action": "Price Action", "smc": "SMC", "price_trigger": "Price trigger",
              "breakout": "Breakout", "buildup": "Build-up break", "ask_ai": "Ask AI"}
 EVENT_STRATEGY = {"dp": "daily_premium", "ic": "iron_condor", "gc": "gold_condor", "ts": "twin_spreads",
-                  "ls": "ladder_spreads", "zones": "zones"}
+                  "ls": "ladder_spreads", "pp": "pattern_trades", "zones": "zones"}
 QUIET_ACTIONS = ("HOLD", "NO_SIGNAL", "SKIP")                  # the futures scheduler's every-bar rows
 MANUAL_ACTIONS = ("TRADE_CONTROL", "TRIGGER_CREATED", "TRIGGER_CANCELLED", "OPTION_CONDOR_OPENED", "CONDOR_CLOSED")
-KEY_RE = re.compile(r"^(?:(?:dp|ic|gc|ts|ls):\d{1,18}|fut:[A-Za-z0-9_.-]{1,24}:[0-9T:+.-]{10,40})$")
+KEY_RE = re.compile(r"^(?:(?:dp|ic|gc|ts|ls|pp):\d{1,18}|fut:[A-Za-z0-9_.-]{1,24}:[0-9T:+.-]{10,40})$")
 
 
 class JournalError(ValueError):
@@ -183,6 +184,39 @@ def _option_trades(kind, start, end):
     return out
 
 
+def _pattern_trades(start, end):
+    """Price Action patterns' trades (futures on paper, in their own table) opened, closed or open in the window."""
+    T = pp_trades
+    cond = or_(and_(T.c.opened_at >= start, T.c.opened_at < end), and_(T.c.closed_at >= start, T.c.closed_at < end),
+               and_(T.c.status == "open", T.c.opened_at < end))
+    with db.begin() as conn:
+        rows = conn.execute(select(T).where(cond).order_by(T.c.opened_at, T.c.id)).all()
+    out = []
+    for r in rows:
+        live, st = r.status == "open", (r.details or {}).get("state") or {}
+        parts, sg = st.get("exits") or [], 1 if r.side == "BUY" else -1
+        by_hand = any(x["reason"] == "MANUAL" for x in parts)       # status "closed" is also the 7-day limit's
+        out.append({
+            "key": f"pp:{r.id}", "kind": "pp", "id": r.id, "section": "pp", "strategy": SECTIONS["pp"],
+            "symbol": r.symbol,
+            "structure": f"{'Long' if sg > 0 else 'Short'} · {pt.PATTERNS.get(r.pattern, r.pattern)}",
+            "side": r.side.lower(), "mode": r.mode, "status": r.status,
+            "how": _how(r.status, None, live, "closed" if by_hand else None),
+            "opened_at": db.iso(r.opened_at), "closed_at": None if live else db.iso(r.closed_at),
+            "size": _num(r.units, 6), "entry_price": _num(r.entry_price, 6),
+            "stop_loss": _num(st.get("current_sl") if live else r.sl, 6),
+            # each part's P&L is before fees; "pnl" below is after them
+            "exits": [{"reason": x["reason"], "price": _num(x["price"], 6), "size": _num(r.units * x["fraction"], 6),
+                       "pnl": _num(sg * (x["price"] - r.entry_price) * r.units * x["fraction"]), "at": x["time"]}
+                      for x in parts],
+            "max_profit": None, "max_loss": _num(r.risk_usd),
+            "pnl": None if live else _num(r.pnl_usd), "fees": _num(r.fees_usd), "note": r.note,
+            "levels": None, "level_hit": None, "ai_levels": False,
+            "day": _ist_day(r.opened_at if live or not r.closed_at else r.closed_at),
+        })
+    return out
+
+
 def _fut_key(symbol, opened_at):
     return f"fut:{symbol}:{db.iso(opened_at)}"
 
@@ -243,7 +277,10 @@ def section_trades(section, start, end):
         return _option_trades(section, start, end)
     if section == "zones":
         return _futures_trades(start, end, "zones")
-    out = [t for k in OPTION_TABLES for t in _option_trades(k, start, end)] + _futures_trades(start, end)
+    if section == "pp":
+        return _pattern_trades(start, end)
+    out = [t for k in OPTION_TABLES for t in _option_trades(k, start, end)]
+    out += _pattern_trades(start, end) + _futures_trades(start, end)
     return sorted(out, key=lambda t: t["opened_at"] or "")
 
 
@@ -604,11 +641,15 @@ SECTION_TEXT = {
           "a Counter spread on BTC / ETH (as Twin spreads, half the size, with a stop), and every 15 minutes from 15:30 to "
           "16:30 IST a small call and put spread on BTC held to the 17:30 IST expiry; skipped when options are cheap "
           "against the price's recent moves (IV/RV under 0.65).",
+    "pp": "Price Action patterns: an automated paper strategy that buys or sells crypto, metal and US stock futures at "
+          "a 4-hour close that breaks a double top / bottom or a box with the trend (50 / 200 EMA); a stop, three targets "
+          "(part of the trade closed at each, the stop moved up after it) and a 7-day limit close it.",
     "zones": "Zones: discretionary futures trades the trader takes by hand from supply / demand zones on the chart "
              "(market now or at the zone edge), with an ATR stop and three targets; the exits are then automatic.",
     "all": "All strategies together: Daily premium (same-day option premium selling on BTC / ETH), Iron condor and "
            "Gold condor (evening iron condors / butterflies, paper), Twin spreads (two same-day credit spreads at 15:30 IST, "
-           "paper), Ladder spreads (same-day credit spreads in steps from 15:30 to 16:30 IST, paper), Zones (discretionary futures trades from chart "
+           "paper), Ladder spreads (same-day credit spreads in steps from 15:30 to 16:30 IST, paper), Price Action patterns "
+           "(4-hour futures breakouts with the trend, paper), Zones (discretionary futures trades from chart "
            "zones) and the futures bots (Price Action, SMC, price triggers).",
 }
 

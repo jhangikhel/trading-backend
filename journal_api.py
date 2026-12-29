@@ -10,7 +10,7 @@ Trading journal endpoints (journal.py) - every signed-in user, viewers too, and 
   GET    /journal/{section}/summary?days=30         mistakes, emotions, plan, discipline and exits vs P&L, per day
   POST   /journal/{section}/review                  AI review of the last 7 / 30 / 90 / 365 days (kept, last 30)
   DELETE /journal/reviews/{id}                      delete one of the user's reviews
-section = dp / ic / gc / zones / all; day = an IST date YYYY-MM-DD.
+section = dp / ic / gc / ts / ls / pp / zones / all; day = an IST date YYYY-MM-DD.
 """
 from typing import List, Literal, Optional
 
@@ -22,7 +22,7 @@ import journal as jr
 import trade_controls as tc
 
 router = APIRouter(prefix="/journal", tags=["journal"])
-Section = Literal["dp", "ic", "gc", "ts", "ls", "zones", "all"]
+Section = Literal["dp", "ic", "gc", "ts", "ls", "pp", "zones", "all"]
 Provider = Optional[Literal["anthropic", "openai", "custom"]]
 
 
@@ -60,7 +60,7 @@ class EntryIn(BaseModel):
 
 class TradeNoteIn(BaseModel):
     key: str = Field(..., max_length=80)
-    section: Literal["dp", "ic", "gc", "ts", "ls", "zones", "futures"]
+    section: Literal["dp", "ic", "gc", "ts", "ls", "pp", "zones", "futures"]
     day: str = Field(..., max_length=10)
     note: Optional[str] = Field(None, max_length=jr.MAX_NOTE)
     mistakes: List[str] = Field(default_factory=list, max_length=20)
