@@ -11,7 +11,10 @@ One trade per coin (BTC, ETH) each evening, next to the same-day strategy
     strike the first one at least 1 x the move away, long strike the first one
     at least another 1.5 x the move further out (from 23 Dec 2026; before that
     0.65 x / 1 x, and 1 x / 1 x until 22 Dec 2026).
-  * Take profit: closed when the profit if closed now reaches 50% of the credit.
+  * Take profit: closed when the profit if closed now reaches 70% of the credit
+    (from 29 Dec 2026; 50% before. On $200, 2024 / 2025 / the last 12 months: return
+    35% / 27% / 42% against 21% / 17% / 26%, largest drop 12.6% / 12.2% / 11.8%
+    against 14.3% / 10.6% / 12.1%, about a fifth more stops).
   * Stop: when the open loss reaches 2 x the credit, the sold option is bought
     back and half of the bought option is sold; the other half is held to expiry
     (status "stop_hedge" until then, "stop_loss" once settled). Both are checked
@@ -63,7 +66,7 @@ EXPIRY_HOUR = 12
 WINDOW_MIN = 30
 RETRY_MIN = 20           # keep trying this long when a quote is missing
 SETTLE_DELAY_MIN = 6     # let the last 5-minute candle finish
-K, W, STOP_X, TP_X = 1.0, 1.5, 2.0, 0.5   # short strike, width (x expected move); stop, take profit (x credit)
+K, W, STOP_X, TP_X = 1.0, 1.5, 2.0, 0.7   # short strike, width (x expected move); stop, take profit (x credit)
 KEEP = 0.5               # share of the bought option held to expiry after the stop
 SETTINGS_ID = 3          # dp_settings row (1 = same-day strategy, 2 = overnight ETH trade)
 DEFAULTS = {"enabled": True, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 1000,

@@ -66,6 +66,7 @@ def _load():
     with db.begin() as conn:
         row = conn.execute(select(ls_settings.c.settings).where(ls_settings.c.id == SETTINGS_ID)).first()
     d = row.settings if row and isinstance(row.settings, dict) else {}
+    d = tb.upgrade_saved(d, lb.RULES_VERSION, lb.OLD_DEFAULTS)
     return {**{k: d.get(k, v) for k, v in lb.DEFAULTS.items()}, "mode": MODE}, row is not None
 
 
@@ -74,12 +75,13 @@ def get_settings():
 
 
 def _write(s, exists, text):
+    saved = {**s, "rules_version": lb.RULES_VERSION}
     with db.begin() as conn:
         if exists:
             conn.execute(update(ls_settings).where(ls_settings.c.id == SETTINGS_ID).values(
-                settings=s, updated_at=db.now_utc()))
+                settings=saved, updated_at=db.now_utc()))
         else:
-            conn.execute(insert(ls_settings).values(id=SETTINGS_ID, settings=s, updated_at=db.now_utc()))
+            conn.execute(insert(ls_settings).values(id=SETTINGS_ID, settings=saved, updated_at=db.now_utc()))
     rm.log_decision("BTC/ETH", "LADDER_SPREADS_SETTINGS", f"{text}: {s}", s, strategy=STRATEGY)
     return s
 

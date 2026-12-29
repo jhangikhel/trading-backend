@@ -3,8 +3,8 @@ Twin spreads - paper or live (Strategy control)
 ===============================================
 Two same-day credit spreads per coin (BTC, ETH) at 10:00 UTC (15:30 IST), held to the 12:00 UTC (17:30 IST)
 expiry unless a stop closes them first or the trend spread is rolled: the Trend spread (sells the side the price is moving away from, sold delta 0.20, width 0.5 x the
-expected move) and the Counter spread (the other side, sold delta 0.30, width 1.5 x). Both are skipped when
-IV/RV is under 0.65. Max loss per trade a % of the strategy capital, per coin (BTC 3%, ETH 1.4%), at most max_lots contracts. The rules,
+expected move) and the Counter spread (the other side, sold delta 0.35, width 1.5 x). Both are skipped when
+IV/RV is under 0.65. Max loss per trade a % of the strategy capital, per coin (BTC 3.75%, ETH 1.75%), at most max_lots contracts. The rules,
 and the backtest, are in twin_spreads_bt.py.
 
 Strikes are picked from the same prices the backtest reads: the perp's close and each option's mark of the
@@ -90,6 +90,7 @@ def _load():
     with db.begin() as conn:
         row = conn.execute(select(ts_settings.c.settings).where(ts_settings.c.id == SETTINGS_ID)).first()
     d = row.settings if row and isinstance(row.settings, dict) else {}
+    d = tb.upgrade_saved(d)
     s = {k: d.get(k, v) for k, v in tb.DEFAULTS.items()}
     s["mode"] = d.get("mode") if d.get("mode") in lv.MODES else "paper"     # paper / live (Strategy control)
     return s, row is not None
@@ -100,6 +101,7 @@ def get_settings():
 
 
 def _write(s, exists):
+    s = {**s, "rules_version": tb.RULES_VERSION}
     with db.begin() as conn:
         if exists:
             conn.execute(update(ts_settings).where(ts_settings.c.id == SETTINGS_ID).values(
