@@ -15,6 +15,12 @@ paper; in live mode every leg is also a real order on Delta Exchange (options_tr
     an open live position (any source: options_trading keeps one position per option and mode, so two
     trades on one option would net) and no leg may exceed the strategy's own Max contracts (max_lots);
     otherwise nothing is sent and the trade is "skipped".
+  * Leverage (set_leverage; LEVERAGE_SOURCES, Twin spreads): Delta margins a sold option on its own, without the
+    bought leg that covers it, and at Delta's default leverage its liquidation price is so near that the
+    liquidation guard (liq_guard._watch_option) closes the trade right after the fill. So before any order the
+    sold option's order leverage is set to one whose liquidation price clears the guard, and the margin of the
+    whole spread at that leverage must fit the balance available now; otherwise nothing is sent and the trade is
+    "skipped". Leverage only changes the margin locked, never the contracts or the most the spread can lose.
   * Closing (close_legs): sold legs first; a bought leg is not sold while a sold leg it covers could not be
     bought back. Each leg is closed with up to three immediate-or-cancel orders (10%, 20%, 35% past the
     touch). A leg whose position was already closed (by hand on the Options page, the kill switch, the
@@ -36,6 +42,9 @@ SOURCES = {"overnight": "dp_overnight", "trend2130": "dp_trend2130", "iron_condo
            "gold_condor": "gold_condor", "twin_spreads": "twin_spreads"}
 OPEN_SLIP, UNDO_SLIPS, CLOSE_SLIPS = 10, (20, 35), (10, 20, 35)
 MODES = ("paper", "live")
+LEVERAGE_SOURCES = ("twin_spreads",)   # strategies whose sold option gets its own leverage before the orders
+LIQ_CUSHION = 1.1        # the liquidation distance aimed for, x what the guard asks (Delta's formula is estimated)
+MARGIN_SPARE = 1.05      # the balance must cover the spread's margin x this (fees, a price moving before the fill)
 
 
 class LiveSkip(Exception):
@@ -154,6 +163,61 @@ def _order(l, action, n, source, note, slips):
     return got, (cash / got if got else None), fees, err
 
 
+def leverage_for(product, spot, width, price, lots, buffer_x):
+    """The highest whole order leverage at which the sold option's liquidation price clears the guard: at least
+    entry + buffer_x x (width - entry), with LIQ_CUSHION. Isolated margin: Delta liquidates once the loss reaches
+    the initial less the maintenance margin, so 1 / leverage = maintenance margin % + that distance / spot. Never
+    above what the product allows for this many contracts. price: the lowest the order can fill at (the lower the
+    entry, the farther the guard wants it). None: not even 1x is enough."""
+    im = (float(product["initial_margin"]) + float(product.get("initial_margin_scaling_factor") or 0) * lots) / 100
+    mm = (float(product["maintenance_margin"])
+          + float(product.get("maintenance_margin_scaling_factor") or 0) * lots) / 100
+    if not (spot > 0 and im > 0 and mm > 0):
+        raise ValueError("Delta's margin rates or the coin price are missing")
+    need = mm + LIQ_CUSHION * buffer_x * max(width - price, 0) / spot
+    lev = int(1 / max(need, im) + 1e-9)
+    return lev if lev >= 1 else None
+
+
+def set_leverage(legs, lots):
+    """Sets each sold leg's order leverage on Delta (leverage_for) after checking that the spread's margin at it fits
+    the available balance. Returns {symbol: leverage}. LiveSkip when it can't be done - no order was sent."""
+    import liq_guard
+    import options_market as om
+    try:
+        broker, buffer_x, todo, margin = ot._broker(), liq_guard.settings()["buffer_x"], [], 0.0
+        for l in legs:
+            product = broker.get_product(l["symbol"])
+            size = float(product["contract_value"]) * lots
+            if l["action"] == "buy":
+                margin += float(l["price"]) * (1 + OPEN_SLIP / 100) * size
+                continue
+            kind = l["leg"].split("_")[-1]
+            widths = [abs(float(b["strike"]) - float(l["strike"])) for b in legs
+                      if b["action"] == "buy" and b["leg"].split("_")[-1] == kind]
+            if not widths:
+                raise LiveSkip(f"{l['symbol']} has no bought option covering it.")
+            spot = float(om.quote(l["symbol"]).get("spot") or 0)
+            lev = leverage_for(product, spot, min(widths), float(l["price"]) * (1 - OPEN_SLIP / 100), lots, buffer_x)
+            if lev is None:
+                raise LiveSkip(f"{l['symbol']}: no leverage keeps its liquidation price far enough away.")
+            margin += (float(l["price"]) + spot / lev) * size
+            todo.append((l["symbol"], product["id"], lev))
+        free = liq_guard.usd_wallet(broker)["available"]
+        if margin * MARGIN_SPARE > free:
+            raise LiveSkip(f"the spread needs about {margin * MARGIN_SPARE:.2f} USD of margin (sold option at "
+                           f"{', '.join(f'{v}x' for _, _, v in todo)}), more than the {free:.2f} USD available.")
+        for sym, pid, lev in todo:
+            got = (broker.set_leverage(pid, lev) or {}).get("leverage")
+            if got is not None and float(got) != lev:
+                raise LiveSkip(f"Delta set {sym}'s leverage to {got}x instead of {lev}x.")
+    except LiveSkip:
+        raise
+    except Exception as e:
+        raise LiveSkip(f"the sold option's leverage could not be set: {e}") from e
+    return {sym: lev for sym, _, lev in todo}
+
+
 def open_legs(legs, lots, source, note):
     """Opens every leg (bought ones first) with `lots` contracts. Returns the legs as filled: price = the
     average fill price, fee_usd, position_id, contracts. LiveSkip: nothing was sent; LiveError: a leg did not
@@ -161,6 +225,9 @@ def open_legs(legs, lots, source, note):
     why = conflict(legs, lots, source)
     if why:
         raise LiveSkip(why)
+    if source in LEVERAGE_SOURCES:
+        levs = set_leverage(legs, lots)
+        legs = [{**l, "leverage": levs[l["symbol"]]} if l["symbol"] in levs else l for l in legs]
     filled, failure = {}, None
     for i in sorted(range(len(legs)), key=lambda i: legs[i]["action"] != "buy"):
         l = legs[i]
