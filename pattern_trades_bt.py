@@ -27,6 +27,10 @@ slippage and the spread, which candles do not show.
 
 The rules, SKEW_MID (the middle of its values at these signals) and the hours left out were chosen on the same two years
 (29 Dec 2024 - 29 Dec 2026) the backtest page shows: expect less from new data.
+
+Box breaks are off by default since 1 Jan 2027: after costs +0.09R a trade on these coins (+0.03R in 2026) with a 23%
+drawdown, and about 0R on 30 other Delta coins the rules were not chosen on (2024-2026). Double breaks made about +0.04R
+(to 2025) and +0.17R (2026) a trade there.
 """
 import bisect
 import json
@@ -61,7 +65,7 @@ SKEW_COINS = {"BTCUSD": "BTC", "ETHUSD": "ETH"}
 PATTERNS = {"dbl_break": "Double top / bottom break", "box_break": "Box break"}
 SYMBOLS = list(sc.SYMBOLS)
 
-DEFAULTS = {"enabled": True, "symbols": SYMBOLS, "dbl_break": True, "box_break": True, "use_skew": True,
+DEFAULTS = {"enabled": True, "symbols": SYMBOLS, "dbl_break": True, "box_break": False, "use_skew": True,
             "risk_pct": 2.0, "extra_cost_r": 0.075, "capital_usd": 1000.0}
 LIMITS = {"risk_pct": (0.1, 10.0), "extra_cost_r": (0.0, 1.0), "capital_usd": (10.0, 10_000_000.0)}
 LABELS = {"risk_pct": "Risk per trade (%)", "extra_cost_r": "Extra cost per trade (R)",
