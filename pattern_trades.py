@@ -1,14 +1,17 @@
 """
 Price Action patterns - paper only
 ==================================
-Takes the signals of pattern_trades_bt.py (4-hour box and double top / bottom breaks with the trend, filtered by the
+Takes the signals of pattern_trades_bt.py (4-hour double top / bottom (and box) breaks with the trend, filtered by the
 option chain on BTC and ETH) on live prices and follows them on paper. Separate from the Price Action strategy: its own
 settings (pp_settings), trades (pp_trades), thread and page; nothing here reads or changes that strategy.
 
 This strategy never trades real money: there is no order code here, every trade is written with mode "paper", and
 save_settings refuses any other mode.
 
-Entry: once per closed 4H candle and coin, CHECK_DELAY_S after it, at the live ask (buy) or bid (sell). Something missing
+Entry: with the retest setting on (the default), at the close of the 1H candle that confirms a retest of the broken
+level (pattern_trades_bt.find_retest): every 1H close, the breaks of the last RETEST_HOURS are worked out again from the
+candles, so a restart loses nothing; signal_t is then that 1H close, the break's own time is in details. With it off, at
+the close of the 4H candle that breaks out. Once per close and coin, CHECK_DELAY_S after it, at the live ask (buy) or bid (sell). Something missing
 (the candle, a quote) is tried again until WINDOW_S after the close, then given up; a signal that was not taken leaves a
 "skipped" row that says why. One open trade per coin. Size: risk_pct % of capital_usd plus this strategy's own results,
 rounded down to whole contracts.
@@ -38,7 +41,7 @@ STRATEGY = "pattern_trades"
 NAME = "Price Action patterns"
 MODE = "paper"           # the only one
 SETTINGS_ID = 1
-CHECK_DELAY_S = 60       # after the 4H close: its candle and the options' prices are out
+CHECK_DELAY_S = 60       # after the close: its candle and the options' prices are out
 WINDOW_S = 600           # no entry later than this after the close
 CHECK_SECONDS = 15
 MANAGE_EVERY_S = 60      # one look at an open trade per minute
@@ -49,7 +52,8 @@ DONE = ("take_profit", "stop_loss", "closed")
 
 _thread = {"t": None}
 _lock = threading.RLock()        # an open trade is changed by one caller at a time (the loop, a close by hand)
-_decided = {}                    # {symbol: the 4H close already decided}
+_decided = {}                    # {symbol: the candle close already decided}
+_waiting = {}                    # {symbol: its breaks that wait for the retest, at the last check}
 _state = {}                      # {trade id: {"st": exit state, "seen": last look, "saved": last write, "price": last}}
 
 
@@ -134,13 +138,16 @@ def minute_candles(symbol, a, b):
 
 
 # ---------------------------------------------------------------- entry
-def last_close(now):
-    return int(now) // pt.H4 * pt.H4
+def last_close(now, sec=pt.H4):
+    return int(now) // sec * sec
 
 
-def next_check(now=None):
-    """The next 4H close a signal may enter at (one whose window is still open counts)."""
+def next_check(now=None, retest=False):
+    """The next close a signal may enter at (one whose window is still open counts): of a 1H candle with retest."""
     now = time.time() if now is None else now
+    if retest:
+        T = last_close(now, pt.H1)
+        return T if now < T + WINDOW_S else T + pt.H1
     T = last_close(now)
     while T // pt.H1 % 24 in pt.SKIP_CLOSE_HOURS or now >= T + WINDOW_S:
         T += pt.H4
@@ -176,20 +183,58 @@ def _free(symbol, T):
     return all(T >= pt.free_again(r.exit_t) for r in rows if r.exit_t)
 
 
+def _breaks(symbol, T4, s, first_T):
+    """The coin's breaks from the close first_T to the last 4H close T4, oldest first."""
+    d4 = pt.candles(symbol, "4h", T4 - pt.WARM_BARS * pt.H4, T4)
+    if not len(d4) or int(d4["t"].iloc[-1]) != T4 - pt.H4:
+        raise NotReady("The 4H candle is not out yet.")
+    n = (T4 - first_T) // pt.H4 + 1
+    return [{**x, "symbol": symbol} for x in pt.signals(d4, max(len(d4) - n, 0))
+            if first_T <= x["T"] <= T4 and s[x["pattern"]]]
+
+
+def retests(symbol, T, s):
+    """(signals to enter at the 1H close T, breaks still waiting for their retest) of a coin."""
+    breaks = _breaks(symbol, last_close(T), s, last_close(T - pt.RETEST_HOURS * pt.H1 + pt.H4 - 1))
+    if not breaks:
+        return [], []
+    rows = pt.candles(symbol, "1h", breaks[0]["T"] - 2 * pt.H1, T).to_dict("records")
+    if not rows or rows[-1]["t"] != T - pt.H1:
+        raise NotReady("The 1H candle is not out yet.")
+    at, now, waiting = {r["t"] + pt.H1: i for i, r in enumerate(rows)}, [], []
+    for sig in breaks:
+        if sig["T"] not in at:
+            continue
+        state, k = pt.find_retest(sig, rows, at[sig["T"]])
+        if state == "waiting":
+            waiting.append(sig)
+        elif state == "entry" and k == len(rows) - 1:
+            now.append(pt.retest_signal(sig, rows[k]))
+    return now, waiting
+
+
+def adx_at(symbol, T):
+    """The ADX of the coin's 1H candles at the close T, as the backtest works it out."""
+    d1 = pt.candles(symbol, "1h", T - pt.WARM_ADX * pt.H1, T)
+    if not len(d1) or int(d1["t"].iloc[-1]) != T - pt.H1:
+        raise NotReady("The 1H candle is not out yet.")
+    return float(pt.adx(d1)[-1])
+
+
 def _enter(symbol, now, s):
-    """Decide the coin's 4H close whose window is open, once."""
-    T = last_close(now)
-    if (not T + CHECK_DELAY_S <= now < T + WINDOW_S or T // pt.H1 % 24 in pt.SKIP_CLOSE_HOURS
-            or _decided.get(symbol) == T):
-        return
-    if not _free(symbol, T):
-        _decided[symbol] = T
+    """Decide the coin's candle close whose window is open, once."""
+    T = last_close(now, pt.H1 if s["retest"] else pt.H4)
+    if (not T + CHECK_DELAY_S <= now < T + WINDOW_S or _decided.get(symbol) == T
+            or (not s["retest"] and T // pt.H1 % 24 in pt.SKIP_CLOSE_HOURS)):
         return
     last_try = now >= T + WINDOW_S - 2 * CHECK_SECONDS
-    d4 = pt.candles(symbol, "4h", T - pt.WARM_BARS * pt.H4, T)
-    if not len(d4) or int(d4["t"].iloc[-1]) != T - pt.H4:
-        raise NotReady("The 4H candle is not out yet.")
-    sigs = [{**x, "symbol": symbol} for x in pt.signals(d4, len(d4) - 1) if x["T"] == T and s[x["pattern"]]]
+    if s["retest"]:
+        sigs, _waiting[symbol] = retests(symbol, T, s)
+    else:
+        sigs = _breaks(symbol, T, s, T)
+        _waiting.pop(symbol, None)
+    if sigs and not _free(symbol, T):
+        sigs = []
     if not sigs:
         _decided[symbol] = T
         return
@@ -209,14 +254,18 @@ def _enter(symbol, now, s):
 def _take(sigs, s, T):
     """Open the first of the candle's signals the rules accept, or leave one skipped row."""
     symbol, skew = sigs[0]["symbol"], None
-    if s["use_skew"] and symbol in pt.SKEW_COINS:
-        got = pt.skew_at(symbol, T, sigs[0]["price"])
-        skew = got["skew"] if got else None
-        if not pt.skew_ok(sigs[0], got):
-            return _skip(sigs[0], s, "The option chain leans the other way.", skew=skew)
     bid, ask = _quote(symbol)
-    why = None
+    why, power = None, adx_at(symbol, T) if s["use_adx"] else None
+    if power is not None and power <= s["adx_min"]:
+        _skip(sigs[0], s, f"The 1-hour trend is too weak: ADX {power:.1f}, over {s['adx_min']:g} is needed.")
+        return
     for sig in sigs:
+        if s["use_skew"] and symbol in pt.SKEW_COINS:       # read at the break
+            got = pt.skew_at(symbol, sig.get("break_T", T), sig.get("break_price", sig["price"]))
+            skew = got["skew"] if got else None
+            if not pt.skew_ok(sig, got):
+                why = why or "The option chain leans the other way."
+                continue
         price = ask if sig["side"] == "BUY" else bid
         st, no = pt.setup_at(sig, price)
         if st is None:
@@ -234,7 +283,9 @@ def _take(sigs, s, T):
                  "entry_bar": 0, "checked_to": math.ceil(now / 60) * 60}
         tid = _insert(sig, s, "open", entry_price=price, sl=st["sl"], t1=st["t1"], t2=st["t2"], t3=st["t3"],
                       lots=lots, units=lots * cv, risk_usd=lots * cv * dist, capital_usd=bal, skew=skew,
-                      details={"state": state, "bid": bid, "ask": ask, "extra_cost_r": s["extra_cost_r"]})
+                      details={"state": state, "bid": bid, "ask": ask,
+                               "extra_cost_r": pt.setup_cost(sig, price, s["extra_cost_r"]), "level": sig["level"],
+                               "break_t": sig.get("break_T"), "adx": power})
         rm.log_decision(symbol, "PATTERN_TRADES_OPEN",
                         f"{NAME} #{tid} (paper): {sig['side']} {lots} contracts of {symbol} @ {price:g} "
                         f"({pt.PATTERNS[sig['pattern']]}), stop {st['sl']:g}, targets {st['t1']:g} / {st['t2']:g} / "
@@ -405,6 +456,23 @@ def _view(t):
             "closes_by": _iso(t.signal_t + pt.HOLD_HOURS * pt.H1)}
 
 
+def _wait_view(sig):
+    """A break that waits for its retest."""
+    return {"symbol": sig["symbol"], "coin": pt.coin(sig["symbol"]), "side": sig["side"], "pattern": sig["pattern"],
+            "pattern_name": pt.PATTERNS[sig["pattern"]], "level": sig["level"], "sl": sig["sl"],
+            "break_time": _iso(sig["T"]), "until": _iso(sig["T"] + pt.RETEST_HOURS * pt.H1)}
+
+
+def waiting_view(s, now=None):
+    """The breaks waiting for a retest at the last check, of the coins and patterns still switched on."""
+    now = time.time() if now is None else now
+    if not (s["enabled"] and s["retest"]):
+        return []
+    got = [x for k in s["symbols"] for x in _waiting.get(k) or [] if s[x["pattern"]]
+           and now < x["T"] + pt.RETEST_HOURS * pt.H1]
+    return [_wait_view(x) for x in sorted(got, key=lambda x: x["T"])]
+
+
 def plan(coin):
     """What the strategy would do on `coin` (BTC, ETH, XAUT...) now, for Ask AI: its open trade, and the signal of the
     last closed 4H candle with the levels at the live price. Nothing is ordered or stored."""
@@ -412,7 +480,8 @@ def plan(coin):
     if symbol is None:
         raise ValueError(f"{NAME} does not trade {coin}.")
     now, s = time.time(), get_settings()
-    out = {"symbol": symbol, "mode": MODE, "would_trade": False, "problems": [], "next_check": _iso(next_check(now))}
+    out = {"symbol": symbol, "mode": MODE, "would_trade": False, "problems": [],
+           "next_check": _iso(next_check(now, s["retest"]))}
     held = [_view(t) for t in _open_rows() if t.symbol == symbol]
     if held:
         keys = ("side", "pattern_name", "entry_price", "current_sl", "t1", "t2", "t3", "targets_hit", "left_pct",
@@ -423,15 +492,21 @@ def plan(coin):
         out["problems"].append("The strategy is switched off.")
     elif symbol not in s["symbols"]:
         out["problems"].append("This coin is switched off in the strategy's settings.")
-    T = last_close(now)
-    d4 = pt.candles(symbol, "4h", T - pt.WARM_BARS * pt.H4, T)
-    if not len(d4) or int(d4["t"].iloc[-1]) != T - pt.H4:
-        out["problems"].append("The last 4H candle is not out yet.")
+    T = last_close(now, pt.H1 if s["retest"] else pt.H4)
+    try:
+        sigs, waiting = retests(symbol, T, s) if s["retest"] else (_breaks(symbol, T, s, T), [])
+    except NotReady as e:
+        out["problems"].append(str(e))
         return out
-    sig = next((x for x in pt.signals(d4, len(d4) - 1) if x["T"] == T and s[x["pattern"]]), None)
-    if sig is None:
-        out["problems"].append("No pattern break with the trend on the last closed 4H candle.")
+    if waiting:
+        out["waiting_for_retest"] = [_wait_view(x) for x in waiting]
+    if not sigs:
+        out["problems"].append(
+            "No pattern break with the trend on the last closed 4H candle." if not s["retest"] else
+            "A break waits for the price to come back to its level and a confirming 1H candle." if waiting else
+            f"No pattern break with the trend in the last {pt.RETEST_HOURS} hours that is still to be retested.")
         return out
+    sig = sigs[0]
     bid, ask = _quote(symbol)
     st, why = pt.setup_at(sig, ask if sig["side"] == "BUY" else bid)
     out.update(side=sig["side"], pattern=pt.PATTERNS[sig["pattern"]], signal_time=_iso(T), stop_loss=sig["sl"])
@@ -439,12 +514,19 @@ def plan(coin):
         out["problems"].append(why)
     else:
         out.update(entry_price=st["entry_price"], stop_loss=st["sl"], t1=st["t1"], t2=st["t2"], t3=st["t3"])
-    if T // pt.H1 % 24 in pt.SKIP_CLOSE_HOURS:
+    if not s["retest"] and T // pt.H1 % 24 in pt.SKIP_CLOSE_HOURS:
         out["problems"].append("No entries at this 4H close.")
     elif now >= T + WINDOW_S:
-        out["problems"].append(f"The entry window ({WINDOW_S // 60} minutes after the 4H close) is over.")
-    if s["use_skew"] and symbol in pt.SKEW_COINS and not pt.skew_ok({**sig, "symbol": symbol},
-                                                                   pt.skew_at(symbol, T, sig["price"])):
+        out["problems"].append(f"The entry window ({WINDOW_S // 60} minutes after the candle's close) is over.")
+    if s["use_adx"]:
+        try:
+            out["adx"] = round(adx_at(symbol, T), 1)
+            if out["adx"] <= s["adx_min"]:
+                out["problems"].append(f"The 1-hour trend is too weak (ADX {out['adx']}, needs over {s['adx_min']:g}).")
+        except NotReady as e:
+            out["problems"].append(str(e))
+    if s["use_skew"] and symbol in pt.SKEW_COINS and not pt.skew_ok(
+            sig, pt.skew_at(symbol, sig.get("break_T", T), sig.get("break_price", sig["price"]))):
         out["problems"].append("The option chain leans the other way.")
     out["would_trade"] = not out["problems"]
     return out
@@ -461,8 +543,8 @@ def info():
         "symbols": [{"symbol": x, "coin": pt.coin(x)} for x in pt.SYMBOLS],
         "patterns": [{"pattern": k, "name": v} for k, v in pt.PATTERNS.items()],
         "skew_coins": list(pt.SKEW_COINS), "targets_r": pt.TARGETS_R, "hold_hours": pt.HOLD_HOURS,
-        "first_day": pt.MIN_DATE, "next_check": _iso(next_check()), "running": running(), "balance": balance(s),
-        "open_trades": [_view(t) for t in _open_rows()],
+        "first_day": pt.MIN_DATE, "next_check": _iso(next_check(retest=s["retest"])), "running": running(), "balance": balance(s),
+        "open_trades": [_view(t) for t in _open_rows()], "waiting": waiting_view(s), "retest_hours": pt.RETEST_HOURS,
         "stats": {"trades": len(pnls), "wins": wins, "pnl": round(sum(pnls), 2),
                   "win_rate": round(100 * wins / len(pnls), 1) if pnls else None,
                   "return_pct": round(100 * sum(pnls) / s["capital_usd"], 1) if pnls else None},

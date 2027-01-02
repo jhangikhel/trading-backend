@@ -39,7 +39,10 @@ class BacktestRulesIn(BaseModel):
     symbols: Optional[List[str]] = None
     dbl_break: Optional[bool] = None
     box_break: Optional[bool] = None
+    retest: Optional[bool] = None            # enter at a confirming 1H candle after the price is back at the level
     use_skew: Optional[bool] = None          # BTC / ETH: only when the option chain agrees
+    use_adx: Optional[bool] = None           # only when the 1H trend is strong enough
+    adx_min: Optional[float] = None          # its lowest ADX
     risk_pct: Optional[float] = None         # risk per trade, % of the balance
     extra_cost_r: Optional[float] = None     # spread and slippage per trade, as a part of the amount risked
     capital_usd: Optional[float] = None
