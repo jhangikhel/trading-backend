@@ -82,6 +82,7 @@ class PaperTradeIn(BaseModel):
     mode: Optional[str] = None             # paper / live (real Delta orders)
     phrase: Optional[str] = None           # "SELL OPTIONS": needed to switch it on in live mode
     double_after_losses: Optional[bool] = None   # 2x after 3 losses (loss_double)
+    saturday_x: Optional[float] = None     # DP Trend 21:30: x the contracts on a Saturday expiry (1 = off)
 
 
 class CloseIn(BaseModel):

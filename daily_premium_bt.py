@@ -1299,9 +1299,10 @@ def size_day(day_trades, s, start_eq, base=None, skips=None):
 
 
 def _capped_lots(t, s, risk_usd, per_lot_loss, mult=1):
-    """Contracts of one trade before the daily limit: mult x the contracts risk_usd covers, then the $ cap
+    """Contracts of one trade before the daily limit: mult x the contracts risk_usd covers (times the
+    trade's size_up, e.g. 1.5 on Saturdays for DP 21:30 trend), then the $ cap
     (max_risk_usd), the contracts cap (lots_cap) and the calm-market / the trade's own size share."""
-    lots = int(risk_usd // per_lot_loss) * mult if per_lot_loss > 0 else 0
+    lots = int(int(risk_usd // per_lot_loss) * float(t.get("size_up", 1.0))) * mult if per_lot_loss > 0 else 0
     if s.get("max_risk_usd") and per_lot_loss > 0:
         lots = min(lots, int(float(s["max_risk_usd"]) // per_lot_loss))
     if s.get("lots_cap"):        # live limit (the strategy's max lots)

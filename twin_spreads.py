@@ -4,7 +4,7 @@ Twin spreads - paper or live (Strategy control)
 Two same-day credit spreads per coin (BTC, ETH) at 10:00 UTC (15:30 IST), held to the 12:00 UTC (17:30 IST)
 expiry unless a stop closes them first or the trend spread is rolled: the Trend spread (sells the side the price is moving away from, sold delta 0.20, width 0.5 x the
 expected move) and the Counter spread (the other side, sold delta 0.35, width 1.5 x). Both are skipped when
-IV/RV is under 0.65. Max loss per trade a % of the strategy capital, per coin (BTC 4.7%, ETH 2.2%), at most max_lots contracts. The rules,
+IV/RV is under 0.65. Max loss per trade a % of the strategy capital, per coin (BTC 6.3%, ETH 1.1%), at most max_lots contracts. The rules,
 and the backtest, are in twin_spreads_bt.py.
 
 Strikes are picked from the same prices the backtest reads: the perp's close and each option's mark of the

@@ -65,6 +65,7 @@ class EveningPartIn(BaseModel):
     risk_pct: Optional[float] = Field(None, ge=0.5, le=50)
     max_loss_usd: Optional[float] = Field(None, ge=10)      # sent as null = no $ limit
     double_after_losses: Optional[bool] = None
+    saturday_x: Optional[float] = Field(None, ge=1, le=3)   # DP 21:30 trend: x the contracts on a Saturday expiry
     share_pct: float = Field(100.0, gt=0, le=100)
 
 

@@ -21,6 +21,11 @@ One trade per coin (BTC, ETH) each evening, next to the same-day strategy
     once per 5-minute candle, as in the test. Otherwise held to expiry.
   * Risk 10% of the strategy capital per trade, no $ cap (the test below used 30%:
     more profit, three times the drop).
+  * Saturday size (setting saturday_x, 1.5 by default, 1 = off): on an option that
+    expires on a Saturday (UTC) the risk-based contracts are multiplied by it, before
+    the caps. Prices move less from Friday evening to Saturday. From $1,000, 2025 / the last
+    12 months: profit $273 / $376 -> $314 / $579, largest drop 12.9% / 14.1% -> 13.2% / 13.0%;
+    2024, not used to pick it: about 22% more profit with a smaller drop.
   * 2x after 3 losses (loss_double, setting double_after_losses, off by
     default): when a coin's last 3 trades in this mode all lost, its next 2
     trades take 2x the contracts (BTC and ETH apart), then 1x again; the caps
@@ -70,6 +75,7 @@ K, W, STOP_X, TP_X = 1.0, 1.5, 2.0, 0.7   # short strike, width (x expected move
 KEEP = 0.5               # share of the bought option held to expiry after the stop
 SETTINGS_ID = 3          # dp_settings row (1 = same-day strategy, 2 = overnight ETH trade)
 DEFAULTS = {"enabled": True, "risk_pct": 10.0, "max_loss_usd": None, "max_lots": 1000,
+            "saturday_x": 1.5,   # x the contracts on options expiring on a Saturday; 1 = off
             "mode": "paper",     # paper / live (Strategy control)
             "double_after_losses": False}   # 2x after 3 losses (loss_double), per coin: off by default
 DOUBLE_V = 2             # stored with the settings; older ones (2x on by default, 2026-12-28) take 2x off once
@@ -118,6 +124,11 @@ def save_settings(updates):
         if v is not None and float(v) < 10:
             raise ValueError("Max loss per trade must be at least $10 (or empty for no limit).")
         s["max_loss_usd"] = None if v is None else float(v)
+    if updates.get("saturday_x") is not None:
+        v = float(updates["saturday_x"])
+        if not 1 <= v <= 3:
+            raise ValueError("Saturday size must be between 1 (off) and 3.")
+        s["saturday_x"] = v
     if updates.get("double_after_losses") is not None:
         s["double_after_losses"] = bool(updates["double_after_losses"])
     lv.check_mode(cur, s, updates.get("phrase"))
@@ -181,6 +192,11 @@ def _lots_cap(s):
     return int(s["max_lots"])
 
 
+def size_up(s, day):
+    """x the risk-based contracts of a trade whose option expires on `day` (datetime): saturday_x on a Saturday, else 1."""
+    return float(s.get("saturday_x") or 1) if day.weekday() == 5 else 1.0
+
+
 def double_now(u, s):
     """2x after 3 losses (loss_double): True when coin u's next trade takes 2x the contracts, from the coin's
     earlier trades in the settings' mode (a trade still held after its stop, stop_hedge, is not settled yet)."""
@@ -235,7 +251,10 @@ def plan(u, now=None):
     capital = p["capital"] = _capital(s["mode"], p["trade_day"], STRATEGY)       # stored with the trade (capital_usd)
     if capital is None:
         raise NotReady("The live balance could not be read.")
-    lots_1x = int(capital * float(s["risk_pct"]) / 100 / loss1)
+    up = size_up(s, exp)
+    lots_1x = int(int(capital * float(s["risk_pct"]) / 100 / loss1) * up)
+    if up != 1:
+        p["size_note"] = f"Saturday expiry: {up:g}x the contracts."
     double = double_now(u, s)
     lots = lots_1x * ld.FACTOR if double else lots_1x
     cap = _lots_cap(s)
@@ -265,7 +284,7 @@ def _insert(u, day, status, p, note=None, mode="paper"):
             lots=p.get("lots"), spot=p.get("spot"), expected_move=p.get("expected_move"),
             legs=p.get("legs") or None, credit=p.get("credit"), max_loss_usd=p.get("max_loss_usd"),
             max_profit_usd=p.get("max_profit_usd"), fees_usd=p.get("entry_fees"), capital_usd=p.get("capital"),
-            note=" ".join(x for x in (note, p.get("double_note")) if x) or None, opened_at=db.now_utc(),
+            note=" ".join(x for x in (note, p.get("size_note"), p.get("double_note")) if x) or None, opened_at=db.now_utc(),
             closed_at=None if status in ("open", "opening") else db.now_utc(),
             loss_double=True if p.get("loss_double") else None))
         return r.inserted_primary_key[0]

@@ -10,7 +10,8 @@ a trade.
        above it, only when that entry time's credit is below its median of the last 60 evenings; held to expiry
        unless the default stop (4 x ATR) is reached.
   t21  16:00 UTC, BTC and ETH: a put spread above the 24-hour average, a call spread below; take profit at half the
-       credit, stop at a loss of 2 x the credit (half the bought option is kept to expiry), default stop 2 x ATR.
+       credit, stop at a loss of 2 x the credit (half the bought option is kept to expiry), default stop 2 x ATR;
+       saturday_x times the contracts on a Saturday expiry (size_up, before the caps).
 
 settings = live_settings(key): the saved settings' sizes, the default stop's switch and the paper liquidation
 estimate, as the paper and live trades use them; sizing(key, settings): daily_premium_bt.size_day's settings.
@@ -42,6 +43,7 @@ def live_settings(key):
     import daily_premium as dp
     s = MODULE[key].get_settings()
     return {**{k: s[k] for k in SIZE_KEYS},
+            **({"saturday_x": s["saturday_x"]} if key == "t21" else {}),
             "default_sl_atr": dp_stop.x_for(MODULE[key].STRATEGY, dp.get_settings().get("default_sl_atr")),
             "liq_close_at": bt.liq_close_at()}
 
@@ -218,7 +220,9 @@ def _t21_day(u, day, s, asof):
         kl, b = d.first_listed(typ, ks + q * max(bt.STEP[u], t21.W * em), q, te, 40) if ks is not None else (None, None)
         if kl is None:
             return {"skip": "strikes not listed"}
-        return _trade("t21", u, day, d, (typ, ks, kl), a, b, te, em, spot, sp, s, asof)
+        r = _trade("t21", u, day, d, (typ, ks, kl), a, b, te, em, spot, sp, s, asof)
+        up = t21.size_up(s, day)
+        return r if "skip" in r or up == 1 else {**r, "size_up": up}
     finally:
         d.save()
 
