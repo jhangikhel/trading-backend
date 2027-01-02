@@ -8,6 +8,8 @@ Same-day credit spreads that expire at 12:00 UTC (17:30 IST), in two parts:
     one call spread and one put spread. Sold strike: the out-of-the-money one whose delta is nearest 0.30; bought
     strike: the first listed one at least 1.0 x the expected move further out (the expected move at that entry).
     Skipped when IV/RV is under 0.65 at that entry. Held to the settlement: no stop, no roll.
+    The side the price is running at is skipped (late_max_move): no more call spreads once the coin has risen, and no
+    more put spreads once it has fallen, over 0.5 x the expected move since 15:30 (late_move). Empty or 0 = off.
 Many small spreads at different times and strikes, so one bad moment costs less than it costs Twin spreads.
 
 Size: each spread's most loss, fees included, is a % of the strategy capital: btc_risk_pct / eth_risk_pct for the
@@ -45,12 +47,14 @@ RUN_LOCK = tb.RUN_LOCK
 DEFAULTS = {"enabled": True, "coins": ["BTC", "ETH"], "trend": True, "counter": True, "late": True,
             "btc_risk_pct": 3.15, "eth_risk_pct": 0.55, "late_risk_pct": 0.69, "capital_pct": 20.0, "max_lots": 500,
             "min_iv_rv": 0.65, "trend_delta": 0.20, "trend_wing": 0.5, "counter_delta": 0.35, "counter_wing": 1.5,
-            "late_delta": 0.30, "late_wing": 1.0, "default_sl_atr": 4.0, "roll_delta": 0.05, "capital_usd": 1000.0}
-LIMITS = {**tb.LIMITS, "late_risk_pct": (0.05, 20.0), "late_delta": (0.05, 0.45), "late_wing": (0.1, 5.0)}
+            "late_delta": 0.30, "late_wing": 1.0, "late_max_move": 0.5, "default_sl_atr": 4.0, "roll_delta": 0.05, "capital_usd": 1000.0}
+LIMITS = {**tb.LIMITS, "late_risk_pct": (0.05, 20.0), "late_delta": (0.05, 0.45), "late_wing": (0.1, 5.0), "late_max_move": (0.1, 5.0)}
 LABELS = {**tb.LABELS, "btc_risk_pct": "Max loss per 15:30 BTC spread (%)",
           "eth_risk_pct": "Max loss per 15:30 ETH spread (%)", "late_risk_pct": "Max loss per late spread (%)",
-          "late_delta": "Late sold delta", "late_wing": "Late width"}
-OPTIONAL = tb.OPTIONAL                    # empty = off
+          "late_delta": "Late sold delta", "late_wing": "Late width", "late_max_move": "Late: most move toward the sold side"}
+OPTIONAL = tb.OPTIONAL + ("late_max_move",)     # empty = off
+# late_max_move (Jan 2027, big moves study): on the worst days of 2024-2026 one fast BTC move hit every spread on one side.
+# 0.3 to 0.7 all lowered each year's largest drop for a little less profit; settings saved before it get the default.
 # Version 2 (29 Dec 2026), as Twin spreads': counter delta 0.30 -> 0.35 and 1.25 x the size. On $200, 2024 / 2025 / the last
 # 12 months: return 114% / 98% / 61% -> 187% / 155% / 93%, largest drop 4.5% / 4.5% / 6.2% -> 5.4% / 5.9% / 7.9%.
 # Version 3 (29 Dec 2026), as Twin spreads': 1.25 x the size again, the same trades.
@@ -81,7 +85,7 @@ def clean_settings(updates, base=None):
             if not coins or any(c not in COINS for c in coins):
                 raise ValueError(f"Coins must be one or both of {', '.join(COINS)}.")
             s[k] = [c for c in COINS if c in coins]
-        elif v is None or v == "" or (k in ("default_sl_atr", "roll_delta") and v == 0):
+        elif v is None or v == "" or (k in ("default_sl_atr", "roll_delta", "late_max_move") and v == 0):
             if k not in OPTIONAL:
                 raise ValueError(f"{LABELS[k]} is required.")
             s[k] = None
@@ -111,6 +115,16 @@ def rule_view(s, rule):
 
 
 # ---------------------------------------------------------------- the late spreads
+def late_move(te, texp, closes, spot, em):
+    """The coin's move since the 15:30 close, in expected moves over the two hours from 15:30 (em, this entry's, scaled
+    up to them): > 0 = up. None without the 15:30 price; 0 at 15:30 itself."""
+    start = texp - (EXPIRY_HOUR - ENTRY_HOUR) * 3600
+    first = closes.get(start - BAR)
+    if not first or not em or texp <= te:
+        return None
+    return (spot - first) / (em * math.sqrt((texp - start) / (texp - te)))
+
+
 def pick_late(u, s, te, texp, closes, price):
     """The call and the put spread of the late entry at te (UTC timestamp), as twin_spreads_bt.pick_entry:
     {"checks", "picks": [{rule, side, short, long}], "skips": [(side, reason)]}. price(typ, k): each option's
@@ -138,7 +152,13 @@ def pick_late(u, s, te, texp, closes, price):
             return skip_all("IV/RV unknown (not enough price history for the realized volatility).")
         if iv_rv < float(lim):
             return skip_all(f"IV/RV {iv_rv:.2f} is under {float(lim):g}: options are cheap against the price's moves.")
+    most = s.get("late_max_move")
+    move = chk["move_since_1530"] = late_move(te, texp, closes, S, em)
     for typ in SIDES:
+        if most and move is not None and (move if typ == "C" else -move) > float(most):
+            out["skips"].append((typ, f"The price {'rose' if typ == 'C' else 'fell'} {abs(move):.2f} x the expected move "
+                                      f"since 15:30 (most {float(most):g}): no more {'call' if typ == 'C' else 'put'} spreads."))
+            continue
         short, why = tb.pick_delta(u, typ, S, T, float(s["late_delta"]), price)
         if short is None:
             out["skips"].append((typ, why))

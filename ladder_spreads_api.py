@@ -55,6 +55,7 @@ class SettingsIn(BaseModel):
     counter_wing: Optional[float] = None
     late_delta: Optional[float] = None
     late_wing: Optional[float] = None
+    late_max_move: Optional[float] = None   # a late side is skipped past this move toward it since 15:30 (0 = off)
     default_sl_atr: Optional[float] = None  # null or 0 = no default stop-loss
     roll_delta: Optional[float] = None      # null or 0 = no roll of the trend spread
     capital_usd: Optional[float] = None
@@ -83,6 +84,7 @@ class BacktestRulesIn(BaseModel):
     counter_wing: Optional[float] = Field(None, ge=0.1, le=5)
     late_delta: Optional[float] = Field(None, ge=0.05, le=0.45)
     late_wing: Optional[float] = Field(None, ge=0.1, le=5)
+    late_max_move: Optional[float] = Field(None, ge=0, le=5)      # 0 = off
     default_sl_atr: Optional[float] = Field(None, ge=0, le=5)  # null or 0 = no default stop-loss
     roll_delta: Optional[float] = Field(None, ge=0, le=0.2)    # null or 0 = no roll of the trend spread
     capital_usd: Optional[float] = Field(None, ge=10, le=10_000_000)
